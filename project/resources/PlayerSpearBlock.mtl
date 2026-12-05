@@ -1,0 +1,24 @@
+# Independent untextured weapon materials
+newmtl Blade
+Ka .24 .24 .24
+Kd .68 .68 .68
+Ks .30 .30 .30
+Ns 48.0
+d 1.0
+illum 2
+
+newmtl Handle
+Ka .05 .05 .05
+Kd .16 .16 .16
+Ks .08 .08 .08
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl Guard
+Ka .18 .18 .18
+Kd .42 .42 .42
+Ks .22 .22 .22
+Ns 32.0
+d 1.0
+illum 2

@@ -3,6 +3,15 @@
 #include <cstdint>
 #include <chrono>
 #include <string_view>
+#if defined(DEVELOPMENT)
+#include <unordered_map>
+
+// TEMP: 路地裏のロード比較後に撤去する。mainで同期的に記録するObject3d作業と完了時刻。
+struct SceneAlleyObjectTiming {
+    std::chrono::steady_clock::time_point started{}, ready{};
+    std::chrono::steady_clock::duration localWork{}, bindingWork{};
+};
+#endif
 
 // TEMP: 搬送待ち診断後に撤去。既存Text Step内の実観測だけをmainへ通知する。
 struct ScenePreparedTextObservation {
@@ -32,6 +41,10 @@ struct SceneRuntimePrepareBudget {
     // TEMP: 同期Step中だけ借用し、保存/worker転送/処理指示に使用しない。nullなら観測なし。
     void* textObservationContext = nullptr;
     void (*textObservation)(void*, const ScenePreparedTextObservation&) noexcept = nullptr;
+#if defined(DEVELOPMENT)
+    // 準備Step中だけ借用する診断対象。予算・準備順の判定には使わない。
+    std::unordered_map<uint64_t, SceneAlleyObjectTiming>* alleyObjectTimings = nullptr;
+#endif
 };
 
 // Progressは同期限内で再Pump可能。WaitingForAssetsは素材barrier前だけの待機で、Readyではない。

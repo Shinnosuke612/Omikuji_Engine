@@ -1,5 +1,6 @@
 // 役割: Prefab DocumentをPreview専用の既存3D/UI描画Systemへ同期し、全階層を描画する。
 #include "PrefabPreviewRenderer.h"
+#include "WeaponFxPreview.h"
 #include <new>
 #include <stdexcept>
 
@@ -9,6 +10,7 @@
 #include "../engine/3d/Object3d.h"
 #include "../engine/3d/Object3dCommon.h"
 #include "../engine/3d/SrvManager.h"
+#include "../engine/3d/Skeleton.h"
 #include "../engine/base/RenderFormats.h"
 #include "../engine/base/SceneRenderTarget.h"
 #include "../engine/collision/OBBCollider.h"
@@ -37,6 +39,55 @@ namespace {
 	using SceneEntityQuery::FindEnabledComponent;
 	using SceneEntityQuery::IsEntityActiveInHierarchy;
 	using SceneTransformResolver::ResolveSceneWorldMatrix;
+
+	// 区間外の参考枠と選択への注目は、同じキー・親姿勢からOBBを求める。
+	OBBCollider::OBB ResolveEditBox(const PlayerCombatPreview::EditVolume& volume) {
+		OBBCollider collider;
+		collider.SetWorldMatrix(&volume.world);
+		collider.SetOffset(volume.offset);
+		collider.SetHalfSize(volume.halfSize);
+		collider.SetLocalAxisRotation(volume.rotation);
+		return collider.GetOBB();
+	}
+
+	bool IncludesPreviewModel(const SceneDocument& document, uint64_t entity, uint64_t soloWeapon) {
+		return !soloWeapon || (document.FindEntity(soloWeapon) &&
+			(entity == soloWeapon || document.IsDescendantOf(entity, soloWeapon)));
+	}
+
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+	void AddEditVolumeOutline(DebugRenderer& renderer, const PlayerCombatPreview::EditVolume& volume, const Vector4& color) {
+		if (volume.spearSphere) {
+			const auto& sphere = *volume.spearSphere;
+			const float radius[]{sphere.halfAxes.x, sphere.halfAxes.y, sphere.halfAxes.z};
+			constexpr int segments = 48;
+			for (size_t first = 0; first < 3; ++first) {
+				const size_t second = (first + 1) % 3;
+				const auto pointAt = [&](int i) {
+					const float radians = 6.283185307f * i / segments;
+					return Math::Add(sphere.center, Math::Add(
+						Math::Multiply(sphere.axis[first], radius[first] * std::cos(radians)),
+						Math::Multiply(sphere.axis[second], radius[second] * std::sin(radians))));
+				};
+				auto previous = pointAt(0);
+				for (int i = 1; i <= segments; ++i) {
+					const auto point = pointAt(i);
+					renderer.AddLine(previous, point, color);
+					previous = point;
+				}
+			}
+		} else if (volume.shape == "Sphere") {
+			SphereCollider collider;
+			collider.SetWorldMatrix(&volume.world);
+			collider.SetOffset(volume.offset);
+			collider.SetRadius(volume.radius);
+			renderer.AddSphere(collider.GetWorldCenter(), collider.GetRadius(), color, 24);
+		} else {
+			const auto box = ResolveEditBox(volume);
+			renderer.AddOBB(box.center, box.axis, box.halfSize, color);
+		}
+	}
+#endif
 
 	Object3dCommon::CullMode ResolveCullMode(const std::string& cullMode) {
 		if (cullMode == "None") {
@@ -113,6 +164,7 @@ bool PrefabPreviewRenderer::Initialize(
 		return false;
 	}
 
+	weaponFx_ = std::make_unique<WeaponFxPreview>(*dxCommon_, *srvManager_);
 	uiObjects_ = std::make_unique<SceneObjectSystem>();
 	uiTexts_ = std::make_unique<SceneTextRenderSystem>();
 	uiTexts_->Initialize(dxCommon_, "PrefabUILayoutPreview");
@@ -144,6 +196,7 @@ void PrefabPreviewRenderer::Render(
 ) {
 	replayFramingValid_=false; attackViewResult_={};
 	animationGhostResult_ = {};
+	attackCompositeSrv_ = {};
 	if (!renderTarget_ || !camera_ || !srvManager_) {
 		return;
 	}
@@ -151,13 +204,17 @@ void PrefabPreviewRenderer::Render(
 	width = std::clamp(width, 320u, 1600u);
 	height = std::clamp(height, 180u, 900u);
 	renderTarget_->Resize(width, height);
-	SyncModels(document);
+	SyncModels(document, attackView);
 	SyncGhostModels(ghostDocument);
+	const bool attackPreview = attackView && attackView->enabled;
+	const bool soloHit = attackPreview && attackView->soloHit;
+	const uint64_t soloWeapon = attackPreview && !soloHit ? attackView->soloWeapon : 0;
+	const bool isolated = soloHit || soloWeapon != 0;
 	const bool framingRequested =
 		!framingInitialized_ ||
 		framedAssetPath_ != assetPath ||
 		appliedFramingSerial_ != framingSerial;
-	if (framingRequested) {
+	if (framingRequested && !isolated) {
 		// Transform編集中にCameraまで追従すると、次FrameのGizmo操作量が
 		// 再計算されて移動が増幅するため、明示要求時だけFramingを更新する。
 		UpdateFraming(document, overlayOptions);
@@ -170,10 +227,10 @@ void PrefabPreviewRenderer::Render(
 		static_cast<float>(renderTarget_->GetWidth()) /
 		static_cast<float>(renderTarget_->GetHeight())
 	);
-	camera_->SetOrbitTarget(orbitTarget_);
+	camera_->SetOrbitTarget(isolated ? Vector3{} : orbitTarget_);
 	camera_->SetOrbitAngle(yaw, pitch);
 	camera_->SetOrbitDistance(
-		(std::max)(fitDistance_ * (std::max)(zoom, 0.02f), 0.02f)
+		isolated ? 5.0f : (std::max)(fitDistance_ * (std::max)(zoom, 0.02f), 0.02f)
 	);
 	// 攻撃PreviewだけはEditor所有の絶対orbitを採用。通常Prefabの内部Framingは維持。
 	if (attackView && attackView->enabled) {
@@ -181,23 +238,60 @@ void PrefabPreviewRenderer::Render(
 		auto state=attackView->state;
 		bool valid=true;
 		if (attackView->fit!=PlayerCombatPreview::Fit::None || !state.initialized) {
-			const auto oldTarget=orbitTarget_; const float oldDistance=fitDistance_;
-			UpdateFraming(document,overlayOptions);
-			Vector3 center=orbitTarget_;
-			float radius=fitDistance_*std::tan(.35f)/1.25f;
-			orbitTarget_=oldTarget;fitDistance_=oldDistance;
+			Vector3 center{};
+			float radius = 0.0f;
+			if (!soloHit) {
+				const auto oldTarget = orbitTarget_;
+				const float oldDistance = fitDistance_;
+				const bool hasBounds = UpdateFraming(document, overlayOptions, soloWeapon);
+				center = orbitTarget_;
+				radius = fitDistance_ * std::tan(.35f) / 1.25f;
+				orbitTarget_ = oldTarget;
+				fitDistance_ = oldDistance;
+				if (soloWeapon) valid = hasBounds;
+			}
 			const auto& v=attackView->volume;
-			if(v.valid) {
-				Vector3 p{v.offset.x*v.world.m[0][0]+v.offset.y*v.world.m[1][0]+v.offset.z*v.world.m[2][0]+v.world.m[3][0],v.offset.x*v.world.m[0][1]+v.offset.y*v.world.m[1][1]+v.offset.z*v.world.m[2][1]+v.world.m[3][1],v.offset.x*v.world.m[0][2]+v.offset.y*v.world.m[1][2]+v.offset.z*v.world.m[2][2]+v.world.m[3][2]};
-				float lengths[3];for(int i=0;i<3;++i)lengths[i]=Math::Length({v.world.m[i][0],v.world.m[i][1],v.world.m[i][2]});
-				const float r=v.shape=="Sphere" ? v.radius*(std::max)({lengths[0],lengths[1],lengths[2]}) : Math::Length({v.halfSize.x*lengths[0],v.halfSize.y*lengths[1],v.halfSize.z*lengths[2]});
-				if(attackView->fit==PlayerCombatPreview::Fit::Selected){center=p;radius=r;}
+			if (!soloWeapon && v.valid) {
+				Vector3 p{};
+				float r = 0;
+				if (v.spearSphere) {
+					const auto& shape = *v.spearSphere;
+					p = shape.center;
+					r = (std::max)({shape.halfAxes.x, shape.halfAxes.y, shape.halfAxes.z});
+				} else if (v.shape == "Sphere") {
+					SphereCollider sphere;
+					sphere.SetWorldMatrix(&v.world);
+					sphere.SetOffset(v.offset);
+					sphere.SetRadius(v.radius);
+					p = sphere.GetWorldCenter();
+					r = sphere.GetRadius();
+				} else {
+					const auto box = ResolveEditBox(v);
+					p = box.center;
+					r = Math::Length(box.halfSize);
+				}
+				if (soloHit || attackView->fit == PlayerCombatPreview::Fit::Selected) { center = p; radius = r; }
 				else {
 					const auto delta=Math::Subtract(p,center);const float d=Math::Length(delta);
 					if(r>=d+radius){center=p;radius=r;}
 					else if(d+r>radius && d>0){const float combined=(d+r+radius)*.5f;center=Math::Add(center,Math::Multiply(delta,(combined-radius)/d));radius=combined;}
 				}
-			} else if(attackView->fit==PlayerCombatPreview::Fit::Selected) valid=false;
+			} else if (soloHit || (!soloWeapon && attackView->fit == PlayerCombatPreview::Fit::Selected)) valid = false;
+			if (!isolated && attackView->fit == PlayerCombatPreview::Fit::All) {
+				for (const auto& outline : attackView->inactiveOutlines) {
+					if (!outline.volume.spearSphere) continue;
+					const auto& sphere = *outline.volume.spearSphere;
+					const float r = (std::max)({sphere.halfAxes.x, sphere.halfAxes.y, sphere.halfAxes.z});
+					const auto delta = Math::Subtract(sphere.center, center);
+					const float d = Math::Length(delta);
+					if (r >= d + radius) { center = sphere.center; radius = r; }
+					else if (d + r > radius && d > 0.0f) {
+						const float combined = (d+r+radius)*.5f;
+						center = Math::Add(center, Math::Multiply(delta, (combined-radius)/d));
+						radius = combined;
+					}
+				}
+			}
 			const float halfFov=(std::min)(.35f,std::atan(std::tan(.35f)*camera_->GetAspectRatio()));
 			const float distance=(std::max)(radius,.01f)/std::sin(halfFov)*1.25f;
 			valid &= std::isfinite(distance) && distance<=5000 && distance-radius>=.01f && distance+radius<=10000;
@@ -229,8 +323,38 @@ void PrefabPreviewRenderer::Render(
 	attackViewResult_.width=renderTarget_->GetWidth();attackViewResult_.height=renderTarget_->GetHeight();
 
 	for (auto& [entityId, runtime] : models_) {
-		(void)entityId;
 		runtime.object->UpdateForCamera(camera_);
+		const auto* pose = attackView && entityId == attackView->bodyActor ? attackView->bodyPose.get() : nullptr;
+		if (pose || runtime.editorPoseApplied) {
+			auto* model = ModelManager::GetInstance()->FindModel(runtime.modelPath);
+			const bool applied = model && pose && runtime.object->ApplyEditorSkinPose(*model, *pose);
+			// 静止中の同一秒ではObject側のパレット更新が省略されるため、退出時だけ通常姿勢を戻す。
+			if (!applied && runtime.editorPoseApplied && model && runtime.object->GetSkeleton())
+				runtime.object->ApplyEditorSkinPose(*model, *runtime.object->GetSkeleton());
+			runtime.editorPoseApplied = applied;
+		}
+		if (attackPreview && IncludesPreviewModel(document, entityId, soloWeapon) && !soloHit) {
+			// 選択に使う姿勢・寸法はこのフレームの表示と一緒に返す。
+			if (attackView->pickBody && entityId == attackView->bodyActor) {
+				const auto* skeleton = runtime.object->GetSkeleton();
+				if (runtime.editorPoseApplied) attackViewResult_.pickSkeleton = attackView->bodyPose;
+				else if (skeleton && skeleton->IsValid()) attackViewResult_.pickSkeleton = std::make_shared<Skeleton>(*skeleton);
+				attackViewResult_.pickBodyWorld = runtime.object->GetWorldMatrix();
+				attackViewResult_.pickBodyModel = runtime.modelPath;
+			}
+			if (attackView->pickWeapon == entityId) {
+				const auto* model = ModelManager::GetInstance()->FindModel(runtime.modelPath);
+				Vector3 min{}, max{};
+				if (model && model->GetLocalBounds(min, max)) {
+					auto world = runtime.object->GetWorldMatrix();
+					if (!model->HasSkinning()) world = Multiply(model->GetRootNodeLocalMatrix(), world);
+					attackViewResult_.pickWeapon = {0, TransformPoint(Math::Multiply(Math::Add(min,max),.5f), world),
+						{{{world.m[0][0],world.m[0][1],world.m[0][2]}, {world.m[1][0],world.m[1][1],world.m[1][2]},
+						  {world.m[2][0],world.m[2][1],world.m[2][2]}}}, Math::Multiply(Math::Subtract(max,min),.5f)};
+					attackViewResult_.hasPickWeapon = true;
+				}
+			}
+		}
 	}
 	for (auto& [entityId, runtime] : ghostModels_) {
 		(void)entityId;
@@ -265,32 +389,60 @@ void PrefabPreviewRenderer::Render(
 	renderTarget_->Begin();
 	srvManager_->PreDraw();
 	Object3dCommon::GetInstance()->SetCommonRenderState();
-	for (const auto& [entityId, runtime] : ghostModels_) {
-		(void)entityId;
-		runtime.object->Draw();
-	}
-	for (const auto& [entityId, runtime] : models_) {
-		(void)entityId;
-		runtime.object->Draw();
-	}
-	DrawAnimationGhostModels();
-	DrawEditorOverlays(document, ghostDocument, overlayOptions);
-	uiObjects_->DrawSprites(uiDocument, 0);
-	uiTexts_->DrawScene2D(uiDocument, legacyWidth, legacyHeight);
-	for (const char* space : { "Scene2D", "ScreenOverlay" }) {
-		for (auto& entity : uiDocument.GetEntities()) {
-			auto* canvas = SceneEntityQuery::FindComponent(entity, "UICanvas");
-			const auto* original = document.FindEntity(entity.id);
-			const auto* sourceCanvas = original ? SceneEntityQuery::FindComponent(*original, "UICanvas") : nullptr;
-			if (canvas && sourceCanvas) { canvas->enabled=sourceCanvas->enabled && sourceCanvas->uiRenderSpace==space; canvas->uiRenderSpace="Scene2D"; }
+	if (!isolated) {
+		for (const auto& [entityId, runtime] : ghostModels_) {
+			(void)entityId;
+			runtime.object->Draw();
 		}
-		uiRenderer_->Draw(uiDocument, *uiObjects_, *uiTexts_, "Scene2D");
+	}
+	if (!soloHit) {
+		for (const auto& [entityId, runtime] : models_) {
+			if (IncludesPreviewModel(document, entityId, soloWeapon)) runtime.object->Draw();
+		}
+	}
+	if (!isolated) DrawAnimationGhostModels();
+	const bool drawAttackTrail = weaponFx_ && attackPreview && !soloHit &&
+		overlayOptions.weaponTrailSource && !overlayOptions.weaponTrailRows.empty();
+	if (drawAttackTrail) {
+		weaponFx_->DrawAttack(*camera_, *overlayOptions.weaponTrailSource, overlayOptions.weaponTrailSubject,
+			overlayOptions.weaponTrailRows, attackView->time, overlayOptions.recordingSerial, overlayOptions.completedSerial,
+			overlayOptions.showWeaponTrailVolume, overlayOptions.weaponTrailDraftPath, overlayOptions.weaponTrailDraft);
+	}
+	DrawEditorOverlays(document, ghostDocument, overlayOptions, attackView, isolated, soloHit);
+	if (!isolated) {
+		uiObjects_->DrawSprites(uiDocument, 0);
+		uiTexts_->DrawScene2D(uiDocument, legacyWidth, legacyHeight);
+		for (const char* space : { "Scene2D", "ScreenOverlay" }) {
+			for (auto& entity : uiDocument.GetEntities()) {
+				auto* canvas = SceneEntityQuery::FindComponent(entity, "UICanvas");
+				const auto* original = document.FindEntity(entity.id);
+				const auto* sourceCanvas = original ? SceneEntityQuery::FindComponent(*original, "UICanvas") : nullptr;
+				if (canvas && sourceCanvas) { canvas->enabled=sourceCanvas->enabled && sourceCanvas->uiRenderSpace==space; canvas->uiRenderSpace="Scene2D"; }
+			}
+			uiRenderer_->Draw(uiDocument, *uiObjects_, *uiTexts_, "Scene2D");
+		}
 	}
 	renderTarget_->End();
+	if (drawAttackTrail) {
+		attackCompositeSrv_ = weaponFx_->ComposeAttack(*camera_, *renderTarget_,
+			overlayOptions.recordingSerial, overlayOptions.completedSerial);
+	}
     *camera_=editorCamera; // 確認用構図を次frameの編集orbit設定へ保存しない。
 }
 
+ParticleEditPreviewResult PrefabPreviewRenderer::RenderEffectDraft(const ExtendedParticleEditPreviewRequest& request,
+	FullscreenCopy& copy, float deltaSeconds, uint64_t recordingSerial, uint64_t completedSerial) {
+	if (weaponFx_) return weaponFx_->DrawDraft(request, copy, deltaSeconds, recordingSerial, completedSerial);
+	ParticleEditPreviewResult result{};
+	result.sessionId = request.sessionId;
+	result.revision = request.revision;
+	result.failed = true;
+	return result;
+}
+
 void PrefabPreviewRenderer::Finalize() {
+	attackCompositeSrv_ = {};
+	weaponFx_.reset();
 	if (uiTexts_) uiTexts_->Finalize();
 	uiRenderer_.reset(); uiTexts_.reset(); uiObjects_.reset();
 	models_.clear();
@@ -313,6 +465,7 @@ void PrefabPreviewRenderer::Finalize() {
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE PrefabPreviewRenderer::GetTexture() const {
+	if (attackCompositeSrv_.ptr) return attackCompositeSrv_;
 	return renderTarget_
 		? renderTarget_->GetSrvGpuHandle()
 		: D3D12_GPU_DESCRIPTOR_HANDLE{};
@@ -326,7 +479,7 @@ uint32_t PrefabPreviewRenderer::GetHeight() const {
 	return renderTarget_ ? renderTarget_->GetHeight() : 1u;
 }
 
-void PrefabPreviewRenderer::SyncModels(const SceneDocument& document) {
+void PrefabPreviewRenderer::SyncModels(const SceneDocument& document, const PlayerCombatPreview::ViewRequest* attackView) {
 	std::unordered_set<uint64_t> requiredIds;
 	for (const SceneEntity& entity : document.GetEntities()) {
 		const SceneComponent* meshRenderer =
@@ -369,6 +522,15 @@ void PrefabPreviewRenderer::SyncModels(const SceneDocument& document) {
 		}
 
 		Object3d& object = *found->second.object;
+		const auto* animator = attackView && attackView->bodyActor == entity.id && !attackView->bodyClip.empty()
+			? FindEnabledComponent(entity, "Animator") : nullptr;
+		if (animator && (animator->animatorBoneClipPaths != found->second.bodyClipPaths ||
+			attackView->bodyAssetRevision != found->second.bodyAssetRevision)) {
+			object.SetAnimatorBoneClips(meshRenderer->modelPath, animator->animatorBoneClipPaths);
+			found->second.bodyClipPaths = animator->animatorBoneClipPaths;
+			found->second.bodyAssetRevision = attackView->bodyAssetRevision;
+		}
+		object.SampleAttackBody(animator ? &attackView->bodyClip : nullptr, animator ? attackView->time : 0.0f);
 		object.SetScale({ 1.0f, 1.0f, 1.0f });
 		object.SetRotateQuaternion(MakeIdentityQuaternion());
 		object.SetTranslate({ 0.0f, 0.0f, 0.0f });
@@ -552,17 +714,34 @@ void PrefabPreviewRenderer::SyncGhostModels(const SceneDocument* document) {
 void PrefabPreviewRenderer::DrawEditorOverlays(
 	const SceneDocument& document,
 	const SceneDocument* ghostDocument,
-	const OverlayOptions& options
+	const OverlayOptions& options,
+	const PlayerCombatPreview::ViewRequest* attackView,
+	bool isolated,
+	bool soloHit
 ) {
 #if defined(_DEBUG) || defined(DEVELOPMENT)
 	DebugRenderer* debugRenderer = DebugRenderer::GetInstance();
 	// Prefab Previewは通常SceneのDebug描画後に実行される。収集済み頂点を
 	// 持ち込むとScene側の形状までPrefab RenderTargetへ再描画されるため分離する。
 	debugRenderer->ClearGeometry();
-	if (options.showGrid) {
+	if (options.showGrid || soloHit) {
 		EditorGridSettings gridSettings{};
-		gridSettings.extent = std::clamp(fitDistance_ * 4.0f, 10.0f, 200.0f);
+		const float gridDistance = isolated ? (attackViewResult_.valid ? attackViewResult_.state.distance : 5.0f) : fitDistance_;
+		gridSettings.extent = std::clamp(gridDistance * 4.0f, 10.0f, 200.0f);
 		EditorGridRenderer::AddGrid(*debugRenderer, gridSettings);
+	}
+	if (isolated) {
+		// 選択枠は評価済みの編集形状を一度描く。区間外もColliderを有効化しない。
+		if (soloHit && attackView->volume.valid) {
+			const auto& volume = attackView->volume;
+			AddEditVolumeOutline(*debugRenderer, volume, {1.0f, .65f, .1f, volume.active ? 1.0f : .6f});
+			for (const auto& outline : attackView->inactiveOutlines)
+				if (outline.impactReference)
+					AddEditVolumeOutline(*debugRenderer, outline.volume, {.2f, .85f, 1.0f, .82f});
+		}
+		debugRenderer->Draw(camera_);
+		debugRenderer->ClearGeometry();
+		return;
 	}
 
 	if (options.showSkeleton) {
@@ -599,6 +778,8 @@ void PrefabPreviewRenderer::DrawEditorOverlays(
 			FindEnabledComponent(entity, "HitBox") != nullptr;
 		const bool isHurtBox =
 			FindEnabledComponent(entity, "HurtBox") != nullptr;
+		if (attackView && attackView->spearDamagePreview && isHitBox && colliderComponent->colliderShape == "Sphere")
+			continue; // 実行位置・軸を評価した枠だけを後段で描く。
 		const bool isCombatVolume = isHitBox || isHurtBox;
 		const bool shouldDraw = isCombatVolume
 			? options.showCombatVolumes || options.showColliders
@@ -607,6 +788,15 @@ void PrefabPreviewRenderer::DrawEditorOverlays(
 			continue;
 		}
 
+		const bool active = colliderComponent->colliderActive && IsEntityActiveInHierarchy(document, entity);
+		if (attackView && !active) {
+			if (!attackView->showAllHitVolumes) continue;
+			// 区間の形状はキーを評価した参考枠で描く。Entityの基準枠を重ねない。
+			const auto& outlines = attackView->inactiveOutlines;
+			if (std::any_of(outlines.begin(), outlines.end(), [&](const auto& outline) {
+				return outline.entityId == entity.id;
+			})) continue;
+		}
 		Vector4 color = colliderComponent->colliderDebugColor;
 		if (options.showCombatVolumes && isHitBox && isHurtBox) {
 			color = { 0.95f, 0.25f, 1.0f, 1.0f };
@@ -615,12 +805,9 @@ void PrefabPreviewRenderer::DrawEditorOverlays(
 		} else if (options.showCombatVolumes && isHurtBox) {
 			color = { 0.15f, 0.82f, 1.0f, 1.0f };
 		}
-		if (entity.id == options.selectedEntityId) {
+		if (entity.id == options.selectedEntityId && (!attackView || options.editVolume.active)) {
 			color = { 1.0f, 0.95f, 0.18f, 1.0f };
-		} else if (
-			!colliderComponent->colliderActive ||
-			!IsEntityActiveInHierarchy(document, entity)
-		) {
+		} else if (!active) {
 			color.w *= 0.35f;
 		}
 
@@ -668,12 +855,21 @@ void PrefabPreviewRenderer::DrawEditorOverlays(
 		OBBCollider collider;
 		collider.SetWorldMatrix(&worldMatrix);
 		collider.SetOffset(colliderComponent->colliderOffset);
+		collider.SetLocalAxisRotation(colliderComponent->hitGeometryBoxRotation);
 		collider.SetHalfSize({
 			(std::max)(std::abs(colliderComponent->colliderSizeMultiplier.x), 0.001f),
 			(std::max)(std::abs(colliderComponent->colliderSizeMultiplier.y), 0.001f),
 			(std::max)(std::abs(colliderComponent->colliderSizeMultiplier.z), 0.001f)
 		});
 		const OBBCollider::OBB obb = collider.GetOBB();
+		if (attackView && active && isHitBox) {
+			for (const auto& [id, window] : attackView->activeWindows) {
+				if (id == entity.id) {
+					attackViewResult_.boxes.push_back({window, obb.center, obb.axis, obb.halfSize});
+					break;
+				}
+			}
+		}
 		if (drawSolid) {
 			debugRenderer->AddSolidOBB(
 				obb.center,
@@ -749,6 +945,7 @@ void PrefabPreviewRenderer::DrawEditorOverlays(
 					OBBCollider collider;
 					collider.SetWorldMatrix(&worldMatrix);
 					collider.SetOffset(colliderComponent->colliderOffset);
+					collider.SetLocalAxisRotation(colliderComponent->hitGeometryBoxRotation);
 					collider.SetHalfSize({
 						(std::max)(std::abs(colliderComponent->colliderSizeMultiplier.x), 0.001f),
 						(std::max)(std::abs(colliderComponent->colliderSizeMultiplier.y), 0.001f),
@@ -770,16 +967,22 @@ void PrefabPreviewRenderer::DrawEditorOverlays(
 		}
 	}
 
-	// 編集枠は実判定とは別の値。inactive/先行Windowを有効化しない。
-	const auto& edit=options.editVolume;
-	if(edit.valid && !edit.active){
-		const Vector4 color{1,.65f,.1f,1};
-		if(edit.shape=="Sphere"){
-			SphereCollider collider;collider.SetWorldMatrix(&edit.world);collider.SetOffset(edit.offset);collider.SetRadius(edit.radius);
-			debugRenderer->AddSphere(collider.GetWorldCenter(),collider.GetRadius(),color,24);
-		}else{
-			OBBCollider collider;collider.SetWorldMatrix(&edit.world);collider.SetOffset(edit.offset);collider.SetHalfSize(edit.halfSize);
-			const auto obb=collider.GetOBB();debugRenderer->AddOBB(obb.center,obb.axis,obb.halfSize,color);
+	// 区間外の見本は評価済みの形状から描き、表示のためにHitBoxを有効化しない。
+	if (attackView) {
+		for (const auto& outline : attackView->inactiveOutlines) {
+			const auto& edit = outline.volume;
+			if (!edit.valid) continue;
+			const Vector4 color = outline.impactReference ? Vector4{.2f, .85f, 1.0f, .82f}
+				: edit.active ? (outline.selected ? Vector4{1.0f, .95f, .18f, 1.0f} : Vector4{1.0f, .22f, .12f, 1.0f})
+				: Vector4{1.0f, .65f, .1f, outline.selected ? .6f : .32f};
+			AddEditVolumeOutline(*debugRenderer, edit, color);
+			if (edit.spearSphere) {
+				const auto& sphere = *edit.spearSphere;
+				attackViewResult_.boxes.push_back({outline.window, sphere.center, sphere.axis, sphere.halfAxes, true});
+			} else if (edit.shape == "Box") {
+				const auto box = ResolveEditBox(edit);
+				attackViewResult_.boxes.push_back({outline.window, box.center, box.axis, box.halfSize});
+			}
 		}
 	}
 	debugRenderer->Draw(camera_);
@@ -788,12 +991,16 @@ void PrefabPreviewRenderer::DrawEditorOverlays(
 	(void)document;
 	(void)ghostDocument;
 	(void)options;
+	(void)attackView;
+	(void)isolated;
+	(void)soloHit;
 #endif
 }
 
-void PrefabPreviewRenderer::UpdateFraming(
+bool PrefabPreviewRenderer::UpdateFraming(
 	const SceneDocument& document,
-	const OverlayOptions& options
+	const OverlayOptions& options,
+	uint64_t soloWeapon
 ) {
 	const float maximum = (std::numeric_limits<float>::max)();
 	Vector3 boundsMin{ maximum, maximum, maximum };
@@ -810,7 +1017,7 @@ void PrefabPreviewRenderer::UpdateFraming(
 	};
 
 	for (const SceneEntity& entity : document.GetEntities()) {
-		if (!IsEntityActiveInHierarchy(document, entity)) {
+		if (!IncludesPreviewModel(document, entity.id, soloWeapon) || !IsEntityActiveInHierarchy(document, entity)) {
 			continue;
 		}
 		const auto runtime = models_.find(entity.id);
@@ -841,7 +1048,7 @@ void PrefabPreviewRenderer::UpdateFraming(
 	}
 
 	for (const SceneEntity& entity : document.GetEntities()) {
-		if (!IsEntityActiveInHierarchy(document, entity)) {
+		if (soloWeapon || !IsEntityActiveInHierarchy(document, entity)) {
 			continue;
 		}
 		const SceneComponent* colliderComponent =
@@ -879,6 +1086,7 @@ void PrefabPreviewRenderer::UpdateFraming(
 		OBBCollider collider;
 		collider.SetWorldMatrix(&worldMatrix);
 		collider.SetOffset(colliderComponent->colliderOffset);
+		collider.SetLocalAxisRotation(colliderComponent->hitGeometryBoxRotation);
 		collider.SetHalfSize({
 			(std::max)(std::abs(colliderComponent->colliderSizeMultiplier.x), 0.001f),
 			(std::max)(std::abs(colliderComponent->colliderSizeMultiplier.y), 0.001f),
@@ -906,7 +1114,7 @@ void PrefabPreviewRenderer::UpdateFraming(
 	if (!hasBounds) {
 		orbitTarget_ = {};
 		fitDistance_ = 5.0f;
-		return;
+		return false;
 	}
 
 	orbitTarget_ = {
@@ -928,6 +1136,7 @@ void PrefabPreviewRenderer::UpdateFraming(
 		0.01f
 	);
 	fitDistance_ = radius / std::tan(camera_->GetFovY() * 0.5f) * 1.25f;
+	return true;
 }
 
 bool PrefabPreviewRenderer::TryGetReplayFraming(const SceneDocument& document, uint64_t owner, SceneReplayFramingBasis& out) const {

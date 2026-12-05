@@ -1,0 +1,8 @@
+newmtl GroundMarkerGold
+Ka 1.0 0.76 0.035
+Kd 1.0 0.76 0.035
+Ks 0.15 0.10 0.01
+Ns 12
+d 1
+illum 2
+map_Kd human/white.png

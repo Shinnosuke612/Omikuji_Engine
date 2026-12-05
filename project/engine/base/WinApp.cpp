@@ -8,6 +8,17 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg
 // ウィンドウプロシージャ
 LRESULT CALLBACK WinApp::WindowProc(HWND hwnd, UINT msg,
 							WPARAM wparam, LPARAM lparam){
+	if (msg == WM_NCCREATE) {
+		const auto* creation = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(creation->lpCreateParams));
+	}
+	auto* owner = reinterpret_cast<WinApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	// main HWNDだけに関連付ける。platform windowとImGuiの処理へCloseを流す前に捕捉する。
+	if (msg == WM_CLOSE && owner && owner->editorCloseDeferralEnabled_) {
+		owner->editorCloseRequested_ = true;
+		return 0;
+	}
+	if (msg == WM_NCDESTROY) SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
 #if defined(_DEBUG) || defined(DEVELOPMENT)
 	if(ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam)){
 		return 0;
@@ -64,14 +75,26 @@ void WinApp::Initialize(){
 		nullptr,               // 親ウィンドウハンドル
 		nullptr,               // メニューハンドル
 		wc.hInstance,          // インスタンスハンドル
-		nullptr);              // オプション
+		this);                 // main HWNDのClose保留先
 
 
 }
 
 void WinApp::Finalize(){
+	SetEditorCloseDeferralEnabled(false);
 	CloseWindow(hwnd);
 	CoUninitialize();
+}
+
+void WinApp::SetEditorCloseDeferralEnabled(bool enabled) noexcept {
+	editorCloseDeferralEnabled_ = enabled;
+	if (!enabled) editorCloseRequested_ = false;
+}
+
+bool WinApp::ConsumeEditorCloseRequest() noexcept {
+	const bool requested = editorCloseRequested_;
+	editorCloseRequested_ = false;
+	return requested;
 }
 
 bool WinApp::ProcessMessage(){

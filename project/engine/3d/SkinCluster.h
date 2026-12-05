@@ -3,8 +3,8 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
-#include <span>
 
 #include <d3d12.h>
 #include <wrl.h>
@@ -15,6 +15,7 @@ class DirectXCommon;
 class Model;
 class SrvManager;
 struct Skeleton;
+struct SkinInfluenceData;
 
 class SkinCluster {
 public:
@@ -50,9 +51,6 @@ public:
 	);
     // 新規instance専用。失敗時は描画せず破棄。既存Initializeの呼出契約は維持。
     bool TryInitializeReplay(DirectXCommon* dx, SrvManager* srv, const Skeleton& skeleton, const Model& model);
-    // GPU生成とCPU posed boundsで同じ最大4weight選択/正規化を使う。
-    static void BuildInfluences(const Skeleton&, const Model&,
-        std::span<VertexInfluence>, std::vector<Matrix4x4>& inverseBind, bool checkBindPose = false);
 	void Update(const Skeleton& skeleton);
 	void TransitionOutputResource(
 		ID3D12GraphicsCommandList* commandList,
@@ -78,13 +76,15 @@ public:
 			: 0;
 	}
 	bool IsValid() const {
-		return influenceResource_ != nullptr &&
+		return sharedInfluences_ && influenceResource_ != nullptr &&
 			paletteResource_ != nullptr &&
 			outputVertexResource_ != nullptr &&
 			skinningInformationResource_ != nullptr;
 	}
 
 private:
+	friend class Model;
+	static void BuildInfluences(const Skeleton&, const Model&, SkinInfluenceData&);
 	bool InitializeInternal(DirectXCommon*, SrvManager*, const Skeleton&, const Model&, bool recoverable);
 	// SkinClusterが確保したslotだけを返却し、再返却を防ぐ。
 	void ReleaseDescriptors();
@@ -97,7 +97,6 @@ private:
 	SrvManager* srvManager_ = nullptr;
 	Microsoft::WRL::ComPtr<ID3D12Resource> influenceResource_;
 	D3D12_VERTEX_BUFFER_VIEW influenceBufferView_{};
-	VertexInfluence* mappedInfluences_ = nullptr;
 	uint32_t influenceSrvIndex_ = UINT32_MAX;
 
 	Microsoft::WRL::ComPtr<ID3D12Resource> paletteResource_;
@@ -112,5 +111,11 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12Resource> skinningInformationResource_;
 	SkinningInformation* mappedSkinningInformation_ = nullptr;
 	uint32_t jointCount_ = 0;
-	std::vector<Matrix4x4> inverseBindPoseMatrices_;
+	std::shared_ptr<const SkinInfluenceData> sharedInfluences_;
+};
+
+// Modelが再初期化されても、既存の個体が参照中の旧データは寿命を保つ。
+struct SkinInfluenceData {
+	std::vector<SkinCluster::VertexInfluence> vertices;
+	std::vector<Matrix4x4> inverseBind;
 };

@@ -20,6 +20,7 @@ class ScenePrefabAnimationSystem;
 struct PhysicsBody;
 struct SceneEntity;
 struct SceneStateDefinition;
+struct SceneSkippedAttackWindow;
 
 class StateContext {
 public:
@@ -27,6 +28,9 @@ public:
 	Object3d* GetRuntimeObject() const { return object_; }
 	PhysicsBody* GetPhysicsBody() const { return body_; }
 	float GetStateTime() const { return stateTime_; }
+#if defined(DEVELOPMENT)
+	uint64_t GetDocumentGenerationForTrace() const;
+#endif
 
 	float GetFloat(const std::string& name, float fallback = 0.0f) const;
 	int GetInt(const std::string& name, int fallback = 0) const;
@@ -46,7 +50,23 @@ public:
 	bool IsInputDown(const std::string& inputName) const;
 	bool IsInputTriggered(const std::string& inputName) const;
 	bool HasMoveInput() const;
-	void SetHorizontalVelocity(float x, float z);
+	bool IsGuardHeld() const { return guardHeld_; }
+	bool IsFinishingBrokenWeaponAttack() const { return finishBrokenWeapon_; }
+	bool UsesPickupWeapon() const { return usesWeaponPickup_; }
+	// 装備枝の定義と必須参照の両方を確認し、旧武器の攻撃を選ばない。
+	bool CanEnterEquippedAttack(const std::string& target) const;
+	// 当該入力エッジで一意に選べた条件派生だけを返す。通常派生は呼出側で処理。
+	std::string SelectComboBranch(const std::unordered_map<std::string, float>* pressedAt = nullptr,
+		float holdSampleTime = 0.0f, float* pendingSeconds = nullptr) const;
+	void TrackComboHolds(std::unordered_map<std::string, float>& pressedAt, float attackTime, bool entering = false) const;
+	bool HasComboHolds() const;
+	bool AcceptsGameplayInput() const { return acceptGameplayInput_; }
+	bool CanEnterComboBranch(const std::string& target) const;
+	std::string NextAttackState() const;
+	bool HasComboBranches() const;
+	enum class HorizontalMotionSource { Other, Locomotion };
+	// 自発として記録するのは通常歩行等の速度置換。攻撃や停止は既存の帰属を消す。
+	void SetHorizontalVelocity(float x, float z, HorizontalMotionSource source = HorizontalMotionSource::Other);
 	void StopHorizontalMovement();
 	void SetEntityActive(SceneEntity* entity, bool active);
 	bool PlayAnimation(const std::string& clipName, bool restart = true);
@@ -59,6 +79,7 @@ public:
 	bool StartAttack(SceneEntity* attackSetEntity, const std::string& attackName);
 	void StopAttack();
 	bool IsAttackFinished() const;
+	bool TryQueueSwordDive(const std::string& attackInput);
 	float GetAttackTime() const;
 	float GetAttackDuration() const;
 	// legacy StateはEnterで取得し、当該攻撃中の倍率を固定する。
@@ -83,7 +104,8 @@ private:
 		float stateTime,
 		std::string& requestedState,
 		bool acceptGameplayInput,
-		const SceneRunUpgradeModifiers& upgrades
+		const SceneRunUpgradeModifiers& upgrades,
+		SceneParticleMovementObservation* movement
 	);
 
 	SceneDocument& document_;
@@ -96,7 +118,15 @@ private:
 	float stateTime_ = 0.0f;
 	std::string& requestedState_;
 	bool acceptGameplayInput_ = true;
+	bool realPlayer_ = false;
+	bool usesWeaponPickup_ = false, finishBrokenWeapon_ = false;
+	uint64_t equippedWeaponId_ = 0;
+	bool guardHeld_ = false, guardOwnsRight_ = false;
+	Vector3 playerMoveInput_{};
+	std::string comboEntryInput_;
+	bool preserveAttackOnExit_ = false;
 	SceneRunUpgradeModifiers upgrades_{};
+	SceneParticleMovementObservation* movement_ = nullptr; // 当該Update中だけ借用する。
 };
 
 class IEntityStateAction {
@@ -105,6 +135,8 @@ public:
 	virtual void Enter(StateContext&) {}
 	virtual void Update(StateContext&, float deltaTime) = 0;
 	virtual void Exit(StateContext&) {}
+	virtual void SuspendComboInput(bool) {}
+	virtual void CollectSkippedHitWindows(StateContext&, std::vector<SceneSkippedAttackWindow>&) const {}
 };
 
 class EntityStateRegistry {
@@ -140,10 +172,25 @@ public:
 		float deltaTime,
 		const std::unordered_set<uint64_t>& blockedEntityIds = {},
 		bool acceptGameplayInput = true,
-		const SceneRunUpgradeModifiers& upgrades = {}
+		const SceneRunUpgradeModifiers& upgrades = {},
+		SceneParticleMovementObservation* movement = nullptr
 	);
 	bool RequestState(uint64_t entityId, const std::string& stateName);
 	const std::string* GetCurrentState(uint64_t entityId) const;
+	// 実行中のActionで判定し、作成者が付けたState名に依存しない。
+	bool OwnsLocomotionPose(const SceneDocument& document, uint64_t entityId) const;
+	// Stop中は離しだけを観測。入力所有を失う場合は新形式の予約も破棄する。
+	void SuspendComboInput(bool discard);
+	void CollectLegacySkippedHitWindows(SceneDocument& document, SceneAttackRunnerSystem& attacks,
+		ScenePrefabAnimationSystem& animations, const std::unordered_set<uint64_t>& blocked,
+		std::vector<SceneSkippedAttackWindow>& skipped);
+	bool HasPendingTransition(uint64_t entityId) const;
+	void SetGuardInput(uint64_t player, bool held) { guardOwner_ = player; guardHeld_ = held; }
+	// 既存の固定装備を使うPlayerではowner=0。装備枝のIDは当該Updateのみ参照する。
+	void SetPickupWeapon(uint64_t owner, uint64_t weapon, bool breaking, bool deferFollowup = false) {
+		if (owner != weaponOwner_ || weapon != equippedWeapon_ || breaking) deferredWeaponFollowup_.clear();
+		weaponOwner_ = owner; equippedWeapon_ = weapon; breakingWeapon_ = breaking; deferWeaponFollowup_ = deferFollowup;
+	}
 	void ResetEntity(uint64_t entityId);
 	void Clear();
 
@@ -156,5 +203,10 @@ private:
 	};
 
 	std::unordered_map<uint64_t, Runtime> runtimes_;
+	uint64_t guardOwner_ = 0;
+	bool guardHeld_ = false;
+	uint64_t weaponOwner_ = 0, equippedWeapon_ = 0;
+	bool breakingWeapon_ = false, deferWeaponFollowup_ = false;
+	std::string deferredWeaponFollowup_;
 	std::unordered_map<uint64_t, std::string> externalRequests_;
 };

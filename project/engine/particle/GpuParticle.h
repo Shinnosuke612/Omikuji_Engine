@@ -52,6 +52,7 @@ public:
 		uint32_t vortexAxis;
 		float vortexPadding[2];
 	};
+	static_assert(sizeof(ParticleData) == 224);
 
 	struct Material {
 		Vector4 color;
@@ -103,6 +104,8 @@ public:
 		Vector3 startScaleMax = { 0.22f, 0.22f, 1.0f };
 		float paddingScale1 = 0.0f;
 		bool enableScaleOverLife = false;
+		bool lockXZRatio = false;
+		float depthToWidthRatio = 1.0f;
 		Vector3 endScaleMin = { 0.08f, 0.08f, 1.0f };
 		float paddingScale2 = 0.0f;
 		Vector3 endScaleMax = { 0.22f, 0.22f, 1.0f };
@@ -124,6 +127,7 @@ public:
 		bool enableLifeFade = true;
 		float fadeOutStartRatio = 0.7f;
 		uint32_t colorMode = 0;
+		bool interpolateColorRange = false;
 		Vector4 colorMin = { 0.8f, 0.35f, 0.25f, 0.65f };
 		Vector4 colorMax = { 1.0f, 0.75f, 0.45f, 0.95f };
 		Vector4 endColorMin = { 0.8f, 0.35f, 0.25f, 0.0f };
@@ -217,6 +221,7 @@ public:
 	void Reset();
 	void ClearParticles();
 	void Update();
+	void Update(float step);
 	// falseは既存粒子の描画だけ。発生/時間更新を止め、再生状態やbufferはResetしない。
 	void Draw(Camera* camera, bool advanceSimulation = true);
 	void DrawImGui(const char* windowTitle = "GPU Particle");
@@ -230,13 +235,30 @@ public:
 	bool IsInitialized() const;
 
 private:
+	friend class ParticleManager;
+	// 専用プレビューは素材の編集値を使うため、既存GPUエディターの既定設定を省ける。
+	bool InitializeResources(
+		ParticleCommon* common,
+		SrvManager* srv,
+		const std::string& textureFilePath,
+		bool loadDefaultConfig
+	);
+	// Component専用。描画の記録前に初期化し、以後のバーストでは素材を再適用しない。
+	bool InitializeComponent(ParticleCommon* common, SrvManager* srv, const ParticleEffectDesc& effect);
+	// 直前の提出完了後に一回だけ準備する。count=0は発生なしで既出粒を進める。
+	bool PrepareComponentStep(float delta, const Vector3& center, uint32_t count, uint32_t birthId);
+	struct RecordedStep { bool emitted = false, updated = false, drawn = false; };
+	RecordedStep RecordDraw(Camera* camera, bool advanceSimulation);
+	void ApplyEffectDesc(const ParticleEffectDesc& effect, bool allowAutoEmit);
+	// 専用実体が未記録か、最後の描画提出が解決済みのときだけ所有SRV/UAVを回収する。
+	void ReleaseOwnedDescriptors() noexcept;
 	bool CreateParticleResource();
-	void CreateConstantBuffers();
-	void CreateRootSignatures();
+	bool CreateConstantBuffers();
+	bool CreateRootSignatures();
 	void CreatePipelineStates();
 	void InitializeParticlesOnGPU();
-	void EmitParticlesOnGPU();
-	void UpdateParticlesOnGPU();
+	bool EmitParticlesOnGPU();
+	bool UpdateParticlesOnGPU();
 	void ApplyConfigToGpu();
 	bool ApplyTexture(const std::string& textureFilePath);
 	void CopyStringsToBuffers();
@@ -290,6 +312,11 @@ private:
 	bool needsInitialize_ = true;
 	float elapsedTime_ = 0.0f;
 	float deltaTime_ = 1.0f / 60.0f;
+	bool legacyStepPending_ = false; // 通常GPUは更新で受けた刻みを主Drawで一回使う。
+	uint32_t componentBirthId_ = 0;
+	// リプレイ対応の実体だけが所有する。u3はルートUAVなのでheapの追加枠は使わない。
+	Microsoft::WRL::ComPtr<ID3D12Resource> componentBirthIds_;
+	D3D12_RESOURCE_STATES componentBirthIdsState_ = D3D12_RESOURCE_STATE_COMMON;
 	Config config_;
 	char configPathBuffer_[256]{};
 	char texturePathBuffer_[256]{};

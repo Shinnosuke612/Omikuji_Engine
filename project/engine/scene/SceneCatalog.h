@@ -34,6 +34,12 @@ struct SceneStartupSettings {
 	SceneStartupMode release = SceneStartupMode::Runtime;
 };
 
+class SceneDocument;
+class SceneCatalog;
+
+// 現在のCatalogの素材ルートで原本を解決し、成功時だけ表示用背景と着弾面を同時に公開する。
+bool PrepareSceneVisualReference(SceneDocument& target, const SceneCatalog& catalog, std::string& diagnostic);
+
 class SceneCatalog {
 public:
 	bool Load(const std::string& settingsFilePath, std::string& errorMessage);

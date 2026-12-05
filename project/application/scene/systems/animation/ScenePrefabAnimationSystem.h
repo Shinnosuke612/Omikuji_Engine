@@ -59,6 +59,8 @@ public:
 	void DiscardPresentationsForEntities(const std::unordered_set<uint64_t>& entityIds);
 	// 未消費pulseを取り出して空にする。Event gateが開くまでUpdateをまたいで保持する。
 	std::vector<ScenePresentationCompletion> ConsumePresentationCompletions();
+	// 時間が連続しないTrackの対象を返す。子への伝播は姿勢の利用側で行う。
+	std::unordered_set<uint64_t> ConsumePoseDiscontinuities();
 	// 同じ内容世代のdocumentだけPose/activeを復元する。差替え済みなら無適用破棄。
 	void Clear(SceneDocument* document = nullptr);
 
@@ -96,6 +98,8 @@ private:
 		const PresentationRuntime& runtime);
 
 	std::unordered_map<uint64_t, AnimationRuntime> runtimes_;
+	std::unordered_set<uint64_t> poseDiscontinuities_;
+	void MarkClipDiscontinuity(const SceneDocument& document, uint64_t owner, const ScenePrefabAnimationClip& clip);
 	std::unordered_map<uint64_t, ScenePrefabAnimationClip> deathClips_;
 	std::unordered_set<uint64_t> deathParticipants_;
 	// Reset後もPlay前activeの退避はScene終了まで残し、Stop/Resetのactiveを変えない。

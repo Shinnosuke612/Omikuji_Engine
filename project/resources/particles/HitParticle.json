@@ -46,8 +46,8 @@
       "enableLifeFade": true,
       "fadeOutStartRatio": 0.7400000095367432,
       "isLooping": false,
-      "lifeTimeMax": 1.0,
-      "lifeTimeMin": 1.0,
+      "lifeTimeMax": 0.30000001192092896,
+      "lifeTimeMin": 0.10000000149011612,
       "loopDuration": 1.0,
       "loopPingPong": true
     },
@@ -66,13 +66,13 @@
         "baseVelocity": [
           0.0,
           0.0,
-          -0.10000000149011612
+          0.0
         ],
         "enableAcceleration": true,
         "velocityRandomRange": [
-          0.0,
-          0.0,
-          0.009999999776482582
+          30.0,
+          30.0,
+          30.0
         ]
       },
       "mode": "Linear",
@@ -92,8 +92,8 @@
           1.0
         ],
         "orbitStrength": 0.0,
-        "radius": 0.0,
-        "repulsionStrength": 105.19999694824219,
+        "radius": 15.149999618530273,
+        "repulsionStrength": 0.0,
         "useEmitterOffset": true
       },
       "sway": {
@@ -112,7 +112,7 @@
         "inwardSpeedMax": 0.0,
         "inwardSpeedMin": 0.0,
         "useEmitterOffset": true,
-        "verticalSpeedMax": -5.170000076293945,
+        "verticalSpeedMax": 0.0,
         "verticalSpeedMin": 0.0
       },
       "wind": {
@@ -234,26 +234,26 @@
         1.0
       ],
       "startScaleMax": [
-        0.10000000149011612,
-        0.10000000149011612,
-        0.10000000149011612
+        0.05000000074505806,
+        0.05000000074505806,
+        0.05000000074505806
       ],
       "startScaleMin": [
-        0.10000000149011612,
-        0.10000000149011612,
-        0.10000000149011612
+        0.05000000074505806,
+        0.05000000074505806,
+        0.05000000074505806
       ]
     }
   },
   "blendMode": "Add",
   "emitter": {
-    "count": 10,
-    "frequency": 0.10000000149011612,
+    "count": 28,
+    "frequency": 0.37400001287460327,
     "isActive": true,
     "spawnSize": [
       0.10000000149011612,
       0.10000000149011612,
-      0.0
+      0.10000000149011612
     ],
     "translate": [
       0.0,
@@ -301,5 +301,6 @@
     "thickness": 0.03999999910593033
   },
   "name": "HitParticle",
+  "simulationType": "CPU",
   "textureFilePath": "resources/circleEntity.png"
 }

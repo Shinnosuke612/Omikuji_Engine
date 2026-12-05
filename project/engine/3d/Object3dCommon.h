@@ -28,8 +28,25 @@ public: //メンバ関数
 	//共通描画設定
 	void SetCommonRenderState();
 	void SetCommonRenderState(CullMode cullMode);
+	// 現在のObject3Dルート署名とbindingを維持し、ガラスPSOだけへ切り替える。
+	// 利用可否は色と補助深度の描画前に同じCullModeで確認する。
+	bool HasVendingGlassPipeline(CullMode cullMode) const;
+	void SetVendingGlassPipeline(CullMode cullMode);
+	// 主HDRと通常深度が結合済みのときだけ使う。根本の照明バインドは通常モデルと共通。
+	bool HasAfterimagePipeline(CullMode cullMode) const;
+	void SetAfterimageRenderState(CullMode cullMode, float opacity);
 	// 通常PSOと同じbindingで、Editor虚像のDepth writeだけを無効にする。
 	void SetEditorGhostRenderState(CullMode cullMode);
+	enum class OcclusionPass { MainColor, ObjectDepthTag, BuildingDepth, FadeLayer };
+	enum class OcclusionCompositePass { LegacyOutline, ContinuousOutline, FadeLayer };
+	// 専用PSO一式を用意できる場合だけ主ビューから使う。
+	bool IsOcclusionReady() const { return occlusionReady_; }
+	void SetOcclusionRenderState(CullMode cullMode, OcclusionPass pass, bool tag);
+	bool IsContinuousFadeReady(bool withOutline) const {
+		return fadeReady_ && (!withOutline || continuousOutlinePipeline_.Get() != nullptr);
+	}
+	void DrawOcclusionComposite(const D3D12_GPU_DESCRIPTOR_HANDLE (&inputs)[4],
+		OcclusionCompositePass pass = OcclusionCompositePass::LegacyOutline);
 	void SetSkinningRenderState();
 	void SetSkinningRenderState(CullMode cullMode);
 	// Shadow passのCullModeに対応するPSOを設定する。既定Backは既存callerとの互換用。
@@ -58,6 +75,7 @@ private://非公開メンバ関数
 	//グラフィックパイプラインの生成
 	void GenerateGraphicsPipeline();
 	void GenerateSkinningGraphicsPipeline();
+	void GenerateOcclusionPipelines(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& modelDesc);
 	void GenerateSkinningComputePipeline();
 
 	// Skybox用グラフィックパイプラインの生成
@@ -79,6 +97,15 @@ private://メンバ変数
 	Microsoft::WRL::ComPtr < ID3D12RootSignature> rootSignature_ = nullptr;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> graphicsPipelineStates_
 		[static_cast<uint32_t>(CullMode::kCount)];
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> vendingGlassPipelineStates_
+		[static_cast<uint32_t>(CullMode::kCount)];
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> occlusionPipelineStates_[4][static_cast<uint32_t>(CullMode::kCount)];
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> occlusionCompositeRoot_;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> occlusionCompositePipeline_;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> fadeCompositePipeline_, continuousOutlinePipeline_;
+	bool occlusionReady_ = false;
+	bool fadeReady_ = false;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> afterimagePipelineStates_[static_cast<uint32_t>(CullMode::kCount)];
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> editorGhostPipelineStates_
 		[static_cast<uint32_t>(CullMode::kCount)];
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> skinningPipelineStates_

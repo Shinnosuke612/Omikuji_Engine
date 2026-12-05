@@ -1,4 +1,7 @@
-WEAPON HUNTER — 3Dモデル クレジット
+WEAPON HUNTER — 素材クレジット
+
+3Dモデル
+========
 
 Modern Building
 Imagery supplied by Blender Studio™ (@Blend_GUY)
@@ -55,3 +58,108 @@ https://sketchfab.com/KenVeel / https://sketchfab.com/Poligonik
 出典  https://sketchfab.com/3d-models/realistic-traffic-cone-3d-model-pbr-textured-9838f499534442f187798035f3aad2e0
 Creative Commons Attribution 4.0 International (CC BY 4.0)  |  https://creativecommons.org/licenses/by/4.0/
 変更  シーンでの配置・縮尺・必要に応じた回転。モデルファイルは未改変。
+
+BGM
+===
+
+Sound Wave
+作曲・配布  FLASH☆BEAT ／ OpenTracks（旧DOVA-SYNDROME）
+ファイル  BGM/Sound_Wave.mp3（タイトル）
+出典  https://opentracks.com/bgm/detail/6863
+
+Zero Defects
+作曲・配布  shimtone ／ OpenTracks（旧DOVA-SYNDROME）
+ファイル  BGM/Zero_Defects.mp3（ゲーム本編）
+出典  https://opentracks.com/bgm/detail/23903
+
+Foehn Wind
+作曲・配布  Heitaro Ashibe ／ OpenTracks（旧DOVA-SYNDROME）
+ファイル  BGM/Foehn_Wind.mp3（同梱）
+出典  https://opentracks.com/en/bgm/detail/22826
+
+Umbra Protocol
+作曲・配布  松浦洋介 ／ OpenTracks（旧DOVA-SYNDROME）
+ファイル  BGM/Umbra_Protocol.mp3（同梱）
+出典  https://opentracks.com/bgm/detail/22459
+
+Dear Childhood Friend
+作曲・配布  秋山裕和 ／ H/MIX GALLERY
+ファイル  Dear Childhood Friend.mp3（旧ゲームシーン・確認用Prefab）
+出典  https://www.hmix.net/music/n46.html
+
+OpenTracksの音源利用ライセンス（上記4曲）
+https://opentracks.com/help/articles/license/
+https://opentracks.com/help/articles/game_trpg/
+ゲーム内BGMへの利用は上記条件に従います。ゲームに含まれるOpenTracks音源の抽出およびゲーム外での利用を禁止します。本条件を守ってご利用ください。
+
+H/MIX GALLERY ご利用ガイド（Dear Childhood Friend）
+https://www.hmix.net/terms.html
+個人・同人ゲームや非商用利用は無料。個人・同人以外の商用ゲーム等では該当ライセンスが必要です。素材単体の再配布は禁止されています。
+
+効果音
+======
+
+雨 ５
+作者・配布  株式会社VSQ ／ VSQ plus+
+ファイル  SE/VSQSE_0651_rain_05.mp3（ゲーム本編）
+出典  https://vsq.co.jp/plus/sound/category_sub/weather/
+利用規約  https://vsq.co.jp/plus/tos/
+ゲーム内利用可。クレジットは任意。原状での頒布は禁止。
+
+落ちる01（金平糖の出現音）
+作者・配布  森田交一 ／ 魔王魂
+ファイル  SE/KonpeitoSpawn.wav（ゲーム本編のPrefab。配布MP3をPCM WAVへ変換）
+出典  https://maou.audio/se_sound_fall01/
+利用規約  https://maou.audio/rule/
+ゲームへの組み込み可。クレジットは任意。素材単体の再配布は禁止。
+
+金平糖取得音
+制作  本作オリジナル
+ファイル  SE/KonpeitoPickup.wav（ゲーム本編のPrefab）
+
+高速斬撃1・大砲1・衝撃
+作者・配布  株式会社しくみデザイン ／ Springin’ Sound Stock
+ファイル  SE/高速斬撃1.mp3、SE/大砲1.mp3、SE/衝撃.mp3（同梱）
+出典  https://www.springin.org/sound-stock/subcategory/attack/
+        https://www.springin.org/sound-stock/subcategory/gun/
+        https://www.springin.org/sound-stock/subcategory/damage/
+利用規約  https://www.springin.org/sound-stock/guideline/
+ゲーム内利用可。任意表記は「効果音：Springin’ Sound Stock」。素材単体の再配布は禁止。
+
+街の道路・雨が降る2
+作者・配布  効果音ラボ
+ファイル  SE/街の道路.mp3、SE/雨が降る2.mp3（同梱）
+出典  https://soundeffect-lab.info/sound/environment/
+利用規約  https://soundeffect-lab.info/agreement/
+ゲーム内利用可。クレジットは任意。素材としての再配布は禁止。
+
+トントントン001
+作者・配布  桜井冬樹 ／ 創作堂さくら紅葉（音源堂さくら紅葉）
+ファイル  s_s005.wav（同梱）
+出典  https://music.yukizakura.net/free/all_se.html （素材番号 s005）
+        https://yukizakura.net/
+利用規約  https://yukizakura.net/agreement.html
+フリー音源。ゲーム内利用可。配布元名またはURLの記載が必要。素材単体の転用・販売は禁止。
+
+フォント
+========
+
+全4種とも SIL Open Font License, Version 1.1（OFL-1.1）
+https://openfontlicense.org/open-font-license-official-text/
+著作権表示とライセンス原文は、同梱の以下の OFL.txt に収録。
+
+Fira Mono
+Copyright (c) 2012-2013, The Mozilla Corporation and Telefonica S.A.
+resources/font/Fira_Mono/OFL.txt
+
+Kiwi Maru
+Copyright 2020 The Kiwi Maru Project Authors (https://github.com/Kiwi-KawagotoKajiru/Kiwi-Maru)
+resources/font/Kiwi_Maru/OFL.txt
+
+Noto Sans JP
+Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+resources/font/Noto_Sans_JP/OFL.txt
+
+Zen Old Mincho
+Copyright 2021 The Zen Old Mincho Project Authors (https://github.com/googlefonts/zen-oldmincho)
+resources/font/Zen_Old_Mincho/OFL.txt

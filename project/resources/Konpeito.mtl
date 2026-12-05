@@ -1,0 +1,73 @@
+# Konpeito sugar shades; diffuse colors and facets carry the finish.
+
+newmtl PinkSugarShadow
+Ka 0.253 0.098 0.126
+Kd 0.843 0.327 0.421
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl PinkSugar
+Ka 0.294 0.114 0.147
+Kd 0.980 0.380 0.490
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl PinkSugarCrystal
+Ka 0.295 0.157 0.182
+Kd 0.985 0.523 0.607
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl YellowSugarShadow
+Ka 0.258 0.196 0.065
+Kd 0.860 0.654 0.215
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl YellowSugar
+Ka 0.300 0.228 0.075
+Kd 1.000 0.760 0.250
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl YellowSugarCrystal
+Ka 0.300 0.245 0.127
+Kd 1.000 0.815 0.422
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl SkySugarShadow
+Ka 0.070 0.188 0.258
+Kd 0.232 0.628 0.860
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl SkySugar
+Ka 0.081 0.219 0.300
+Kd 0.270 0.730 1.000
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl SkySugarCrystal
+Ka 0.131 0.238 0.300
+Kd 0.438 0.792 1.000
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2

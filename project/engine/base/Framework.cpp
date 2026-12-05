@@ -27,16 +27,25 @@ void Framework::Run() {
 
 	while (true) // ゲームループ
 	{
+#if defined(DEVELOPMENT)
+		EnemySpawnTrace::BeginFrame();
+#endif
 		// 毎フレーム更新
 		Update();
 
 		// 終了リクエストが来たら抜ける
 		if (IsEndRequest()) {
+#if defined(DEVELOPMENT)
+			EnemySpawnTrace::EndFrame();
+#endif
 			break;
 		}
 
 		// 描画
 		Draw();
+#if defined(DEVELOPMENT)
+		EnemySpawnTrace::EndFrame();
+#endif
 	}
 
 	// ゲームの終了

@@ -17,7 +17,7 @@ bool RuntimeBootstrap::Initialize(
 	}
 
 	runtimeSession_ = new RuntimeSession();
-	if (!runtimeSession_->Initialize(startScene.id, startScene.filePath)) {
+	if (!runtimeSession_->Initialize(startScene.id, startScene.filePath, sceneCatalog)) {
 		errorMessage = runtimeSession_->GetLastLoadError();
 		if (errorMessage.empty()) {
 			errorMessage =

@@ -135,6 +135,16 @@ void ParticleCommon::SetCommonRenderState() {
 	commandList->IASetVertexBuffers(0, 1, &vertexBufferView_);
 }
 
+bool ParticleCommon::SetSelectionAuraDisplayRenderState(CullMode cullMode) {
+	const uint32_t index = static_cast<uint32_t>(cullMode);
+	if (index >= static_cast<uint32_t>(CullMode::kCount) || !selectionAuraDisplayPipelineStates_[index]) return false;
+	auto* list = dxCommon_->GetCommandList();
+	list->SetGraphicsRootSignature(rootSignature_.Get());
+	list->SetPipelineState(selectionAuraDisplayPipelineStates_[index].Get());
+	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	return true;
+}
+
 void ParticleCommon::MakeRootSignature(){
 	HRESULT hr;
 
@@ -304,6 +314,21 @@ void ParticleCommon::GenerateGraphicsPipeline() {
 						)
 					);
 					assert(SUCCEEDED(hr));
+				}
+			}
+			if (blendIndex == static_cast<uint32_t>(BlendMode::kBlendModeAdd)) {
+				// 色の出力先だけを表示形式に切り替え、主深度とStencilは更新しない。
+				auto display = desc;
+				display.RTVFormats[0] = RenderFormats::kDisplayFormat;
+				display.DSVFormat = RenderFormats::kDepthDsvFormat;
+				display.DepthStencilState.DepthEnable = TRUE;
+				display.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+				display.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+				display.DepthStencilState.StencilEnable = FALSE;
+				auto& pipeline = selectionAuraDisplayPipelineStates_[cullIndex];
+				if (FAILED(dxCommon_->GetDevice()->CreateGraphicsPipelineState(&display, IID_PPV_ARGS(pipeline.ReleaseAndGetAddressOf())))) {
+					pipeline.Reset();
+					Logger::Log("[WeaponSelectionAura] Display pipeline creation failed; using the HUD marker.\n");
 				}
 			}
 		}

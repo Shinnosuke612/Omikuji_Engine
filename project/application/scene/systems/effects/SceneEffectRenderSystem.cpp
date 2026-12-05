@@ -186,7 +186,7 @@ void SceneEffectRenderSystem::DrawScenePass(
 	uint64_t skipEntityId,
 	SceneEnvironmentSystem& environmentSystem,
 	SceneObjectSystem& objectSystem,
-	bool advanceGpuSimulation, bool drawSharedParticles
+	bool advanceGpuSimulation, bool drawSharedParticles, uint64_t componentGpuScene
 ) {
 	// 通常構成では水面を先に描き、前景分離時は合成Passへ描画を遅延する。
 	if (!deferForegroundEffects_ && document) {
@@ -204,9 +204,9 @@ void SceneEffectRenderSystem::DrawScenePass(
 	if (boundaryRenderer_) boundaryRenderer_->Draw(camera, boundaryFrame_);
 
 	if (deferForegroundEffects_) {
-		if (drawSharedParticles) DrawParticles(document, camera, false, advanceGpuSimulation);
+		if (drawSharedParticles) DrawParticles(document, camera, false, advanceGpuSimulation, componentGpuScene);
 	} else {
-		if (drawSharedParticles) DrawParticles(document, camera, true, advanceGpuSimulation);
+		if (drawSharedParticles) DrawParticles(document, camera, true, advanceGpuSimulation, componentGpuScene);
 		if (camera && document) {
 			objectSystem.DrawSprites(*document, skipEntityId);
 		}
@@ -219,7 +219,7 @@ void SceneEffectRenderSystem::DrawForegroundPass(
 	uint64_t skipEntityId,
 	SceneEnvironmentSystem& environmentSystem,
 	SceneObjectSystem& objectSystem,
-	bool advanceGpuSimulation, bool drawSharedParticles
+	bool advanceGpuSimulation, bool drawSharedParticles, uint64_t componentGpuScene
 ) {
 	if (!camera) {
 		return;
@@ -232,7 +232,7 @@ void SceneEffectRenderSystem::DrawForegroundPass(
 			skipEntityId
 		);
 	}
-	if (drawSharedParticles) DrawParticles(document, camera, true, advanceGpuSimulation);
+	if (drawSharedParticles) DrawParticles(document, camera, true, advanceGpuSimulation, componentGpuScene);
 	if (document) {
 		objectSystem.DrawSprites(*document, skipEntityId);
 	}
@@ -242,7 +242,7 @@ void SceneEffectRenderSystem::DrawParticles(
 	const SceneDocument* document,
 	Camera* camera,
 	bool foreground,
-	bool advanceGpuSimulation
+	bool advanceGpuSimulation, uint64_t componentGpuScene
 ) const {
 	if (!camera) {
 		return;
@@ -260,12 +260,16 @@ void SceneEffectRenderSystem::DrawParticles(
 			: ParticleManager::WaterDrawMode::kRefracted;
 		particleManager->RefreshCpuParticleInstancesForCamera(camera, filter);
 		particleManager->Draw(!foreground, advanceGpuSimulation);
+		if (!foreground && componentGpuScene && document)
+			particleManager->DrawComponentGpuFrame(componentGpuScene, document->GetContentGeneration(), camera);
 		return;
 	}
 
 	if (foreground) {
 		particleManager->RefreshCpuParticleInstancesForCamera(camera);
 		particleManager->Draw(true, advanceGpuSimulation);
+		if (componentGpuScene && document)
+			particleManager->DrawComponentGpuFrame(componentGpuScene, document->GetContentGeneration(), camera);
 	}
 }
 

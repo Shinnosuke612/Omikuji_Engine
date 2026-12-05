@@ -413,12 +413,18 @@ bool TextureManager::LoadTexture(
 	const auto resolvedPath = EditableResourcePath::ResolveResource(logicalPath);
 	DecodedTexture decoded;
 	std::string error;
+#if defined(DEVELOPMENT)
+	const auto decodeStart = TitleAssetTrace::Start();
+#endif
 	if (!TryDecodeTextureFile(resolvedPath, colorSpace, decoded, error)) {
 		Logger::Log("Failed to load texture: " + filePath + " (" + error + ")\n");
 		failedTextureKeys.insert(filePath);
 		return false;
 	}
 
+#if defined(DEVELOPMENT)
+	TitleAssetTrace::Finish(decodeStart, "image_file_decode", filePath, decoded.image.GetPixelsSize());
+#endif
 	const bool registered = RegisterTexture(filePath, decoded.image, decoded.metadata);
 	if (registered) {
 		failedTextureKeys.erase(filePath);
@@ -601,12 +607,18 @@ bool TextureManager::LoadTextureFromMemory(
 	}
 	DecodedTexture decoded;
 	std::string error;
+#if defined(DEVELOPMENT)
+	const auto decodeStart = TitleAssetTrace::Start();
+#endif
 	if (!TryDecodeTextureMemory(data, dataSize, formatHint, colorSpace, decoded, error)) {
 		Logger::Log("Failed to load embedded texture: " + textureKey + " (" + error + ")\n");
 		failedTextureKeys.insert(textureKey);
 		return false;
 	}
 
+#if defined(DEVELOPMENT)
+	TitleAssetTrace::Finish(decodeStart, "image_embedded_decode", textureKey, decoded.image.GetPixelsSize());
+#endif
 	const bool registered = RegisterTexture(textureKey, decoded.image, decoded.metadata);
 	if (registered) {
 		failedTextureKeys.erase(textureKey);
@@ -708,10 +720,17 @@ bool TextureManager::RegisterTexture(
 	}
 
 	DirectX::ScratchImage mipImages{};
+#if defined(DEVELOPMENT)
+	const auto mipStart = TitleAssetTrace::Start();
+#endif
 	const DirectX::ScratchImage* uploadImage = TryBuildTextureMipChain(loadedImage, metadata, mipImages)
 		? &mipImages
 		: &loadedImage;
 
+#if defined(DEVELOPMENT)
+	TitleAssetTrace::Finish(mipStart, "image_mip_step", textureKey);
+	const auto uploadStart = TitleAssetTrace::Start();
+#endif
 	TextureData candidate{};
 	candidate.metadata = uploadImage->GetMetadata();
 	candidate.resource = dxCommon->CreateTextureResource(candidate.metadata);
@@ -757,7 +776,14 @@ bool TextureManager::RegisterTexture(
 		return false;
 	}
 
+#if defined(DEVELOPMENT)
+	TitleAssetTrace::Finish(uploadStart, "image_upload_record", textureKey, uploadImage->GetPixelsSize());
+	const auto submitStart = TitleAssetTrace::Start();
+#endif
 	dxCommon->ExecuteCommandListAndWait();
+#if defined(DEVELOPMENT)
+	TitleAssetTrace::Finish(submitStart, "image_submit_and_wait", textureKey);
+#endif
 	dxCommon->GetDevice()->CreateShaderResourceView(
 		candidate.resource.Get(),
 		&srvDesc,
@@ -821,6 +847,19 @@ bool TextureManager::UpdateTextureFromPixels(
 
 bool TextureManager::HasTexture(const std::string& textureKey) const {
 	return textureDatas.contains(textureKey);
+}
+
+bool TextureManager::TryRetainLoadedTexture2D(const std::string& filePath,
+	Microsoft::WRL::ComPtr<ID3D12Resource>& resource, DXGI_FORMAT& srvFormat) const {
+	const auto found = textureDatas.find(filePath);
+	if (found == textureDatas.end()) return false;
+	const auto& texture = found->second;
+	if (!texture.resource || !srvManager || !srvManager->IsAllocated(texture.srvIndex) ||
+		texture.metadata.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || texture.metadata.IsCubemap() ||
+		texture.metadata.arraySize != 1 || texture.metadata.format == DXGI_FORMAT_UNKNOWN) return false;
+	resource = texture.resource;
+	srvFormat = texture.metadata.format;
+	return true;
 }
 
 bool TextureManager::ReleaseTexture(const std::string& textureKey) {

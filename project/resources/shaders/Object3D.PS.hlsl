@@ -1,4 +1,4 @@
-// 役割: 3Dモデルへライティング、環境反射、影を適用するピクセルシェーダー。
+// 役割: 3Dモデルの色、一棟ごとのフェード合成、補助深度・タグ、遮蔽輪郭を出力する。
 #include "Object3D.hlsli"
 
 Texture2D gTexture : register(t0);
@@ -125,6 +125,29 @@ void ApplyDissolve(float2 texcoord, float3 worldPosition)
     }
 }
 
+// 色と補助深度でテクスチャの抜き、Dissolve、材質の完全透明を共有する。
+float4 SampleVisibleMaterial(VertexShaderOutput input)
+{
+    float2 uv = mul(float4(input.texcoord, 0.0f, 1.0f), gUvTransform).xy;
+    float4 color = gTexture.Sample(gSampler, uv);
+    if (color.a <= 0.5f || gMaterialColor.a * color.a == 0.0f)
+        discard;
+    ApplyDissolve(uv, input.worldPosition);
+    return color;
+}
+
+float OcclusionTag(VertexShaderOutput input) : SV_TARGET0
+{
+    SampleVisibleMaterial(input);
+    // 補助PSOでは b4 を勝者タグとして使い、ディザーを掛けない。
+    return gModelCoverage;
+}
+
+void OcclusionDepth(VertexShaderOutput input)
+{
+    SampleVisibleMaterial(input);
+}
+
 float3 CalcHalfLambertDiffuse(
     float3 baseColor,
     float3 lightColor,
@@ -195,19 +218,12 @@ float CalcShadowVisibility(ShadowInfo shadow, float3 worldPosition, float3 norma
     return lerp(1.0f - shadow.strength, 1.0f, lit);
 }
 
-PixelShaderOutput main(VertexShaderOutput input)
+PixelShaderOutput ShadeModel(VertexShaderOutput input, bool ditherCoverage)
 {
     PixelShaderOutput output;
 
-    float4 transformedUV = mul(float4(input.texcoord, 0.0f, 1.0f), gUvTransform);
-    float4 textureColor = gTexture.Sample(gSampler, transformedUV.xy);
-
-    if (textureColor.a <= 0.5f)
-    {
-        discard;
-    }
-    ApplyDissolve(transformedUV.xy, input.worldPosition);
-    if (gModelCoverage < 1.0f)
+    float4 textureColor = SampleVisibleMaterial(input);
+    if (ditherCoverage && gModelCoverage < 1.0f)
     {
         // 画素を間引いて、残る部分の深度テストと書き込みを通常の描画と揃える。
         static const uint bayer8x8[64] =
@@ -350,10 +366,77 @@ PixelShaderOutput main(VertexShaderOutput input)
             gEmissiveIntensity;
     }
 
-    if (output.color.a == 0.0f)
-    {
-        discard;
-    }
-
     return output;
+}
+
+PixelShaderOutput main(VertexShaderOutput input)
+{
+    return ShadeModel(input, true);
+}
+
+PixelShaderOutput FadeBuildingLayer(VertexShaderOutput input)
+{
+    PixelShaderOutput output = ShadeModel(input, false);
+    output.color.a *= gModelCoverage;
+    return output;
+}
+
+// t3/t4は輪郭時に通常物タグ・深度、棟合成時に一時HDR色・深度として借りる。
+Texture2D<float4> gOcclusionColorOrTag : register(t3);
+Texture2D<float> gOcclusionObjectDepth : register(t4);
+Texture2D<float> gOcclusionBuildingDepth : register(t5);
+Texture2D<float> gOcclusionMainDepth : register(t6);
+
+// 比較する深度はすべて同じD24のSRVから得る。等値は遮蔽としない。
+bool IsOccludedTarget(int2 pixel, float objectDepth, bool continuous)
+{
+    return gOcclusionColorOrTag.Load(int3(pixel, 0)).r > 0.5f &&
+        gOcclusionBuildingDepth.Load(int3(pixel, 0)) < objectDepth &&
+        (!continuous || gOcclusionMainDepth.Load(int3(pixel, 0)) >= objectDepth);
+}
+
+float4 ShadeOcclusionOutline(float4 position, bool continuous)
+{
+    int2 pixel = int2(position.xy);
+    float objectDepth = gOcclusionObjectDepth.Load(int3(pixel, 0));
+    if (!IsOccludedTarget(pixel, objectDepth, continuous) ||
+        (!continuous && gOcclusionMainDepth.Load(int3(pixel, 0)) >= objectDepth))
+        discard;
+
+    uint width, height;
+    gOcclusionColorOrTag.GetDimensions(width, height);
+    for (int y = -2; y <= 2; ++y)
+    {
+        for (int x = -2; x <= 2; ++x)
+        {
+            if (x * x + y * y == 0 || x * x + y * y > 4)
+                continue;
+            int2 neighbor = pixel + int2(x, y);
+            if (any(neighbor < 0) || any(neighbor >= int2(width, height)))
+                continue;
+            if (!IsOccludedTarget(neighbor, gOcclusionObjectDepth.Load(int3(neighbor, 0)), continuous))
+                return float4(0.28f, 0.78f, 1.0f, 0.80f);
+        }
+    }
+    discard;
+    return 0.0f;
+}
+
+float4 OcclusionComposite(float4 position : SV_POSITION) : SV_TARGET0
+{
+    return ShadeOcclusionOutline(position, false);
+}
+
+float4 FadeBuildingOutline(float4 position : SV_POSITION) : SV_TARGET0
+{
+    return ShadeOcclusionOutline(position, true);
+}
+
+float4 FadeBuildingComposite(float4 position : SV_POSITION) : SV_TARGET0
+{
+    const int3 samplePosition = int3(int2(position.xy), 0);
+    const float4 surface = gOcclusionColorOrTag.Load(samplePosition);
+    if (surface.a <= 0.0f || gOcclusionObjectDepth.Load(samplePosition) >= gOcclusionMainDepth.Load(samplePosition))
+        discard;
+    return surface;
 }

@@ -79,10 +79,10 @@ namespace {
 		return stream.str();
 	}
 
-	std::string GeneratedObjectFileName(const std::filesystem::path& projectRelativePath, std::size_t ordinal) {
-		std::ostringstream stream;
-		stream << "$(IntDir)src_" << ordinal << '_' << Fnv1a64(projectRelativePath.lexically_normal().generic_string()) << ".obj";
-		return stream.str();
+	std::string GeneratedObjectFileName(const std::filesystem::path& projectRelativePath) {
+		// 登録順や作業ルートが変わっても同じ翻訳単位のOBJ名を再利用する。
+		const auto normalized = projectRelativePath.lexically_normal().generic_u8string();
+		return "$(IntDir)src_" + Fnv1a64(std::string(normalized.begin(), normalized.end())) + ".obj";
 	}
 
 	bool IsProjectSourcePath(const std::filesystem::path& path, const wchar_t* expected) {
@@ -206,7 +206,8 @@ namespace {
 		}
 	}
 
-	std::string BuildProject(const SolutionGenerationModel& model, const SolutionGenerationTarget& target, const SolutionGenerationTarget& engine, const SolutionGenerationTarget& game, const SolutionGenerationTarget& host) {
+	bool BuildProject(const SolutionGenerationModel& model, const SolutionGenerationTarget& target, const SolutionGenerationTarget& engine, const SolutionGenerationTarget& game, const SolutionGenerationTarget& host,
+		std::string& content, std::string& errorMessage) {
 		const bool isHost = target.kind == SolutionGenerationTargetKind::Host;
 		const bool isGame = target.kind == SolutionGenerationTargetKind::Game;
 		const bool hasJsonPchSources = HasJsonPchSources(target);
@@ -218,7 +219,18 @@ namespace {
 		output << "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.props\" />\r\n  <Import Project=\"$(MSBuildThisFileDirectory)" << EscapeXml(host.name) << ".Common.props\" />\r\n";
 		if (hasJsonPchSources) WriteJsonPchProperties(output);
 		output << "  <ItemGroup>\r\n";
-		std::size_t compileOrdinal = 0;
+		std::map<std::string, std::filesystem::path> sourcesByObjectFileName;
+		const auto beginCompileItem = [&](const std::filesystem::path& source, const std::string& objectFileName) {
+			// 外部ソースとPCH専用CPPも同じターゲットの中間出力先を共有する。
+			const auto [existing, inserted] = sourcesByObjectFileName.try_emplace(objectFileName, source);
+			if (!inserted) {
+				errorMessage = "Object file name collision in target " + target.name + ": " + objectFileName
+					+ " (" + StringUtility::ToUtf8(existing->second) + " and " + StringUtility::ToUtf8(source) + ").";
+				return false;
+			}
+			output << "    <ClCompile Include=\"" << MsBuildSourcePath(source) << "\"><ObjectFileName>" << objectFileName << "</ObjectFileName>";
+			return true;
+		};
 		if (target.kind == SolutionGenerationTargetKind::Engine) {
 			const std::initializer_list<std::filesystem::path> engineExternalSources = {
 				"externals/ImGuizmo/ImGuizmo.cpp",
@@ -231,17 +243,15 @@ namespace {
 				"externals/imgui/imgui_widgets.cpp"
 			};
 			for (const std::filesystem::path& externalSource : engineExternalSources) {
-				output << "    <ClCompile Include=\"" << MsBuildSourcePath(externalSource) << "\"><ObjectFileName>" << GeneratedObjectFileName(externalSource, compileOrdinal++) << "</ObjectFileName>";
-				// 登録順を保ち、デモ除外によって後続ソースのOBJ名が変わることを防ぐ。
+				if (!beginCompileItem(externalSource, GeneratedObjectFileName(externalSource))) return false;
 				if (externalSource == "externals/imgui/imgui_demo.cpp") output << "<ExcludedFromBuild>true</ExcludedFromBuild>";
 				output << "</ClCompile>\r\n";
 			}
 		}
 		for (const SolutionGenerationSourceFile& file : target.sourceFiles) if (file.kind == SolutionGenerationFileKind::Compile) {
 			const bool isJsonPchCreator = target.kind == SolutionGenerationTargetKind::Engine && IsProjectSourcePath(file.projectRelativePath, L"engine/pch/JsonPch.cpp");
-			// 専用CPPを通常のordinalから外し、既存ソースのOBJ名を維持する。
-			const std::string objectFileName = isJsonPchCreator ? "$(IntDir)cg_json_pch.obj" : GeneratedObjectFileName(file.projectRelativePath, compileOrdinal++);
-			output << "    <ClCompile Include=\"" << MsBuildSourcePath(file.projectRelativePath) << "\"><ObjectFileName>" << objectFileName << "</ObjectFileName>";
+			const std::string objectFileName = isJsonPchCreator ? "$(IntDir)cg_json_pch.obj" : GeneratedObjectFileName(file.projectRelativePath);
+			if (!beginCompileItem(file.projectRelativePath, objectFileName)) return false;
 			// DebugのEditor UIは標準COFFのセクション上限を超えるため、この翻訳単位だけ拡張形式にする。
 			if (target.kind == SolutionGenerationTargetKind::Engine && IsProjectSourcePath(file.projectRelativePath, L"engine/base/ImGuiManager.cpp")) {
 				output << "<AdditionalOptions Condition=\"'$(Configuration)|$(Platform)'=='Debug|x64'\">/bigobj %(AdditionalOptions)</AdditionalOptions>";
@@ -259,8 +269,9 @@ namespace {
 		else if (isGame) output << "  <ItemGroup><ProjectReference Include=\"" << EscapeXml(engine.name) << ".vcxproj\"><Project>" << engine.stableGuid << "</Project></ProjectReference></ItemGroup>\r\n";
 		output << "  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.targets\" />\r\n";
 		// JSONバックアップの復旧経路は残し、制作用データと確認済みの不要バックアップだけをコピー対象外にする。
-		if (isHost) output << "  <Target Name=\"CopyRuntimeDlls\" AfterTargets=\"Build\"><ItemGroup><RuntimeDll Include=\"$(WindowsSdkDir)Redist\\D3D\\x64\\dxcompiler.dll\" Condition=\"!Exists('$(TargetDir)dxcompiler.dll')\" /><RuntimeDll Include=\"$(WindowsSdkDir)Redist\\D3D\\x64\\dxil.dll\" Condition=\"!Exists('$(TargetDir)dxil.dll')\" /></ItemGroup><Copy SourceFiles=\"@(RuntimeDll)\" DestinationFolder=\"$(TargetDir)\" SkipUnchangedFiles=\"true\" Condition=\"'@(RuntimeDll)' != ''\" /></Target>\r\n  <Target Name=\"CopyRuntimeAssets\" AfterTargets=\"Build\"><ItemGroup><RuntimeResource Include=\"$(CGProjectSourceRoot)resources\\**\\*\" Exclude=\"$(CGProjectSourceRoot)resources\\**\\*.blend;$(CGProjectSourceRoot)resources\\skyboxes\\generated_space.dds.bak;$(CGProjectSourceRoot)resources\\scenes\\title_presentation_verify.scene.json.bak\" /></ItemGroup><Copy SourceFiles=\"@(RuntimeResource)\" DestinationFiles=\"@(RuntimeResource->'$(TargetDir)resources\\%(RecursiveDir)%(Filename)%(Extension)')\" SkipUnchangedFiles=\"true\" /></Target>\r\n";
-		return output.str() + "</Project>\r\n";
+		if (isHost) output << "  <Target Name=\"CopyRuntimeDlls\" AfterTargets=\"Build\"><ItemGroup><RuntimeDll Include=\"$(WindowsSdkDir)Redist\\D3D\\x64\\dxcompiler.dll\" Condition=\"!Exists('$(TargetDir)dxcompiler.dll')\" /><RuntimeDll Include=\"$(WindowsSdkDir)Redist\\D3D\\x64\\dxil.dll\" Condition=\"!Exists('$(TargetDir)dxil.dll')\" /></ItemGroup><Copy SourceFiles=\"@(RuntimeDll)\" DestinationFolder=\"$(TargetDir)\" SkipUnchangedFiles=\"true\" Condition=\"'@(RuntimeDll)' != ''\" /></Target>\r\n  <Target Name=\"CopyRuntimeAssets\" AfterTargets=\"Build\"><ItemGroup><RuntimeResource Include=\"$(CGProjectSourceRoot)resources\\**\\*\" Exclude=\"$(CGProjectSourceRoot)resources\\**\\*.blend;$(CGProjectSourceRoot)resources\\skyboxes\\generated_space.dds.bak;$(CGProjectSourceRoot)resources\\scenes\\title_presentation_verify.scene.json.bak;$(CGProjectSourceRoot)resources\\font\\*.zip\" /></ItemGroup><Copy SourceFiles=\"@(RuntimeResource)\" DestinationFiles=\"@(RuntimeResource->'$(TargetDir)resources\\%(RecursiveDir)%(Filename)%(Extension)')\" SkipUnchangedFiles=\"true\" /></Target>\r\n";
+		content = output.str() + "</Project>\r\n";
+		return true;
 	}
 
 	std::string GameFilterPath(const std::filesystem::path& sourcePath) {
@@ -352,6 +363,12 @@ bool SolutionGenerationEmitter::EmitPreview(const SolutionGenerationModel& model
 		errorMessage = "Solution generation artifact directory is invalid.";
 		return false;
 	}
+	std::string engineProject;
+	std::string gameProject;
+	std::string hostProject;
+	if (!BuildProject(model, *engine, *engine, *game, *host, engineProject, errorMessage) ||
+		!BuildProject(model, *game, *engine, *game, *host, gameProject, errorMessage) ||
+		!BuildProject(model, *host, *engine, *game, *host, hostProject, errorMessage)) return false;
 	const std::filesystem::path generated = root / artifactRelativeDirectory;
 	std::filesystem::create_directories(generated, error);
 	if (error || !IsPathWithin(generated, root)) {
@@ -360,11 +377,11 @@ bool SolutionGenerationEmitter::EmitPreview(const SolutionGenerationModel& model
 	}
 	const std::map<std::filesystem::path, std::string> artifacts = {
 		{ artifactRelativeDirectory / StringUtility::ToPath(host->name + ".sln"), BuildSolution(model, *engine, *game, *host) },
-		{ artifactRelativeDirectory / StringUtility::ToPath(engine->name + ".vcxproj"), BuildProject(model, *engine, *engine, *game, *host) },
+		{ artifactRelativeDirectory / StringUtility::ToPath(engine->name + ".vcxproj"), engineProject },
 		{ artifactRelativeDirectory / StringUtility::ToPath(engine->name + ".vcxproj.filters"), BuildFilters(*engine) },
-		{ artifactRelativeDirectory / StringUtility::ToPath(game->name + ".vcxproj"), BuildProject(model, *game, *engine, *game, *host) },
+		{ artifactRelativeDirectory / StringUtility::ToPath(game->name + ".vcxproj"), gameProject },
 		{ artifactRelativeDirectory / StringUtility::ToPath(game->name + ".vcxproj.filters"), BuildFilters(*game) },
-		{ artifactRelativeDirectory / StringUtility::ToPath(host->name + ".vcxproj"), BuildProject(model, *host, *engine, *game, *host) },
+		{ artifactRelativeDirectory / StringUtility::ToPath(host->name + ".vcxproj"), hostProject },
 		{ artifactRelativeDirectory / StringUtility::ToPath(host->name + ".vcxproj.filters"), BuildFilters(*host) },
 		{ artifactRelativeDirectory / StringUtility::ToPath(host->name + ".Common.props"), BuildProps(model) }
 	};
@@ -397,7 +414,7 @@ bool SolutionGenerationEmitter::EmitPreview(const SolutionGenerationModel& model
 
 std::string SolutionGenerationEmitter::ComputeInputIdentity(const SolutionGenerationModel& model) const {
 	std::ostringstream input;
-	input << (model.outputLayout == SolutionGenerationLayout::ProjectFilesV2 ? "cg3.solution-generation/input/v12\nlayout=project-files-v2\n" : "cg3.solution-generation/input/v10\nlayout=grouped-v1\n");
+	input << (model.outputLayout == SolutionGenerationLayout::ProjectFilesV2 ? "cg3.solution-generation/input/v12\nlayout=project-files-v2\n" : "cg3.solution-generation/input/v11\nlayout=grouped-v1\n");
 	if (model.outputLayout == SolutionGenerationLayout::ProjectFilesV2) input << "policy=" << kPolicyRevision << '\n';
 	std::error_code relativeError;
 	const std::filesystem::path artifactRelativeDirectory = std::filesystem::relative(model.artifactDirectory, model.projectRoot, relativeError).lexically_normal();

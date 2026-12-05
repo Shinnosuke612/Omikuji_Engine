@@ -121,7 +121,8 @@ void SceneEnemySystem::Update(
 	const SceneHitReactionSystem& hitReactionSystem,
 	const SceneStateMachineSystem& stateMachineSystem,
 	float deltaTime,
-	uint64_t runtimePlayerEntityId
+	uint64_t runtimePlayerEntityId,
+	SceneParticleMovementObservation* movement
 ) {
 	positioningRequests_.clear();
 	if (++positioningFrameToken_ == 0) ++positioningFrameToken_;
@@ -429,7 +430,9 @@ void SceneEnemySystem::Update(
 			if (binding.body) {
 				binding.body->velocity.x = direction.x * behavior->enemyMoveSpeed;
 				binding.body->velocity.z = direction.z * behavior->enemyMoveSpeed;
+				if (movement) movement->voluntaryVelocity[binding.body] = binding.body->velocity;
 			} else {
+				const Vector3 start = transform.translate;
 				transform.translate = Math::Add(
 					transform.translate,
 					Math::Multiply(
@@ -437,10 +440,12 @@ void SceneEnemySystem::Update(
 						behavior->enemyMoveSpeed * deltaTime
 					)
 				);
+				if (movement) movement->voluntaryLocalDelta[binding.entityId] = Math::Subtract(transform.translate, start);
 			}
 		} else if (binding.body) {
 			binding.body->velocity.x = 0.0f;
 			binding.body->velocity.z = 0.0f;
+			if (movement) movement->voluntaryVelocity.erase(binding.body);
 		}
 		binding.object->Update();
 		binding.entity->transform.translate = transform.translate;
@@ -461,7 +466,8 @@ void SceneEnemySystem::Update(
 }
 
 void SceneEnemySystem::ApplyMovementStops(
-	const std::vector<SceneRuntimeObjectBinding>& bindings
+	const std::vector<SceneRuntimeObjectBinding>& bindings,
+	SceneParticleMovementObservation* movement
 ) const {
 	for (const SceneRuntimeObjectBinding& binding : bindings) {
 		if (!binding.entity || !binding.body) {
@@ -472,6 +478,7 @@ void SceneEnemySystem::ApplyMovementStops(
 			continue;
 		}
 		StopHorizontalMovement(binding.body);
+		if (movement) movement->voluntaryVelocity.erase(binding.body);
 	}
 }
 
@@ -815,6 +822,9 @@ void SceneEnemySystem::PrepareChargeFrame(SceneDocument& document, const std::ve
 				c.poseId = pose->id; c.base = pose->transform; c.ownsPose = true; c.restorePose = false;
 			}
 			c.serial = nextChargeSerial_++; c.travelled = c.elapsed = 0; c.offset = {};
+			c.bodyAnimation = behavior->enemyCharge.bodyAnimation;
+			c.usesBodyAnimation.reset();
+			c.bodyLaunchProgress = 0.0f;
 			c.rotation = MakeIdentityQuaternion();
 			c.phase = SceneEnemyChargePhase::Aim; c.end = SceneEnemyChargeEnd::None; c.firstWait = false;
 			c.damage = 0; c.hitCount = 0; c.achieved = 0; c.counted.clear(); c.ruleScope = -2;
@@ -847,6 +857,7 @@ void SceneEnemySystem::AcceptChargePhysics(SceneDocument& document, const std::v
 		if(spent>0 && c.frameDelta>0)c.framePhases.push_back({SceneEnemyChargePhase::Charge,std::clamp(c.cursor/c.frameDelta,0.0f,1.0f)});
 		if (setting.poseEnabled) {
 			const float rate = setting.leanSeconds > 0 ? Math::SmoothStep(std::clamp(c.elapsed / setting.leanSeconds, 0.0f, 1.0f)) : 1.0f;
+			c.bodyLaunchProgress = rate;
 			c.rotation = Slerp(ChargeRotation(setting.axis, -setting.backAngle),
 				ChargeRotation(setting.axis, setting.forwardAngle), rate);
 			c.offset = Math::Add(Math::Multiply(setting.aimOffset, 1.0f - rate), Math::Multiply(setting.chargeOffset, rate));
@@ -907,6 +918,19 @@ SceneHitReactionDecision SceneEnemySystem::EvaluateAcceptedHit(SceneDocument& do
 	return decision;
 }
 
+void SceneEnemySystem::InterruptForParry(SceneDocument& document, uint64_t owner, float duration) {
+	const auto it = runtimes_.find(owner);
+	if (it == runtimes_.end() || !it->second.positioning) return;
+	auto& c = it->second.charge;
+	if (c.contentGeneration != document.GetContentGeneration() || c.phase == SceneEnemyChargePhase::Idle) return;
+	c.interruptedThisFrame = true;
+	c.phase = SceneEnemyChargePhase::Interrupted;
+	c.end = SceneEnemyChargeEnd::Interrupted;
+	c.elapsed = 0;
+	c.reactionRemaining = duration;
+	SetHitBoxActive(document.FindEntity(c.hitBoxId), false);
+}
+
 std::vector<uint64_t> SceneEnemySystem::FinishChargeCombat(SceneDocument& document, const SceneStatSystem& stats,
 	const std::vector<SceneRuntimeObjectBinding>& bindings) {
 	std::vector<uint64_t> changed;
@@ -932,7 +956,15 @@ std::vector<uint64_t> SceneEnemySystem::FinishChargeCombat(SceneDocument& docume
 	return changed;
 }
 
-std::vector<uint64_t> SceneEnemySystem::ApplyChargePoses(SceneDocument& document) {
+bool SceneEnemySystem::OwnsLocomotionPose(uint64_t entityId) const {
+	const auto found = runtimes_.find(entityId);
+	return found != runtimes_.end() &&
+		(found->second.phase != AttackPhase::None || found->second.charge.phase != SceneEnemyChargePhase::Idle ||
+			found->second.charge.restorePose);
+}
+
+std::vector<uint64_t> SceneEnemySystem::ApplyChargePoses(SceneDocument& document,
+	const std::function<bool(uint64_t, const std::string*, float)>& sampleBody) {
 	std::vector<uint64_t> changed;
 	for (auto& [id, runtime] : runtimes_) {
 		auto& c = runtime.charge;
@@ -943,9 +975,38 @@ std::vector<uint64_t> SceneEnemySystem::ApplyChargePoses(SceneDocument& document
 		const auto* owner = document.FindEntity(id);
 		const auto* behavior = owner ? SceneEntityQuery::FindComponent(*owner, "EnemyBehavior") : nullptr;
 		if (!pose || !c.ownsPose) continue;
-		if (c.restorePose || !behavior) { pose->transform = c.base; c.ownsPose = c.restorePose = false; }
-		else pose->transform = ScenePrefabAnimationEvaluator::EvaluateAttackPose(c.base, c.rotation,
-			behavior->enemyCharge.pivot, c.offset);
+		if (c.restorePose || !behavior) {
+			if (c.usesBodyAnimation.value_or(false)) sampleBody(c.poseId, nullptr, 0.0f);
+			pose->transform = c.base;
+			c.ownsPose = c.restorePose = false;
+		} else {
+			const auto& settings = behavior->enemyCharge;
+			if (!c.bodyAnimation.empty() && c.usesBodyAnimation.value_or(true)) {
+				const auto progress = [&](float duration) {
+					return duration > 0.0f ? Math::SmoothStep(std::clamp(c.elapsed / duration, 0.0f, 1.0f)) : 1.0f;
+				};
+				// 0 / 1/4 / 1/2 / 3/4 / 1 は基準、Aim完了、Locked完了、低い突進姿勢、復帰完了。
+				constexpr float tacklePose = 0.75f;
+				const float launch = 0.5f + 0.25f * c.bodyLaunchProgress;
+				float sample = launch;
+				if (c.phase == SceneEnemyChargePhase::Aim) sample = 0.25f * progress(c.aim);
+				if (c.phase == SceneEnemyChargePhase::Locked) sample = 0.25f + 0.25f * progress(c.locked);
+				if (c.phase == SceneEnemyChargePhase::Returning) {
+					const float rate = progress(settings.returnSeconds);
+					// 早期接触では到達した姿勢から戻す。復帰に入ってからさらに深く沈み込ませない。
+					sample = launch >= tacklePose ? tacklePose + (1.0f - tacklePose) * rate : launch * (1.0f - rate);
+				}
+				if (c.phase == SceneEnemyChargePhase::Interrupted || c.end == SceneEnemyChargeEnd::Interrupted ||
+					c.end == SceneEnemyChargeEnd::Invalid) {
+					if (c.usesBodyAnimation.value_or(false)) sampleBody(c.poseId, nullptr, 0.0f);
+				} else {
+					const bool sampled = sampleBody(c.poseId, &c.bodyAnimation, sample);
+					if (!c.usesBodyAnimation.has_value()) c.usesBodyAnimation = sampled;
+				}
+			}
+			pose->transform = c.usesBodyAnimation.value_or(false) ? c.base :
+				ScenePrefabAnimationEvaluator::EvaluateAttackPose(c.base, c.rotation, settings.pivot, c.offset);
+		}
 		changed.push_back(pose->id);
 	}
 	return changed;

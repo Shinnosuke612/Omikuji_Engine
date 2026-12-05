@@ -47,4 +47,6 @@ public:
 	};
 
 	bool Rasterize(const Settings& settings, Bitmap& bitmap) const;
+	// TextRenderer.fontFamilyに保存する名前。返す一覧はプロセスの終了まで有効。
+	static const std::vector<std::string>& BundledFontFamilies();
 };

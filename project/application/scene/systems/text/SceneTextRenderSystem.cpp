@@ -57,6 +57,13 @@ namespace {
 		return settings;
 	}
 
+	bool HasTextInk(const TextRasterizer::Bitmap& bitmap) {
+		for (size_t alpha = 3; alpha < bitmap.bgraPixels.size(); alpha += 4) {
+			if (bitmap.bgraPixels[alpha] != 0) return true;
+		}
+		return false;
+	}
+
 	const Text2DPlacement* GetPlacement(const SceneComponent& component) {
 		if (!component.textHasPlacementProfiles) {
 			return nullptr;
@@ -212,7 +219,11 @@ void SceneTextRenderSystem::ResolveRasterSettings(const SceneDocument* document,
 	}
 	const auto override = textOverrides_.find(entity.id);
 	const auto upgrade = upgradeTexts_.find(entity.id);
-	const std::string& text = upgrade != upgradeTexts_.end() ? upgrade->second : override != textOverrides_.end()
+	const auto cameraOption = cameraOptionsTexts_.find(entity.id);
+	const auto weaponHud = weaponHudTexts_.find(entity.id);
+	const std::string& text = cameraOption != cameraOptionsTexts_.end() ? cameraOption->second :
+		upgrade != upgradeTexts_.end() ? upgrade->second :
+		weaponHud != weaponHudTexts_.end() ? weaponHud->second : override != textOverrides_.end()
 		? override->second
 		: binding ? statText : component->textValue;
 	// Rasterizerとsignatureは同じ実効色を使用し、選択中の毎Frame再生成を避ける。
@@ -234,15 +245,31 @@ void SceneTextRenderSystem::ResolveRasterSettings(const SceneDocument* document,
 }
 
 void SceneTextRenderSystem::Sync(SceneDocument* document, const SceneStatSystem* stats) {
+	SyncInternal(document, stats, false, true);
+}
+
+void SceneTextRenderSystem::SyncProgressiveEdit(SceneDocument& document, bool allowRaster) {
+	SyncInternal(&document, nullptr, true, allowRaster);
+}
+
+bool SceneTextRenderSystem::HasDrawableText(uint64_t entityId) const noexcept {
+	const auto found = texts_.find(entityId);
+	return found != texts_.end() && found->second.spriteInitialized && found->second.bitmapSize.x > 0.0f;
+}
+
+void SceneTextRenderSystem::SyncInternal(SceneDocument* document, const SceneStatSystem* stats,
+	bool progressiveEdit, bool allowRaster) {
 	if (!document || !dxCommon_) {
 		Finalize();
 		return;
 	}
 	std::unordered_set<uint64_t> requiredIds;
 	TextRasterizer rasterizer;
+	bool composedThisUpdate = false;
 	for (const SceneEntity& entity : document->GetEntities()) {
 		const SceneComponent* component = FindEnabledComponent(entity, "TextRenderer");
-		if (!component) {
+		if (!component || (progressiveEdit && !SceneEntityQuery::IsEntityActiveInHierarchy(*document, entity) &&
+			!SceneUILayout::IsUIEntity(*document, entity))) {
 			continue;
 		}
 		const bool isUI = SceneUILayout::IsUIEntity(*document, entity);
@@ -263,11 +290,22 @@ void SceneTextRenderSystem::Sync(SceneDocument* document, const SceneStatSystem*
 		Vector2 staticOffset;
 		std::string signature;
 		ResolveRasterSettings(document, entity, component, stats, isUI, layout.size, settings, staticOffset, signature);
-		if (runtime.contentSignature == signature && runtime.bitmapSize.x > 0.0f) {
+		if (runtime.contentSignature == signature &&
+			(runtime.bitmapSize.x > 0.0f || (progressiveEdit && runtime.editRasterFailed))) {
 			// offsetだけの変更ではbitmapを再生成せず、描画cacheだけを更新する。
 			runtime.uiTextOffset = staticOffset;
 			runtime.uiLayoutSize = isUI ? layout.size : Vector2{};
 			continue;
+		}
+		if (progressiveEdit) {
+			// 古い表示を隠し、一Updateで一件だけ既存の同期ラスタ・転送へ入る。
+			runtime.bitmapSize = {};
+			runtime.contentSignature.clear();
+			runtime.editRasterFailed = false;
+			if (!allowRaster || composedThisUpdate) continue;
+			composedThisUpdate = true;
+			runtime.contentSignature = signature;
+			runtime.editRasterFailed = true;
 		}
 		TextRasterizer::Bitmap bitmap{};
 		if (!rasterizer.Rasterize(
@@ -294,10 +332,12 @@ void SceneTextRenderSystem::Sync(SceneDocument* document, const SceneStatSystem*
 			runtime.sprite->SetTextureKey(runtime.textureKey);
 		}
 		runtime.contentSignature = signature;
+		runtime.editRasterFailed = false;
 		runtime.isUI = isUI;
 		runtime.uiLayoutSize = isUI ? layout.size : Vector2{};
 		runtime.uiTextOffset = staticOffset;
 		runtime.layoutOrigin = bitmap.layoutOrigin;
+		runtime.hasTextInk = HasTextInk(bitmap);
 		runtime.bitmapSize = {
 			static_cast<float>(bitmap.width),
 			static_cast<float>(bitmap.height)
@@ -403,6 +443,7 @@ RuntimePrepareStep SceneTextRenderSystem::StepPreparedText(const SceneDocument& 
 		runtime.uiLayoutSize = ui ? layout.size : Vector2{};
 		runtime.uiTextOffset = offset;
 		runtime.layoutOrigin = bitmap.layoutOrigin;
+		runtime.hasTextInk = HasTextInk(bitmap);
 		runtime.bitmapSize = {static_cast<float>(bitmap.width), static_cast<float>(bitmap.height)};
 		preparedImage_.emplace(std::move(image));
 		pendingPreparedEntity_ = entity.id;
@@ -473,8 +514,10 @@ void SceneTextRenderSystem::DrawScreenOverlay(
 	const SceneDocument& document,
 	uint32_t width,
 	uint32_t height,
-	bool editorView
+	bool editorView,
+	std::vector<Matrix4x4>* hudQuads, float hudOpacity
 ) const {
+	if (hudOpacity <= 0.0f) return;
 	for (const SceneEntity* entity : CollectOrderedEntities(document, texts_, "ScreenOverlay")) {
 		const SceneComponent* component = FindEnabledComponent(*entity, "TextRenderer");
 		const auto found = texts_.find(entity->id);
@@ -500,22 +543,35 @@ void SceneTextRenderSystem::DrawScreenOverlay(
 			anchor.x * static_cast<float>(width) + basePosition.x + positionOffset.x,
 			anchor.y * static_cast<float>(height) + basePosition.y + positionOffset.y
 		};
+		const Vector2 size{found->second.bitmapSize.x * baseScale.x * scaleMultiplier.x,
+			found->second.bitmapSize.y * baseScale.y * scaleMultiplier.y};
+		const Vector2 pivot = placement ? placement->pivot : component->textPivot;
+		const float rotation = baseRotation + rotationOffset;
 		found->second.sprite->Update(
 			position,
-			baseRotation + rotationOffset,
-			{ found->second.bitmapSize.x * baseScale.x * scaleMultiplier.x,
-				found->second.bitmapSize.y * baseScale.y * scaleMultiplier.y },
-			placement ? placement->pivot : component->textPivot,
-			{ 1.0f, 1.0f, 1.0f, 1.0f * opacityMultiplier },
+			rotation,
+			size,
+			pivot,
+			{ 1.0f, 1.0f, 1.0f, opacityMultiplier * hudOpacity },
 			width,
 			height
 		);
 		found->second.sprite->Draw(TextSprite::OutputTarget::Display, editorView);
+		if (hudQuads && width && height && found->second.hasTextInk && opacityMultiplier > 0.0f &&
+			TextureManager::GetInstance()->HasTexture(found->second.textureKey)) {
+			const auto pose = MakeAffineMatrix({size.x, size.y, 1.0f}, Vector3{0.0f, 0.0f, rotation},
+				{position.x, position.y, 0.0f});
+			const auto projection = MakeOrthographicMatrix(0.0f, 0.0f,
+				static_cast<float>(width), static_cast<float>(height), 0.0f, 100.0f);
+			hudQuads->push_back(Multiply(Multiply(MakeTranslateMatrix({-pivot.x, -pivot.y, 0.0f}), pose), projection));
+		}
 	}
 }
 
 void SceneTextRenderSystem::DrawUIText(uint64_t entityId, const Matrix4x4& layoutToClip,
-	const Vector2& size, const Vector2& pivot, TextSprite::OutputTarget target, bool editorView) const {
+	const Vector2& size, const Vector2& pivot, TextSprite::OutputTarget target, bool editorView,
+	std::vector<Matrix4x4>* hudQuads, float hudOpacity) const {
+	if (hudOpacity <= 0.0f) return;
 	const auto found = texts_.find(entityId);
 	if (found == texts_.end()) return;
 	const RuntimeText& runtime = found->second;
@@ -535,8 +591,10 @@ void SceneTextRenderSystem::DrawUIText(uint64_t entityId, const Matrix4x4& layou
 		{ pivotPosition.x + offset.x, pivotPosition.y + offset.y, 0.0f });
 	const Matrix4x4 matrix = Multiply(Multiply(bitmapToLayout, presentation), layoutToClip);
 	for (const auto& row : matrix.m) for (float value : row) if (!std::isfinite(value)) return;
-	runtime.sprite->UpdateUI(matrix, { 1.0f, 1.0f, 1.0f, motion ? motion->opacityMultiplier : 1.0f });
+	runtime.sprite->UpdateUI(matrix, { 1.0f, 1.0f, 1.0f, (motion ? motion->opacityMultiplier : 1.0f) * hudOpacity });
 	runtime.sprite->Draw(target, editorView);
+	if (hudQuads && runtime.hasTextInk && (!motion || motion->opacityMultiplier > 0.0f) &&
+		TextureManager::GetInstance()->HasTexture(runtime.textureKey)) hudQuads->push_back(matrix);
 }
 
 bool SceneTextRenderSystem::HasScreenOverlay(const SceneDocument& document) const {
@@ -554,6 +612,7 @@ void SceneTextRenderSystem::Finalize() {
 	preparedTextCursor_ = 0;
 	imagePublished_ = false;
 	upgradeTexts_.clear();
+	cameraOptionsTexts_.clear();
 	menuColors_.clear();
 	for (const auto& entry : texts_) {
 		if (!entry.second.textureKey.empty()) {
@@ -562,5 +621,6 @@ void SceneTextRenderSystem::Finalize() {
 	}
 	texts_.clear();
 	textOverrides_.clear();
+	weaponHudTexts_.clear();
 	presentationOverrides_.clear();
 }

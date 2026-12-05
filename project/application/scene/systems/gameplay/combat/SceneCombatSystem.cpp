@@ -2,6 +2,7 @@
 #include "SceneCombatSystem.h"
 
 #include "SceneStatSystem.h"
+#include "../../physics/ScenePhysicsSystem.h"
 #include "../../../../../engine/collision/Collider.h"
 #include "../../../../../engine/scene/SceneDocument.h"
 #include "../../../../../engine/scene/SceneEntityQuery.h"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <string>
 #include <set>
+#include <tuple>
 
 namespace {
 	struct ComponentOwner {
@@ -92,6 +94,212 @@ namespace {
 	}
 }
 
+bool SceneCombatSystem::IsGuardOpponent(const SceneDocument& document, const SceneEntity& player, const SceneEntity& source) {
+	auto inherited = [&](const SceneEntity& start, const char* type) -> const SceneComponent* {
+		for (const SceneEntity* node = &start; node; node = document.FindEntity(node->parentId)) {
+			if (const auto* component = SceneEntityQuery::FindEnabledComponent(*node, type)) return component;
+			if (!node->parentId) break;
+		}
+		return nullptr;
+	};
+	if (source.id == player.id || !inherited(source, "EnemyBehavior")) return false;
+	const auto* attackerFaction = inherited(source, "Faction");
+	const auto* playerFaction = inherited(player, "Faction");
+	return !attackerFaction || !playerFaction || attackerFaction->factionName.empty() ||
+		attackerFaction->factionName != playerFaction->factionName;
+}
+
+namespace {
+using FlightPoseSampler = std::function<bool(float, ColliderSweepShape&)>;
+
+bool ReadFlightPose(const FlightPoseSampler& sample, float time, ColliderSweepShape& box) {
+	if (!sample(time, box) || box.type != Collider::Type::OBB) return false;
+	ColliderSweepHit ignored;
+	// 共通Sweepが検証する有限値・直交軸・正寸法の条件をそのまま使う。
+	return SweepColliderTranslation(box, {}, box, {}, ignored) != ColliderSweepResult::Invalid;
+}
+
+float FlightCornerTravel(const ColliderSweepShape& a, const ColliderSweepShape& b) {
+	const float halfA[] = {a.halfSize.x, a.halfSize.y, a.halfSize.z};
+	const float halfB[] = {b.halfSize.x, b.halfSize.y, b.halfSize.z};
+	float bound = 0;
+	for (size_t axis = 0; axis < 3; ++axis) {
+		const float chord = Math::Length(Math::Subtract(b.axis[axis], a.axis[axis]));
+		bound += std::abs(halfB[axis] - halfA[axis]) + (std::max)(halfA[axis], halfB[axis]) * chord;
+	}
+	return bound;
+}
+
+struct FlightIntersection {
+	float progress;
+	Vector3 position;
+};
+
+bool FlightVisible(const ScenePhysicsSystem& physics, const Vector3& from, const Vector3& to, uint64_t targetSolid) {
+	const auto ray = Math::Subtract(to, from);
+	const float distance = Math::Length(ray);
+	SceneStaticRaycastHit wall;
+	return distance <= 0.0001f || !physics.RaycastStatic(from, ray, distance, wall,
+		[targetSolid](uint64_t id) { return targetSolid && id == targetSolid; });
+}
+
+// 接触点は対象の体積上に取る。OBBの支持頂点を直接使うと、細長い武器では壁の裏へずれ得る。
+Vector3 FlightTargetPoint(const ColliderSweepShape& target, const Vector3& center) {
+	const auto delta = Math::Subtract(center, target.center);
+	if (target.type == Collider::Type::Sphere) {
+		const float length = Math::Length(delta);
+		if (length <= target.radius) return center;
+		return Math::Add(target.center, Math::Multiply(delta, target.radius / length));
+	}
+	Vector3 point = target.center;
+	const float half[] = {target.halfSize.x, target.halfSize.y, target.halfSize.z};
+	for (size_t i = 0; i < 3; ++i) {
+		const float extent = std::clamp(Math::Dot(delta, target.axis[i]), -half[i], half[i]);
+		point = Math::Add(point, Math::Multiply(target.axis[i], extent));
+	}
+	return point;
+}
+
+struct FlightSweep {
+	const FlightPoseSampler& sample;
+	const ScenePhysicsSystem& physics;
+	const ColliderSweepShape& target;
+	uint64_t targetSolid = 0;
+
+	std::optional<FlightIntersection> At(float time, const ColliderSweepShape& pose) const {
+		ColliderSweepHit hit;
+		if (SweepColliderTranslation(pose, {}, target, {}, hit) != ColliderSweepResult::Hit) return {};
+		// 武器に最も近い敵表面を選ぶ際、長い刃の先端が触れる姿勢も反映する。
+		const auto onWeapon = FlightTargetPoint(pose, target.center);
+		const auto point = FlightTargetPoint(target, onWeapon);
+		if (!FlightVisible(physics, pose.center, point, targetSolid) ||
+			!FlightVisible(physics, point, target.center, targetSolid)) return {};
+		return FlightIntersection{time, point};
+	}
+
+	std::optional<FlightIntersection> First(float begin, const ColliderSweepShape& start,
+		float end, const ColliderSweepShape& finish, int depth = 0) const {
+		const float mid = (begin + end) * 0.5f;
+		ColliderSweepShape middle;
+		if (!ReadFlightPose(sample, mid, middle)) return {};
+		const auto path = Math::Subtract(finish.center, start.center);
+		const float bend = Math::Length(Math::Subtract(middle.center, Math::Lerp(start.center, finish.center, 0.5f)));
+		const float deformation = FlightCornerTravel(start, middle) + FlightCornerTravel(middle, finish);
+		const float pad = deformation + 2.0f * bend;
+		auto envelope = start;
+		envelope.halfSize = Math::Add(envelope.halfSize, {pad, pad, pad});
+		ColliderSweepHit candidate;
+		if (SweepColliderTranslation(envelope, path, target, {}, candidate) != ColliderSweepResult::Hit) return {};
+		if (auto contact = At(begin, start)) return contact;
+
+		// 表示の非線形区間は0.5mm以下の変位まで再分割する。極端な値で無制限に再帰しない。
+		const bool terminal = depth >= 11 || Math::Length(path) + pad <= 0.0005f;
+		if (pad < 0.0001f || terminal) {
+			// 並進は連続Sweepの到達分率で確認。拡縮中の包絡だけで命中を生成しない。
+			ColliderSweepHit exact;
+			if (SweepColliderTranslation(start, path, target, {}, exact) == ColliderSweepResult::Hit) {
+				const float t = begin + (end - begin) * exact.fraction;
+				ColliderSweepShape impact;
+				if (ReadFlightPose(sample, t, impact)) {
+					if (auto contact = At(t, impact)) return contact;
+					// 接触境界に丸められた位置の直後も実姿勢で確認する。
+					const float inside = (std::min)(end, t + (end - begin) * 0.0001f);
+					if (ReadFlightPose(sample, inside, impact)) {
+						if (auto contact = At(inside, impact)) return contact;
+					}
+				}
+			}
+			if (terminal) {
+				if (auto contact = At(mid, middle)) return contact;
+				return At(end, finish);
+			}
+			// 壁裏で始まる重なりが後から見える場合も、先頭候補だけで区間を捨てない。
+		}
+		if (auto first = First(begin, start, mid, middle, depth + 1)) return first;
+		return First(mid, middle, end, finish, depth + 1);
+	}
+};
+}
+
+std::vector<SceneWeaponFlightContact> SceneCombatSystem::CollectWeaponFlightContacts(SceneDocument& document,
+	uint64_t playerId, uint64_t weaponId, const std::vector<SceneRuntimeObjectBinding>& bindings,
+	const SceneStatSystem& stats, const ScenePhysicsSystem& physics, const std::unordered_set<uint64_t>& blocked,
+	float begin, float end, const std::function<bool(float, ColliderSweepShape&)>& samplePose,
+	const std::function<std::optional<uint64_t>(uint64_t)>& activation,
+	std::vector<SceneFractureContact>& fractureContacts) {
+	std::vector<SceneWeaponFlightContact> contacts;
+	const auto* player = document.FindEntity(playerId);
+	const auto* weapon = document.FindEntity(weaponId);
+	if (!player || !weapon || !samplePose || !activation || blocked.contains(playerId) || blocked.contains(weaponId) ||
+		!SceneEntityQuery::IsEntityActiveInHierarchy(document, *player) ||
+		!SceneEntityQuery::IsEntityActiveInHierarchy(document, *weapon) ||
+		!(begin >= 0 && end > begin && end <= 1)) return contacts;
+	ColliderSweepShape start, finish;
+	if (!ReadFlightPose(samplePose, begin, start) || !ReadFlightPose(samplePose, end, finish)) return contacts;
+	for (const auto& b : bindings) {
+		if (!b.entity || !b.collider || !b.collider->IsActive() ||
+			blocked.contains(b.entityId) || !SceneEntityQuery::IsEntityActiveInHierarchy(document, *b.entity)) continue;
+		if (!b.collider->IsTrigger()) {
+			if (b.entityId == weaponId || !IsFractureTarget(*b.entity)) continue;
+			ColliderSweepShape target;
+			if (!CaptureColliderSweepShape(*b.collider, target)) continue;
+			auto first = start;
+			auto last = finish;
+			SetFractureContactLayers(first, target);
+			SetFractureContactLayers(last, target);
+			const FlightPoseSampler fracturePose = [&](float time, ColliderSweepShape& attack) {
+				if (!samplePose(time, attack)) return false;
+				attack.attribute = attack.mask = 1;
+				return true;
+			};
+			const auto intersection = FlightSweep{fracturePose, physics, target, b.entityId}.First(begin, first, end, last);
+			if (intersection) fractureContacts.push_back({b.entityId, intersection->position,
+				Math::Subtract(finish.center, start.center)});
+			continue;
+		}
+		const auto* hurt = SceneEntityQuery::FindEnabledComponent(*b.entity, "HurtBox");
+		if (!hurt) continue;
+		auto* statsOwner = ResolveEntity(document, hurt->hurtBoxStatsEntityId, hurt->hurtBoxStatsEntityName);
+		if (!statsOwner) statsOwner = FindInAncestors(document, *b.entity, "StatSet").entity;
+		if (!statsOwner || blocked.contains(statsOwner->id)) continue;
+		const auto enemy = FindInAncestors(document, *statsOwner, "EnemyBehavior");
+		if (!enemy.entity || blocked.contains(enemy.entity->id) || !IsGuardOpponent(document, *player, *enemy.entity)) continue;
+		const auto& hp = enemy.component->enemyHealthStatId;
+		float value, minimum;
+		if (!stats.TryGet(statsOwner->id, hp, value, &minimum) || !(value > minimum) ||
+			stats.IsManagedDead(statsOwner->id, hp)) continue;
+		ColliderSweepShape target;
+		if (!CaptureColliderSweepShape(*b.collider, target) ||
+			!(target.attribute & start.mask) || !(target.mask & start.attribute)) continue;
+		const auto intersection = FlightSweep{samplePose, physics, target}.First(begin, start, end, finish);
+		if (!intersection) continue;
+		const auto serial = activation(enemy.entity->id);
+		if (!serial) continue;
+		contacts.push_back({document.GetContentGeneration(), weaponId, enemy.entity->id, b.entityId,
+			*serial, intersection->progress, intersection->position});
+	}
+	std::sort(contacts.begin(), contacts.end(), [](const auto& a, const auto& b) {
+		return std::tie(a.progress, a.enemyId, a.hurtBoxId) < std::tie(b.progress, b.enemyId, b.hurtBoxId);
+	});
+	// 予約をまたぐ履歴は作らず、同じ区間内の複数HurtBoxだけを最初の可視接触にまとめる。
+	std::unordered_set<uint64_t> seen;
+	std::erase_if(contacts, [&](const auto& contact) { return !seen.insert(contact.enemyId).second; });
+	return contacts;
+}
+
+bool SceneCombatSystem::IsFractureTarget(const SceneEntity& entity) {
+	const auto* mesh = SceneEntityQuery::FindEnabledComponent(entity, "MeshRenderer");
+	const auto* collider = SceneEntityQuery::FindEnabledComponent(entity, "OBBCollider");
+	return mesh && !mesh->fractureAssetPath.empty() && collider && collider->colliderActive &&
+		!collider->colliderIsTrigger && !SceneEntityQuery::FindEnabledComponent(entity, "HurtBox") &&
+		!SceneEntityQuery::FindEnabledComponent(entity, "AttackSet");
+}
+
+void SceneCombatSystem::SetFractureContactLayers(ColliderSweepShape& attack, ColliderSweepShape& target) {
+	// Solidを武器向けレイヤーへ変えると移動衝突まで変わるため、照会内だけ同じ層を使う。
+	attack.attribute = attack.mask = target.attribute = target.mask = 1;
+}
+
 void SceneCombatSystem::Update(
 	SceneDocument& document,
 	const std::vector<SceneRuntimeObjectBinding>& bindings,
@@ -103,10 +311,16 @@ void SceneCombatSystem::Update(
 	const std::vector<SceneEnemyContactRequest>& contacts,
 	const std::unordered_set<uint64_t>& controlledHitBoxes,
 	const std::function<void(const SceneCombatHitEvent&)>& onAcceptedHit,
-	const SceneRunUpgradeModifiers& upgrades
+	const SceneRunUpgradeModifiers& upgrades, SceneGuardContactFrame* guard,
+	const std::vector<SceneSampledAttackContact>& sampled,
+	const SceneWeaponBreakDamage* weaponBreak,
+	const std::function<std::optional<uint64_t>(uint64_t)>& resolveTargetActivation
 ) {
+	fractureContacts_.clear();
 	if (contentGeneration_ != document.GetContentGeneration()) {
+		spearRecipients_.clear();
 		invalidRangeHitBoxes_.clear();
+		guardedWindows_.clear();
 		activations_.clear(); controlledConsumed_.clear(); spawnGenerations_.clear();
 		contentGeneration_ = document.GetContentGeneration();
 	}
@@ -115,6 +329,7 @@ void SceneCombatSystem::Update(
 		SceneEntity* entity = nullptr;
 		Collider* collider = nullptr;
 		const SceneComponent* component = nullptr;
+		bool fracture = false;
 	};
 	std::vector<CombatBinding> hitBoxes;
 	std::vector<CombatBinding> hurtBoxes;
@@ -123,9 +338,13 @@ void SceneCombatSystem::Update(
 			!binding.entity ||
 			blockedEntityIds.contains(binding.entityId) ||
 			!binding.collider ||
-			!binding.collider->IsTrigger() ||
 			!SceneEntityQuery::IsEntityActiveInHierarchy(document, *binding.entity)
 		) {
+			continue;
+		}
+		if (!binding.collider->IsTrigger()) {
+			if (binding.collider->IsActive() && IsFractureTarget(*binding.entity))
+				hurtBoxes.push_back({binding.entity, binding.collider, nullptr, true});
 			continue;
 		}
 		if (const SceneComponent* hitBox =
@@ -151,12 +370,36 @@ void SceneCombatSystem::Update(
 		if (!activations_.contains(key)) activations_[key] = ++activationSerial_;
 	}
 	std::erase_if(activations_, [&](const auto& entry) { return !currentActivations.contains(entry.first); });
-	struct Candidate { const CombatBinding* hit; const CombatBinding* hurt; const SceneEnemyContactRequest* swept; };
+	std::erase_if(guardedWindows_, [&](const auto& entry) { return !currentActivations.contains(entry.first); });
+	struct Candidate {
+		const CombatBinding* hit;
+		const CombatBinding* hurt;
+		const SceneEnemyContactRequest* swept;
+		const SceneSampledAttackContact* sample = nullptr;
+		Vector3 position{}, direction{};
+		float Fraction() const { return sample ? sample->fraction : swept ? swept->fraction : 1.0f; }
+	};
 	std::vector<Candidate> candidates;
 	for (const auto& hit : hitBoxes) {
 		if (controlledHitBoxes.contains(hit.entity->id)) continue;
-		const auto values = upgrades.ForOwner(ResolveHitOwner(document, *hit.entity, *hit.component)->id);
+		const auto* owner = ResolveHitOwner(document, *hit.entity, *hit.component);
+		const auto values = upgrades.ForOwner(owner->id);
 		for (const auto& hurt : hurtBoxes) {
+			if (hurt.fracture) {
+				if (!hit.collider->IsActive() || !SceneEntityQuery::FindEnabledComponent(*owner, "PlayerBehavior")) continue;
+				ColliderSweepShape attack, target;
+				if (!CaptureColliderSweepShape(*hit.collider, attack) ||
+					!CaptureColliderSweepShape(*hurt.collider, target)) continue;
+				SetFractureContactLayers(attack, target);
+				attack.halfSize = Math::Multiply(attack.halfSize, values.attackRange);
+				attack.radius *= values.attackRange;
+				ColliderSweepHit overlap;
+				if (SweepColliderTranslation(attack, {}, target, {}, overlap) == ColliderSweepResult::Hit) {
+					candidates.push_back({&hit, &hurt, nullptr, nullptr, overlap.position,
+						Math::Subtract(target.center, attack.center)});
+				}
+				continue;
+			}
 			const auto overlap = IntersectsWithRange(*hit.collider, *hurt.collider, values.attackRange);
 			if (overlap == ColliderSweepResult::Hit) candidates.push_back({&hit, &hurt, nullptr});
 			else if (overlap == ColliderSweepResult::Invalid && invalidRangeHitBoxes_.insert(hit.entity->id).second)
@@ -166,27 +409,50 @@ void SceneCombatSystem::Update(
 	for (const auto& contact : contacts) {
 		if (contact.contentGeneration != document.GetContentGeneration() || !std::isfinite(contact.fraction) || contact.fraction < 0 || contact.fraction > 1) continue;
 		for (const auto& hit : hitBoxes) if (hit.entity->id == contact.hitBoxId)
-			for (const auto& hurt : hurtBoxes) if (hurt.entity->id == contact.hurtBoxId) candidates.push_back({&hit, &hurt, &contact});
+			for (const auto& hurt : hurtBoxes) if (!hurt.fracture && hurt.entity->id == contact.hurtBoxId) candidates.push_back({&hit, &hurt, &contact});
+	}
+	std::vector<CombatBinding> sampledHits;
+	sampledHits.reserve(sampled.size());
+	for (const auto& sample : sampled) {
+		auto* entity = document.FindEntity(sample.hitBoxId);
+		if (!entity || blockedEntityIds.contains(entity->id) || controlledHitBoxes.contains(entity->id)) continue;
+		const auto hurt = std::find_if(hurtBoxes.begin(), hurtBoxes.end(),
+			[&](const auto& box) { return box.entity->id == sample.hurtBoxId; });
+		if (hurt == hurtBoxes.end()) continue;
+		sampledHits.push_back({entity, nullptr, &sample.hitBox});
+		const auto key = std::make_pair(entity->id, sample.hitBox.hitBoxAttackWindowSerial);
+		if (!activations_.contains(key)) activations_[key] = ++activationSerial_;
+		candidates.push_back({&sampledHits.back(), &*hurt, nullptr, &sample});
 	}
 	std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-		return (a.swept ? a.swept->fraction : 1.0f) < (b.swept ? b.swept->fraction : 1.0f);
+		return a.Fraction() < b.Fraction();
 	});
 	std::unordered_set<uint64_t> removeProjectiles;
+	std::unordered_set<uint64_t> fractureTargets;
 	auto applyContact = [&](const Candidate& candidate) {
 		const auto& hit = *candidate.hit; const auto& hurt = *candidate.hurt;
-		if (!SceneEntityQuery::IsEntityActiveInHierarchy(document, *hit.entity) ||
+		if ((!candidate.sample && !SceneEntityQuery::IsEntityActiveInHierarchy(document, *hit.entity)) ||
 			!SceneEntityQuery::IsEntityActiveInHierarchy(document, *hurt.entity)) return;
 		if (candidate.swept && (hit.component->hitBoxAttackExecutionId != candidate.swept->serial ||
 			controlledConsumed_[candidate.swept->ownerId] == candidate.swept->serial)) return;
 		SceneEntity* hitOwner = ResolveHitOwner(document, *hit.entity, *hit.component);
 		const auto values = upgrades.ForOwner(hitOwner->id);
 		if (blockedEntityIds.contains(hitOwner->id) || deathSystem.IsBlocked(hitOwner->id) ||
-			(candidate.swept && hitOwner->id!=candidate.swept->ownerId)) return;
-		const std::string hitFaction = ResolveFaction(document, *hitOwner);
-
+			(candidate.swept && hitOwner->id!=candidate.swept->ownerId) ||
+			(candidate.sample && hitOwner->id != candidate.sample->ownerId)) return;
 		if (hit.entity == hurt.entity || hitOwner == hurt.entity) {
 			return;
 		}
+		if (hurt.fracture) {
+			if (SceneEntityQuery::FindEnabledComponent(*hitOwner, "PlayerBehavior") &&
+				fractureTargets.insert(hurt.entity->id).second) {
+				fractureContacts_.push_back({hurt.entity->id,
+					candidate.sample ? candidate.sample->position : candidate.position,
+					candidate.sample ? Math::Multiply(candidate.sample->normal, -1.0f) : candidate.direction});
+			}
+			return;
+		}
+		const std::string hitFaction = ResolveFaction(document, *hitOwner);
 		SceneEntity* statsEntity = ResolveEntity(
 			document,
 			hurt.component->hurtBoxStatsEntityId,
@@ -284,21 +550,49 @@ void SceneCombatSystem::Update(
 			? Math::Normalize(knockbackDirection)
 			: Vector3{ 0.0f, 0.0f, 1.0f };
 		// 従来の重なりはHurtBox中心、Sweepは接触代表位置をEffectへ渡す。
-		const Vector3 hitPosition = candidate.swept ? candidate.swept->position : SceneTransformResolver::ResolveScene3DTransform(
+		const Vector3 hitPosition = candidate.sample ? candidate.sample->position : candidate.swept ? candidate.swept->position : SceneTransformResolver::ResolveScene3DTransform(
 			document, *hurt.entity
 		).translate;
-		const Vector3 hitNormal = candidate.swept ? candidate.swept->normal : Math::Multiply(knockbackDirection, -1.0f);
+		const Vector3 hitNormal = candidate.sample ? candidate.sample->normal : candidate.swept ? candidate.swept->normal : Math::Multiply(knockbackDirection, -1.0f);
 		const std::string& hpId = hurt.component->hurtBoxHealthStatId.empty()
 			? hit.component->hitBoxDamageStatId : hurt.component->hurtBoxHealthStatId;
 		if (deathSystem.IsBlocked(hitOwner->id) || deathSystem.IsBlocked(hurt.entity->id)) return;
-		float hpBefore = 0.0f, hpAfter = 0.0f;
-		const bool hpValid = statSystem.TryGet(statsEntity->id, hpId, hpBefore);
+		float hpBefore = 0.0f, hpAfter = 0.0f, hpMinimum = 0.0f;
+		const bool hpValid = statSystem.TryGet(statsEntity->id, hpId, hpBefore, &hpMinimum);
 		const uint64_t receiver = healthSystem.FindReceiver(document, statsEntity->id, hpId);
-		if (receiver) {
-			if (!healthSystem.ApplyDamage(document, statSystem, receiver, damage, blockedEntityIds)) return;
+		const auto window = std::make_pair(hit.entity->id, hit.component->hitBoxAttackWindowSerial);
+		SpearRecipients* spearRecipients = nullptr;
+		const uint64_t recipient = receiver ? receiver : statsEntity->id;
+		if (candidate.sample && candidate.sample->spear) {
+			spearRecipients = &spearRecipients_[hit.entity->id];
+			if (spearRecipients->execution != hit.component->hitBoxAttackExecutionId)
+				*spearRecipients = {hit.component->hitBoxAttackExecutionId, {}};
+			if (spearRecipients->receivers.contains(recipient)) return;
+		}
+		const auto prior = guardedWindows_.find(window);
+		if (prior != guardedWindows_.end() && receiver == prior->second.receiver) return;
+		const auto* defender = guard && receiver == guard->playerId ? document.FindEntity(receiver) : nullptr;
+		const bool defended = defender && IsGuardOpponent(document, *defender, *hitOwner) &&
+			healthSystem.ApplyDamage(document, statSystem, receiver, damage, blockedEntityIds, true);
+		float appliedDamage = damage;
+		if (!defended && hpValid && hpBefore > hpMinimum && damage > 0.0f && weaponBreak &&
+			weaponBreak->generation == contentGeneration_ && weaponBreak->player == hitOwner->id &&
+			weaponBreak->execution != 0 && weaponBreak->execution == hit.component->hitBoxAttackExecutionId &&
+			(hit.entity->id == weaponBreak->weapon || document.IsDescendantOf(hit.entity->id, weaponBreak->weapon))) {
+			const float boosted = damage * weaponBreak->multiplier;
+			if (std::isfinite(boosted)) appliedDamage = boosted;
+		}
+		if (defended) {
+			const float reduced = damage * (1.0f - guard->reduction);
+			if (!guard->windowOpen && reduced > 0.0f &&
+				!healthSystem.ApplyDamage(document, statSystem, receiver, reduced, blockedEntityIds)) return;
+			guardedWindows_[window] = {hitOwner->id, receiver};
+			if (guard->windowOpen) guard->succeeded = true;
+		} else if (receiver) {
+			if (!healthSystem.ApplyDamage(document, statSystem, receiver, appliedDamage, blockedEntityIds)) return;
 		} else {
 			// Health未付与の既存Prefabは従来の減算/反応経路を維持する。
-			statSystem.Modify(statsEntity->id, hpId, "Subtract", damage);
+			statSystem.Modify(statsEntity->id, hpId, "Subtract", appliedDamage);
 		}
 		deathSystem.Observe(document, statSystem);
 		const bool hpAfterValid = statSystem.TryGet(statsEntity->id, hpId, hpAfter);
@@ -309,10 +603,22 @@ void SceneCombatSystem::Update(
 		} else {
 			consumedActivationContacts_[contactKey] = hitBoxWindowKey;
 		}
+		if (candidate.swept) controlledConsumed_[candidate.swept->ownerId] = candidate.swept->serial;
+		auto retireProjectile = [&]() {
+			const auto projectile = FindInAncestors(document, *hit.entity, "Projectile");
+			if (projectile.entity && projectile.component->projectileDestroyOnHit) {
+				projectile.entity->active = false;
+				removeProjectiles.insert(projectile.entity->id);
+			}
+		};
+		if (defended) {
+			retireProjectile();
+			return;
+		}
 		hitEvents_.push_back({
 			hitOwner->id,
 			statsEntity->id,
-			damage,
+			appliedDamage,
 			hit.component->hitBoxPoiseDamage,
 			knockback,
 			hit.component->hitBoxVerticalKnockback,
@@ -334,8 +640,16 @@ void SceneCombatSystem::Update(
 		fact.controlledAttack = candidate.swept != nullptr;
 		const auto spawn=spawnGenerations_.find(hitOwner->id);
 		fact.attackerGeneration=spawn==spawnGenerations_.end()?0:spawn->second;
-		fact.candidateTime = candidate.swept ? candidate.swept->fraction : 1.0f;
+		fact.candidateTime = candidate.Fraction();
 		fact.actualHpDamage = hpValid && hpAfterValid ? (std::max)(0.0f, hpBefore - hpAfter) : 0.0f;
+		fact.healthReceiverEntityId = receiver;
+		// 同フレームの別の攻撃やPool復元後のHPから、以前の命中を致死と判定しない。
+		fact.lethalHealthTransition = receiver != 0 && hpValid && hpAfterValid &&
+			std::isfinite(hpBefore) && std::isfinite(hpAfter) && std::isfinite(hpMinimum) &&
+			hpBefore > hpMinimum && hpAfter <= hpMinimum;
+		if (fact.lethalHealthTransition && resolveTargetActivation) {
+			fact.targetActivationSerial = resolveTargetActivation(receiver);
+		}
 		fact.poiseStatId = hit.component->hitBoxPoiseStatId;
 		fact.poiseValid = statSystem.TryGet(statsEntity->id, hit.component->hitBoxPoiseStatId, fact.poiseBefore, &fact.poiseMinimum);
 		if (hit.component->hitBoxPoiseDamage > 0.0f) {
@@ -347,24 +661,14 @@ void SceneCombatSystem::Update(
 			);
 		}
 		fact.poiseValid = statSystem.TryGet(statsEntity->id, hit.component->hitBoxPoiseStatId, fact.poiseAfter) && fact.poiseValid;
-		if (candidate.swept) controlledConsumed_[candidate.swept->ownerId] = candidate.swept->serial;
 		// 呼出側は配列追加/削除や再帰Combatを行わない。同じFrameの後続候補に中断を反映する。
+		if (spearRecipients) spearRecipients->receivers.insert(recipient);
 		if (onAcceptedHit) onAcceptedHit(fact);
-		const ComponentOwner projectile = FindInAncestors(
-			document,
-			*hit.entity,
-			"Projectile"
-		);
-		if (
-			projectile.entity &&
-			projectile.component->projectileDestroyOnHit
-		) {
-			projectile.entity->active = false;
-			removeProjectiles.insert(projectile.entity->id);
-			return;
-		}
+		retireProjectile();
 	};
 	for (const auto& candidate : candidates) applyContact(candidate);
+	std::erase_if(activations_, [&](const auto& entry) { return !currentActivations.contains(entry.first); });
+	std::erase_if(guardedWindows_, [&](const auto& entry) { return !currentActivations.contains(entry.first); });
 	activeHitBoxWindows_ = std::move(currentHitBoxWindows);
 	for (auto iterator = consumedActivationContacts_.begin();
 		iterator != consumedActivationContacts_.end();) {
@@ -394,9 +698,17 @@ std::vector<SceneCombatHitEvent> SceneCombatSystem::ConsumeHitEvents() {
 	return result;
 }
 
+std::vector<SceneFractureContact> SceneCombatSystem::ConsumeFractureContacts() {
+	std::vector<SceneFractureContact> contacts;
+	contacts.swap(fractureContacts_);
+	return contacts;
+}
+
 void SceneCombatSystem::FlushRemovals(SceneDocument& document) {
 	for (uint64_t entityId : pendingRemovals_) {
-		invalidRangeHitBoxes_.erase(entityId);
+		spearRecipients_.erase(entityId);
+	for (auto& [id, contacts] : spearRecipients_) contacts.receivers.erase(entityId);
+	invalidRangeHitBoxes_.erase(entityId);
 		const SceneEntity* entity = document.FindEntity(entityId);
 		const bool runtimeOnly = entity && entity->runtimeOnly;
 		const bool wasDirty = document.IsDirty();
@@ -410,6 +722,9 @@ void SceneCombatSystem::FlushRemovals(SceneDocument& document) {
 }
 
 void SceneCombatSystem::ResetEntity(uint64_t entityId) {
+	std::erase_if(guardedWindows_, [&](const auto& entry) {
+		return entry.first.first == entityId || entry.second.receiver == entityId || entry.second.attacker == entityId;
+	});
 	invalidRangeHitBoxes_.erase(entityId);
 	++spawnGenerations_[entityId]; controlledConsumed_.erase(entityId);
 	std::unordered_set<uint64_t> windows;
@@ -424,6 +739,9 @@ void SceneCombatSystem::ResetEntity(uint64_t entityId) {
 }
 
 void SceneCombatSystem::Clear() {
+	fractureContacts_.clear();
+	guardedWindows_.clear();
+	spearRecipients_.clear();
 	invalidRangeHitBoxes_.clear();
 	activations_.clear(); spawnGenerations_.clear(); controlledConsumed_.clear(); contentGeneration_ = 0;
 	acceptedSerial_ = activationSerial_ = 0;
@@ -484,7 +802,7 @@ void SceneHealthSystem::Advance(const SceneDocument& document, float gameplayDel
 }
 
 bool SceneHealthSystem::ApplyDamage(const SceneDocument& document, SceneStatSystem& stats,
-	uint64_t receiverId, float amount, const std::unordered_set<uint64_t>& blockedEntityIds) {
+	uint64_t receiverId, float amount, const std::unordered_set<uint64_t>& blockedEntityIds, bool checkOnly) {
 	if (!std::isfinite(amount) || amount <= 0.0f || blockedEntityIds.contains(receiverId)) return false;
 	const auto* owner = document.FindEntity(receiverId);
 	if (!owner || !SceneEntityQuery::IsEntityActiveInHierarchy(document, *owner)) return false;
@@ -507,13 +825,17 @@ bool SceneHealthSystem::ApplyDamage(const SceneDocument& document, SceneStatSyst
 	float before = 0.0f, minimum = 0.0f, maximum = 0.0f;
 	if (!stats.TryGet(target->id, health->healthStatId, before, &minimum, &maximum) ||
 		!std::isfinite(before) || !std::isfinite(maximum) || minimum != 0.0f || maximum <= 0.0f || before <= 0.0f) return false;
-	auto& state = runtimes_[receiverId];
 	if (stats.IsManagedDead(target->id, health->healthStatId)) return false;
+	const auto existing = runtimes_.find(receiverId);
+	if (existing != runtimes_.end() && existing->second.statsEntityId == target->id &&
+		existing->second.statId == health->healthStatId && existing->second.remaining > 0.0f) return false;
+	const float after = (std::max)(0.0f, before - amount);
+	if (after >= before) return false;
+	if (checkOnly) return true;
+	auto& state = runtimes_[receiverId];
 	if (state.statsEntityId != target->id || state.statId != health->healthStatId)
 		state = {target->id, health->healthStatId, 0.0f, 0};
-	if (state.remaining > 0.0f) return false;
-	const float after = (std::max)(0.0f, before - amount);
-	if (after >= before || !stats.Modify(target->id, health->healthStatId, "Set", after)) return false;
+	if (!stats.Modify(target->id, health->healthStatId, "Set", after)) return false;
 	// 次の攻撃候補/Actionより前に無敵を確定し、全攻撃者で共有する。
 	state.remaining = health->healthInvulnerabilityDuration;
 	state.revision = ++nextRevision_;

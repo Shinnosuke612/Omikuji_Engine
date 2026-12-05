@@ -1,4 +1,4 @@
-// 役割: CameraのViewProjection更新と定数Buffer転送を実装する。
+// 役割: 視点・投影行列の更新、Orbit のマウス操作、ImGui でのカメラ設定編集を実装する。
 #define NOMINMAX
 #include "Camera.h"
 
@@ -17,6 +17,7 @@ void Camera::Update() {
 		UpdateOrbitTransform();
 	}
 	else if (usesLookAtMatrix_) {
+		// SetLookAt が作った基底を維持するため、ここではワールド行列を組み直さない。
 		viewMatrix = Inverse(worldMatrix);
 	}
 	else {
@@ -72,16 +73,19 @@ void Camera::SetLookAt(const Vector3& translate, const Vector3& target) {
 	transform.translate = translate;
 	transform.useQuaternionRotation = false;
 
+	// 位置と注視点が重なると視線を定められないため、+Z を既定の前方とする。
 	Vector3 forward = Math::Normalize(Math::Subtract(target, translate));
 	if (Math::Length(forward) < 0.000001f) {
 		forward = { 0.0f, 0.0f, 1.0f };
 	}
 
 	const Vector3 worldUp = { 0.0f, 1.0f, 0.0f };
+	// ワールド上方向から前方成分を除き、視線に直交する上方向を作る。
 	Vector3 up = Math::Subtract(
 		worldUp,
 		Math::Multiply(forward, Math::Dot(worldUp, forward))
 	);
+	// 視線が ±Y に近いと直交化した上方向がほぼゼロになるため、Z 軸を基準に取り直す。
 	if (Math::Length(up) < 0.000001f) {
 		up = { 0.0f, 0.0f, 1.0f };
 		up = Math::Subtract(
@@ -130,6 +134,7 @@ void Camera::SetLookAt(const Vector3& translate, const Vector3& target) {
 void Camera::UpdateOrbitTransform() {
 	usesLookAtMatrix_ = false;
 
+	// 視点と注視点の重なりや、視線とワールド上方向が平行になる姿勢を避ける。
 	orbitDistance_ = std::max(orbitDistance_, orbitMinDistance_);
 	orbitPitch_ = std::clamp(orbitPitch_, -orbitMaxPitch_, orbitMaxPitch_);
 
@@ -289,6 +294,7 @@ void Camera::UpdateOrbitMouseControl() {
 		// ImGui未初期化時もゲーム側のマウス入力は使用する
 	}
 	else if (
+		// ImGui がマウスを捕捉していても、Scene View の操作中は Orbit に入力を渡す。
 		ImGui::GetIO().WantCaptureMouse &&
 		!ImGuiManager::IsSceneViewInputActive()
 	) {
@@ -302,6 +308,7 @@ void Camera::UpdateOrbitMouseControl() {
 
 	const float rotateSpeed = 0.005f;
 	const float zoomSpeed = 0.15f;
+	// パンの移動量にはホイール反映前の距離を使う。移動方向は後でそのフレームの姿勢から求める。
 	const float panSpeed = orbitDistance_ * 0.0015f;
 
 	// 右ドラッグ：中心点を保ったまま回転
@@ -316,7 +323,7 @@ void Camera::UpdateOrbitMouseControl() {
 		orbitDistance_ = std::clamp(orbitDistance_, orbitMinDistance_, 1000.0f);
 	}
 
-	// 中ドラッグ：中心点を平行移動
+	// 中ドラッグでは、同じフレームの回転とズームを反映した視点からパン方向を求める。
 	if (input->PushMouse(Input::MouseButton::Middle)) {
 
 		const float cosPitch = std::cos(orbitPitch_);

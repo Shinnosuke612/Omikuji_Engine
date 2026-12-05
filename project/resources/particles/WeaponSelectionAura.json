@@ -1,0 +1,76 @@
+{
+  "name": "WeaponSelectionAura",
+  "textureFilePath": "resources/textures/effects/weapon_selection_wisps.png",
+  "simulationType": "CPU",
+  "blendMode": "Add",
+  "emitter": {
+    "isActive": true,
+    "spawnShape": "Box",
+    "spawnSize": [0, 0, 0],
+    "translate": [0, 0, 0],
+    "count": 1,
+    "frequency": 1.0
+  },
+  "behavior": {
+    "render": {
+      "primitiveType": "Cylinder",
+      "billboardMode": "None",
+      "cullMode": "None",
+      "depthTest": true,
+      "depthWrite": false,
+      "alphaCutoff": 0.002,
+      "emissiveIntensity": 1.0,
+      "uvScrollSpeed": [0.095, 0],
+      "cylinder": {
+        "divisions": 64,
+        "startAngle": 0,
+        "endAngle": 6.2831853,
+        "height": 0.94,
+        "bottomRadius": 0.67,
+        "topRadius": 0.76,
+        "bottomColor": [1, 1, 1, 0.96],
+        "topColor": [1, 1, 1, 0.84],
+        "uvMode": "Horizontal"
+      }
+    },
+    "life": {
+      "isLooping": true,
+      "loopDuration": 3.0,
+      "loopPingPong": true,
+      "lifeTimeMin": 2.0,
+      "lifeTimeMax": 2.0,
+      "enableLifeFade": false
+    },
+    "color": {
+      "mode": "OverLife",
+      "startColorMin": [0.91, 1, 1, 0.88],
+      "startColorMax": [0.91, 1, 1, 0.88],
+      "endColorMin": [0.82, 0.98, 1, 0.81],
+      "endColorMax": [0.82, 0.98, 1, 0.81]
+    },
+    "rotation": {
+      "initialRotationMin": [0, 0, 0],
+      "initialRotationMax": [0, 0, 0],
+      "enableRotationOverTime": true,
+      "rotationSpeed": [0, 0.36, 0],
+      "alignToVelocity": false
+    },
+    "motion": {
+      "mode": "Linear",
+      "linear": {
+        "baseVelocity": [0, 0, 0],
+        "velocityRandomRange": [0, 0, 0],
+        "enableAcceleration": false,
+        "baseAcceleration": [0, 0, 0],
+        "accelerationRandomRange": [0, 0, 0]
+      }
+    },
+    "scale": {
+      "enableScaleOverLife": false,
+      "startScaleMin": [1, 1, 1],
+      "startScaleMax": [1, 1, 1],
+      "endScaleMin": [1, 1, 1],
+      "endScaleMax": [1, 1, 1]
+    }
+  }
+}

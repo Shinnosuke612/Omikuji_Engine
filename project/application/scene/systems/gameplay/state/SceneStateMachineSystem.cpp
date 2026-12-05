@@ -13,8 +13,8 @@
 #include "../../../../player/Player.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 
@@ -34,17 +34,11 @@ namespace {
 	}
 
 	BYTE ResolveKey(const std::string& keyName) {
-		std::string key = keyName;
-		std::transform(
-			key.begin(), key.end(), key.begin(),
-			[](unsigned char character) {
-				return static_cast<char>(std::toupper(character));
-			}
-		);
-		if (key == "ENTER") return DIK_RETURN;
-		if (key == "SPACE") return DIK_SPACE;
-		if (key == "ESCAPE") return DIK_ESCAPE;
-		if (key == "TAB") return DIK_TAB;
+		const auto key = SceneComboBranches::CanonicalInput(keyName);
+		if (key == "Enter") return DIK_RETURN;
+		if (key == "Space") return DIK_SPACE;
+		if (key == "Escape") return DIK_ESCAPE;
+		if (key == "Tab") return DIK_TAB;
 		if (key.size() == 1 && key[0] >= 'A' && key[0] <= 'Z') {
 			static const BYTE letters[] = {
 				DIK_A, DIK_B, DIK_C, DIK_D, DIK_E, DIK_F, DIK_G,
@@ -61,38 +55,12 @@ namespace {
 		const std::string& inputName,
 		Input::MouseButton& button
 	) {
-		std::string normalized;
-		normalized.reserve(inputName.size());
-		for (const unsigned char character : inputName) {
-			if (std::isalnum(character)) {
-				normalized.push_back(static_cast<char>(std::toupper(character)));
-			}
-		}
-		if (
-			normalized == "MOUSELEFT" ||
-			normalized == "LEFTMOUSE" ||
-			normalized == "LMB"
-		) {
-			button = Input::MouseButton::Left;
-			return true;
-		}
-		if (
-			normalized == "MOUSERIGHT" ||
-			normalized == "RIGHTMOUSE" ||
-			normalized == "RMB"
-		) {
-			button = Input::MouseButton::Right;
-			return true;
-		}
-		if (
-			normalized == "MOUSEMIDDLE" ||
-			normalized == "MIDDLEMOUSE" ||
-			normalized == "MMB"
-		) {
-			button = Input::MouseButton::Middle;
-			return true;
-		}
-		return false;
+		const auto key = SceneComboBranches::CanonicalInput(inputName);
+		if (key == "Mouse Left") button = Input::MouseButton::Left;
+		else if (key == "Mouse Right") button = Input::MouseButton::Right;
+		else if (key == "Mouse Middle") button = Input::MouseButton::Middle;
+		else return false;
+		return true;
 	}
 
 	std::string GetAttackInput(StateContext& context) {
@@ -100,6 +68,15 @@ namespace {
 		return input.empty()
 			? context.GetString("AttackKey", "J")
 			: input;
+	}
+
+	bool ComboButtonDown(const std::string& name) {
+		auto* input = Input::GetInstance();
+		if (!input) return false;
+		Input::MouseButton mouse{};
+		if (ResolveMouseButton(name, mouse)) return input->PushMouse(mouse);
+		const auto key = ResolveKey(name);
+		return key && input->PushKey(key);
 	}
 
 	const SceneAttackDefinition* ResolveAttackDefinition(StateContext& context) {
@@ -112,6 +89,19 @@ namespace {
 		auto found = std::find_if(attackSet->attackDefinitions.begin(), attackSet->attackDefinitions.end(),
 			[&](const SceneAttackDefinition& attack) { return attack.name == name; });
 		return found == attackSet->attackDefinitions.end() ? nullptr : &*found;
+	}
+
+	bool IsWeaponAttackAction(const std::string& action) {
+		return action == "Builtin.MeleeComboAttack" || action == "Builtin.MeleeAttack" ||
+			action == "Builtin.SpinStartAttack" || action == "Builtin.SpinLoopAttack";
+	}
+
+	std::string WeaponAttackName(const SceneStateDefinition& state) {
+		if (const auto* value = FindParameter(state, "AttackName")) return value->stringValue;
+		if (state.actionId == "Builtin.SpinStartAttack") return "SpinStart";
+		if (state.actionId == "Builtin.SpinLoopAttack") return "SpinLoop";
+		if (const auto* value = FindParameter(state, "Animation")) return value->stringValue;
+		return {};
 	}
 
 
@@ -153,20 +143,38 @@ namespace {
 			: Vector3{ 1.0f, 0.0f, 0.0f };
 	}
 
-	void PlayReturnPrefabAnimation(StateContext& context) {
+	bool PlayReturnPrefabAnimation(StateContext& context) {
 		SceneEntity* animationTarget =
 			context.GetEntityParameter("AnimationTarget");
 		const std::string returnAnimation =
 			context.GetString("ReturnAnimation", "Idle");
 		if (!animationTarget || returnAnimation.empty()) {
-			return;
+			return false;
 		}
-		context.PlayPrefabAnimation(
+		return context.PlayPrefabAnimation(
 			animationTarget,
 			returnAnimation,
 			true,
 			(std::max)(context.GetFloat("ReturnAnimationBlend", 0.15f), 0.0f)
 		);
+	}
+
+	bool AnimatesEquippedWeaponScale(StateContext& context, const SceneEntity& weapon) {
+		const auto* animator = SceneEntityQuery::FindEnabledComponent(weapon, "PrefabAnimator");
+		const auto* attack = ResolveAttackDefinition(context);
+		if (!animator || !attack || attack->animation.empty()) return false;
+		const auto clip = std::find_if(animator->prefabAnimationClips.begin(), animator->prefabAnimationClips.end(),
+			[&](const auto& value) { return value.name == attack->animation; });
+		if (clip == animator->prefabAnimationClips.end()) return false;
+		return std::any_of(clip->tracks.begin(), clip->tracks.end(), [&](const auto& track) {
+			if (track.property != "LocalScale" || track.keyframes.size() < 2) return false;
+			const auto* target = context.ResolveEntityReference(track.targetEntityId, track.targetEntityName);
+			if (target != &weapon && (track.targetEntityId || !track.targetEntityName.empty())) return false;
+			const auto& first = track.keyframes.front().value;
+			return std::any_of(track.keyframes.begin() + 1, track.keyframes.end(), [&](const auto& key) {
+				return key.value.x != first.x || key.value.y != first.y || key.value.z != first.z;
+			});
+		});
 	}
 
 	const SceneStateDefinition* FindState(
@@ -232,7 +240,7 @@ namespace {
 					Math::Normalize(move),
 					(std::max)(context.GetFloat("Speed", 6.0f), 0.0f)
 				);
-				context.SetHorizontalVelocity(move.x, move.z);
+				context.SetHorizontalVelocity(move.x, move.z, StateContext::HorizontalMotionSource::Locomotion);
 			}
 		}
 	};
@@ -248,6 +256,7 @@ namespace {
 	class BuiltinMeleeAttackState final : public IEntityStateAction {
 	public:
 		void Enter(StateContext& context) override {
+			previousHitSample_.reset();
 			recoveryTiming_ = LegacyRecoveryTiming(context);
 			context.SetEntityActive(context.GetEntityParameter("HitBox"), false);
 			const std::string animation = context.GetString("Animation");
@@ -277,6 +286,7 @@ namespace {
 				context.GetFloat("ActiveTime", 0.2f), 0.0f
 			);
 			const float time = context.GetStateTime();
+			previousHitSample_ = time;
 			context.SetEntityActive(
 				context.GetEntityParameter("HitBox"),
 				time >= windup && time < windup + activeTime
@@ -291,6 +301,20 @@ namespace {
 			context.SetEntityActive(context.GetEntityParameter("HitBox"), false);
 		}
 	private:
+		void CollectSkippedHitWindows(StateContext& context, std::vector<SceneSkippedAttackWindow>& skipped) const override {
+			const auto* box = context.GetEntityParameter("HitBox");
+			const float previous = previousHitSample_.value_or(0.0f);
+			const float current = context.GetStateTime();
+			SceneAttackHitWindow window{};
+			window.startTime = (std::max)(context.GetFloat("Windup", 0.15f), 0.0f);
+			window.endTime = window.startTime + (std::max)(context.GetFloat("ActiveTime", 0.2f), 0.0f);
+			if (!box || !std::isfinite(current) || !std::isfinite(window.endTime) || current <= previous ||
+				window.endTime <= window.startTime || window.endTime > current || window.startTime < previous ||
+				(previousHitSample_ && window.startTime == previous)) return;
+			window.hitBoxEntityId = box->id;
+			skipped.push_back({context.GetEntity().id, box->id, 0, 0, window.startTime - previous, std::move(window)});
+		}
+		std::optional<float> previousHitSample_;
 		SceneAttackRecoveryTiming recoveryTiming_{};
 	};
 
@@ -298,11 +322,22 @@ namespace {
 	public:
 		void Enter(StateContext& context) override {
 			comboQueued_ = false;
+			reservedState_.clear();
+			conditional_ = false;
+			heldStarts_.clear();
+			provisionalInput_.clear();
+			endHold_.reset();
+			holdReserved_ = false;
+			hasHolds_ = context.HasComboHolds();
+			// 初段を発動した押下も、この攻撃内の保持として開始する。
+			if (hasHolds_) context.TrackComboHolds(heldStarts_, 0.0f, true);
 			lastMotionAmount_ = 0.0f;
 			activeHitWindowIndex_ = -1;
+			previousLegacyHitSample_.reset();
 			activeHitBox_ = nullptr;
 			hasAttackDefinition_ = false;
 			runnerAttack_ = false;
+			weaponAttackFailed_ = false;
 			SceneEntity* animationTarget =
 				context.GetEntityParameter("AnimationTarget");
 			if (
@@ -314,6 +349,10 @@ namespace {
 				)
 			) {
 				runnerAttack_ = true;
+				return;
+			}
+			if (context.UsesPickupWeapon()) {
+				weaponAttackFailed_ = true;
 				return;
 			}
 			recoveryTiming_ = hasAttackDefinition_
@@ -351,7 +390,16 @@ namespace {
 
 		void Update(StateContext& context, float deltaTime) override {
 			context.StopHorizontalMovement();
+			if (weaponAttackFailed_) {
+				context.RequestState(context.GetString("ReturnState", "Idle"));
+				return;
+			}
+			if (endHold_) {
+				UpdateEndHold(context, deltaTime);
+				return;
+			}
 			if (runnerAttack_) {
+				if (context.TryQueueSwordDive(GetAttackInput(context))) return;
 				const float time = context.GetAttackTime();
 				const float transitionTime = (std::max)(
 					context.GetAttackTimeParameter("ComboTransitionTime", context.GetAttackDuration()),
@@ -371,24 +419,16 @@ namespace {
 					windowStart - (std::max)(context.GetFloat("ComboInputBuffer", 0.15f), 0.0f),
 					0.0f
 				);
-				const std::string nextState = context.GetString("NextState");
-				if (
-					!nextState.empty() &&
-					time >= inputStart &&
-					time <= windowEnd &&
-					context.IsInputTriggered(GetAttackInput(context))
-				) {
-					comboQueued_ = true;
+				if (context.IsFinishingBrokenWeaponAttack()) {
+					if (context.IsAttackFinished()) context.RequestState(context.GetString("ReturnState", "Idle"));
+					return;
 				}
+				QueueCombo(context, time, inputStart, windowEnd);
 				if (!context.IsAttackFinished() && time < transitionTime) {
 					return;
 				}
-				if (comboQueued_ && !nextState.empty()) {
-					context.RequestState(nextState);
-					return;
-				}
-				PlayReturnPrefabAnimation(context);
-				context.RequestState(context.GetString("ReturnState", "Idle"));
+				if (BeginEndHold(context, (std::min)(time, transitionTime))) return;
+				FinishCombo(context);
 				return;
 			}
 			const float windup = hasAttackDefinition_ ? attackDefinition_.windup : (std::max)(context.GetFloat("Windup", 0.15f), 0.0f);
@@ -397,6 +437,26 @@ namespace {
 			const float stateDuration = windup + activeTime + recovery;
 			const float time = context.GetStateTime();
 			SceneEntity* fallbackHitBox = context.GetEntityParameter("HitBox");
+#if defined(DEVELOPMENT)
+			if (time > 0.0f) {
+				const float previous = previousLegacyHitSample_.value_or(0.0f);
+				const auto trace = [&](std::span<const SceneAttackHitWindow> windows) {
+					SceneAttackRunnerSystem::TraceSkippedHitWindows(context.GetDocumentGenerationForTrace(),
+						context.GetEntity().id, 0, 0, context.GetString("AttackName", context.GetString("Animation")),
+						windows, previous, time, previousLegacyHitSample_.has_value());
+				};
+				if (hasAttackDefinition_ && !attackDefinition_.hitWindows.empty()) {
+					trace(attackDefinition_.hitWindows);
+				} else if (fallbackHitBox && !context.GetBool("AnimateHitBox", false)) {
+					SceneAttackHitWindow window{};
+					window.startTime = windup;
+					window.endTime = windup + activeTime;
+					window.hitBoxEntityId = fallbackHitBox->id;
+					trace(std::span<const SceneAttackHitWindow>(&window, 1));
+				}
+			}
+#endif
+			previousLegacyHitSample_ = time;
 			if (hasAttackDefinition_ && !attackDefinition_.hitWindows.empty()) {
 				const auto activeWindow = std::find_if(
 					attackDefinition_.hitWindows.begin(),
@@ -495,30 +555,17 @@ namespace {
 				windowStart - inputBuffer,
 				0.0f
 			);
-			const std::string nextState = context.GetString("NextState");
-			if (
-				!nextState.empty() &&
-				time >= inputStart &&
-				time <= windowEnd &&
-				context.IsInputTriggered(GetAttackInput(context))
-			) {
-				comboQueued_ = true;
-			}
+			QueueCombo(context, time, inputStart, windowEnd);
 			if (time < transitionTime) {
 				return;
 			}
 
-			if (comboQueued_ && !nextState.empty()) {
-				context.RequestState(nextState);
-				return;
-			}
-			// 入力予約がない場合だけIdle Clipへ戻す。次段予約時は現在Poseから
-			// 次Attack Clipへ直接Cross Fadeし、コンボの連続性を維持する。
-			PlayReturnPrefabAnimation(context);
-			context.RequestState(context.GetString("ReturnState", "Idle"));
+			if (BeginEndHold(context, transitionTime)) return;
+			FinishCombo(context);
 		}
 
 		void Exit(StateContext& context) override {
+			if (weaponAttackFailed_) return;
 			if (runnerAttack_) {
 				context.StopAttack();
 				runnerAttack_ = false;
@@ -530,12 +577,184 @@ namespace {
 		}
 
 	private:
+		void CollectSkippedHitWindows(StateContext& context, std::vector<SceneSkippedAttackWindow>& skipped) const override {
+			if (runnerAttack_ || weaponAttackFailed_ || endHold_) return;
+			const float previous = previousLegacyHitSample_.value_or(0.0f);
+			const float current = context.GetStateTime();
+			if (!std::isfinite(current) || current <= previous) return;
+			const auto* fallback = context.GetEntityParameter("HitBox");
+			const auto add = [&](SceneAttackHitWindow window, uint32_t index) {
+				if (!std::isfinite(window.startTime) || !std::isfinite(window.endTime) ||
+					window.startTime < previous || window.startTime < 0.0f || window.endTime > current ||
+					window.endTime <= window.startTime || (previousLegacyHitSample_ && window.startTime == previous)) return;
+				const auto* box = context.ResolveEntityReference(window.hitBoxEntityId, window.hitBoxEntityName);
+				if (!box) box = fallback;
+				if (!box) return;
+				skipped.push_back({context.GetEntity().id, box->id, 0, index, window.startTime - previous, std::move(window)});
+			};
+			if (hasAttackDefinition_ && !attackDefinition_.hitWindows.empty()) {
+				for (size_t i = 0; i < attackDefinition_.hitWindows.size(); ++i) {
+					auto window = attackDefinition_.hitWindows[i];
+					// 旧ActionのPayloadはWindow値。形状キーはこのActionで適用していない。
+					window.payloadSource = "LegacyAction";
+					window.geometryTrack.keys.clear();
+					window.overrideHitBoxHalfSize = false;
+					add(std::move(window), static_cast<uint32_t>(i));
+				}
+			} else if (fallback && !context.GetBool("AnimateHitBox", false)) {
+				SceneAttackHitWindow window{};
+				window.startTime = hasAttackDefinition_ ? attackDefinition_.windup : (std::max)(context.GetFloat("Windup", 0.15f), 0.0f);
+				window.endTime = window.startTime + (hasAttackDefinition_ ? attackDefinition_.activeTime : (std::max)(context.GetFloat("ActiveTime", 0.2f), 0.0f));
+				window.hitBoxEntityId = fallback->id;
+				add(std::move(window), 0);
+			}
+		}
+
+		struct EndHold {
+			std::string input;
+			std::string target;
+			float remaining;
+			bool released = false;
+		};
+
+		bool BeginEndHold(StateContext& context, float endTime) {
+			if (provisionalInput_.empty() || !comboQueued_ || conditional_ || !context.AcceptsGameplayInput()) return false;
+			const auto held = heldStarts_.find(provisionalInput_);
+			if (held == heldStarts_.end() || held->second != provisionalTime_) return false;
+			const std::unordered_map<std::string, float> press{*held};
+			float remaining = 0.0f;
+			auto target = context.SelectComboBranch(&press, endTime, &remaining);
+			if (target.empty()) return false;
+			if (remaining <= 0.0f) {
+				reservedState_ = std::move(target);
+				conditional_ = true;
+				return false;
+			}
+
+			// 攻撃時刻は既存の終了点で止める。ここから先は分岐の残時間だけを扱う。
+			if (runnerAttack_ && !context.IsAttackFinished()) context.StopAttack();
+			if (!runnerAttack_) {
+				context.SetEntityActive(activeHitBox_, false);
+				context.SetEntityActive(context.GetEntityParameter("HitBox"), false);
+				activeHitBox_ = nullptr;
+			}
+			PlayReturnPrefabAnimation(context);
+			endHold_ = EndHold{provisionalInput_, std::move(target), remaining};
+			return true;
+		}
+
+		void UpdateEndHold(StateContext& context, float deltaTime) {
+			if (context.IsGuardHeld() || !context.AcceptsGameplayInput()) {
+				SuspendComboInput(true);
+			} else {
+				// 新しい押下は受付外。停止中に観測した解放も短押しとして扱う。
+				const bool released = endHold_->released || !context.IsInputDown(endHold_->input) ||
+					context.IsInputTriggered(endHold_->input);
+				if (!released) {
+					endHold_->remaining -= deltaTime;
+					if (endHold_->remaining > 0.0f) return;
+					if (context.CanEnterComboBranch(endHold_->target)) {
+						reservedState_ = endHold_->target;
+						conditional_ = true;
+					}
+				}
+				endHold_.reset();
+			}
+			FinishCombo(context);
+		}
+
+		void FinishCombo(StateContext& context) {
+			if (ConsumeCombo(context)) return;
+			// 次段がなければIdle Clipへ戻す。次段は現在Poseから直接Cross Fadeする。
+			PlayReturnPrefabAnimation(context);
+			context.RequestState(context.GetString("ReturnState", "Idle"));
+		}
+
+		void SuspendComboInput(bool discard) override {
+			if (!hasHolds_) return;
+			if (discard) {
+				heldStarts_.clear();
+				comboQueued_ = conditional_ = holdReserved_ = false;
+				reservedState_.clear();
+				provisionalInput_.clear();
+				if (endHold_) endHold_->released = true;
+			} else {
+				std::erase_if(heldStarts_, [](const auto& row) { return !ComboButtonDown(row.first); });
+				if (endHold_ && !ComboButtonDown(endHold_->input)) endHold_->released = true;
+			}
+		}
+
+		void QueueCombo(StateContext& context, float time, float start, float end) {
+			if (context.IsGuardHeld()) {
+				comboQueued_ = conditional_ = false;
+				reservedState_.clear();
+				heldStarts_.clear();
+				holdReserved_ = false;
+				return;
+			}
+			if (hasHolds_ && !context.AcceptsGameplayInput()) {
+				SuspendComboInput(true);
+				return;
+			}
+			if (hasHolds_ && !holdReserved_) context.TrackComboHolds(heldStarts_, time);
+			if (time < start || holdReserved_) return;
+			if (!heldStarts_.empty()) {
+				// 一更新で受付終端を越えても、終端までに成立した連続保持を拾う。
+				const auto hold = context.SelectComboBranch(&heldStarts_, (std::min)(time, end));
+				if (!hold.empty()) {
+					reservedState_ = hold;
+					comboQueued_ = conditional_ = holdReserved_ = true;
+					return;
+				}
+			}
+			if (comboQueued_ || time > end) return;
+			if (context.HasComboBranches()) {
+				reservedState_ = context.SelectComboBranch();
+				conditional_ = !reservedState_.empty();
+				if (conditional_) {
+					comboQueued_ = true;
+					return;
+				}
+			}
+			const auto next = context.NextAttackState();
+			if (next.empty() || !context.IsInputTriggered(GetAttackInput(context))) return;
+			comboQueued_ = true;
+			// 行がない旧データだけは、従来どおり遷移時のNextStateを参照する。
+			if (context.HasComboBranches()) reservedState_ = next;
+			const auto input = SceneComboBranches::CanonicalInput(GetAttackInput(context));
+			const auto held = heldStarts_.find(input);
+			if (held != heldStarts_.end() && held->second == time) {
+				provisionalInput_ = input;
+				provisionalTime_ = time;
+			}
+		}
+
+		bool ConsumeCombo(StateContext& context) {
+			if (!comboQueued_) return false;
+			comboQueued_ = false;
+			const auto next = reservedState_.empty() ? context.NextAttackState() : reservedState_;
+			if (next.empty()) return false;
+			if (context.UsesPickupWeapon() ? !context.CanEnterEquippedAttack(next) :
+				(conditional_ && !context.CanEnterComboBranch(next))) return false;
+			context.RequestState(next);
+			return true;
+		}
+
+		std::string reservedState_;
+		std::string provisionalInput_;
+		float provisionalTime_ = 0.0f;
+		std::optional<EndHold> endHold_;
+		std::unordered_map<std::string, float> heldStarts_;
+		bool hasHolds_ = false, holdReserved_ = false;
+		bool conditional_ = false;
 		bool comboQueued_ = false;
 		bool runnerAttack_ = false;
+		bool weaponAttackFailed_ = false;
 		bool hasAttackDefinition_ = false;
 		SceneAttackDefinition attackDefinition_{};
 		SceneAttackRecoveryTiming recoveryTiming_{};
 		int activeHitWindowIndex_ = -1;
+		std::optional<float> previousLegacyHitSample_;
 		SceneEntity* activeHitBox_ = nullptr;
 		float lastMotionAmount_ = 0.0f;
 		Vector3 forward_{ 0.0f, 0.0f, 1.0f };
@@ -595,16 +814,28 @@ namespace {
 		}
 		void Update(StateContext& context, float) override {
 			context.StopHorizontalMovement();
+			if (context.IsFinishingBrokenWeaponAttack()) {
+				if (context.IsAttackFinished()) context.RequestState(context.GetString("ReturnState", "Idle"));
+				return;
+			}
 			if (!started_) {
-				context.RequestState(context.GetString("FailureState", "SpinFinish"));
+				context.RequestState(context.UsesPickupWeapon() ? context.GetString("ReturnState", "Idle") :
+					context.GetString("FailureState", "SpinFinish"));
 				return;
 			}
 			const bool held = context.IsInputDown(
 				context.GetString("Input", "MouseLeft")
 			);
+			if (context.IsGuardHeld()) {
+				context.SetAttackLoopRequested(false);
+				if (context.IsAttackFinished()) context.RequestState(context.GetString("ReturnState", "Idle"));
+				return;
+			}
 			context.SetAttackLoopRequested(held);
 			if (!held || context.IsAttackFinished()) {
-				context.RequestState(context.GetString("FinishState", "SpinFinish"));
+				const auto next = context.GetString("FinishState", "SpinFinish");
+				if (!context.UsesPickupWeapon() || context.CanEnterEquippedAttack(next)) context.RequestState(next);
+				else if (context.IsAttackFinished()) context.RequestState(context.GetString("ReturnState", "Idle"));
 			}
 		}
 		void Exit(StateContext& context) override { context.StopAttack(); }
@@ -629,13 +860,20 @@ namespace {
 			if (!context.IsAttackFinished()) {
 				return;
 			}
+			if (context.IsGuardHeld()) {
+				context.StopAttack();
+				context.RequestState(context.GetString("ReturnState", "Idle"));
+				return;
+			}
 			const bool held = context.IsInputDown(
 				context.GetString("Input", "MouseLeft")
 			);
-			context.RequestState(context.GetString(
+			const auto next = context.GetString(
 				held ? "LoopState" : "FinishState",
 				held ? "SpinLoop" : "SpinFinish"
-			));
+			);
+			context.RequestState(!context.UsesPickupWeapon() || context.CanEnterEquippedAttack(next)
+				? next : context.GetString("ReturnState", "Idle"));
 		}
 	private:
 		bool started_ = false;
@@ -712,7 +950,8 @@ StateContext::StateContext(
 	float stateTime,
 	std::string& requestedState,
 	bool acceptGameplayInput,
-	const SceneRunUpgradeModifiers& upgrades
+	const SceneRunUpgradeModifiers& upgrades,
+	SceneParticleMovementObservation* movement
 ) :
 	document_(document),
 	entity_(entity),
@@ -724,9 +963,13 @@ StateContext::StateContext(
 	stateTime_(stateTime),
 	requestedState_(requestedState),
 	acceptGameplayInput_(acceptGameplayInput),
-	upgrades_(upgrades) {}
+	upgrades_(upgrades),
+	movement_(movement) {}
 
 SceneEntity& StateContext::GetEntity() const { return entity_; }
+#if defined(DEVELOPMENT)
+uint64_t StateContext::GetDocumentGenerationForTrace() const { return document_.GetContentGeneration(); }
+#endif
 
 float StateContext::GetFloat(const std::string& name, float fallback) const {
 	const SceneStateParameter* parameter = FindParameter(state_, name);
@@ -752,6 +995,8 @@ std::string StateContext::GetString(
 }
 
 SceneEntity* StateContext::GetEntityParameter(const std::string& name) const {
+	if (usesWeaponPickup_ && name == "AnimationTarget" && IsWeaponAttackAction(state_.actionId))
+		return document_.FindEntity(equippedWeaponId_);
 	const SceneStateParameter* parameter = FindParameter(state_, name);
 	if (!parameter) {
 		return nullptr;
@@ -788,6 +1033,7 @@ bool StateContext::IsKeyTriggered(const std::string& keyName) const {
 }
 
 bool StateContext::IsInputDown(const std::string& inputName) const {
+	if (guardOwnsRight_ && SceneComboBranches::CanonicalInput(inputName) == "Mouse Right") return false;
 	if (!acceptGameplayInput_) return false;
 	Input* input = Input::GetInstance();
 	if (!input) {
@@ -802,6 +1048,7 @@ bool StateContext::IsInputDown(const std::string& inputName) const {
 }
 
 bool StateContext::IsInputTriggered(const std::string& inputName) const {
+	if (guardOwnsRight_ && SceneComboBranches::CanonicalInput(inputName) == "Mouse Right") return false;
 	if (!acceptGameplayInput_) return false;
 	Input* input = Input::GetInstance();
 	if (!input) {
@@ -824,10 +1071,98 @@ bool StateContext::HasMoveInput() const {
 	);
 }
 
-void StateContext::SetHorizontalVelocity(float x, float z) {
+std::string StateContext::NextAttackState() const {
+	if (attackRunnerSystem_.IsSpearAction(entity_.id, document_.GetContentGeneration())) {
+		if (state_.name == "Attack2") return "Attack3";
+	}
+	return GetString("NextState");
+}
+
+bool StateContext::HasComboBranches() const {
+	if (attackRunnerSystem_.IsSpearAction(entity_.id, document_.GetContentGeneration())) return false;
+	return realPlayer_ && !state_.comboBranches.empty();
+}
+
+bool StateContext::CanEnterComboBranch(const std::string& target) const {
+	if (usesWeaponPickup_) return realPlayer_ && CanEnterEquippedAttack(target);
+	return realPlayer_ && !SceneComboBranches::ResolveAttackName(document_, entity_, state_, target).empty();
+}
+
+bool StateContext::CanEnterEquippedAttack(const std::string& target) const {
+	if (!usesWeaponPickup_ || finishBrokenWeapon_) return false;
+	if (attackRunnerSystem_.IsSpearAction(entity_.id, document_.GetContentGeneration()) &&
+		!attackRunnerSystem_.CanContinueSpear(entity_.id, equippedWeaponId_, document_.GetContentGeneration(), target)) return false;
+	const auto* machine = SceneEntityQuery::FindEnabledComponent(entity_, "StateMachine");
+	const auto* state = machine ? FindState(*machine, target) : nullptr;
+	return state && IsWeaponAttackAction(state->actionId) && state->actionId != "Builtin.MeleeAttack" &&
+		SceneAttackRunnerSystem::CanStartEquippedAttack(document_, equippedWeaponId_, WeaponAttackName(*state));
+}
+
+bool StateContext::HasComboHolds() const {
+	return HasComboBranches() && std::any_of(state_.comboBranches.begin(), state_.comboBranches.end(),
+		[](const auto& row) { return row.triggerMode == "Hold"; });
+}
+
+void StateContext::TrackComboHolds(std::unordered_map<std::string, float>& pressedAt, float attackTime, bool entering) const {
+	std::erase_if(pressedAt, [&](const auto& row) { return !IsInputDown(row.first); });
+	for (const auto& row : state_.comboBranches) {
+		if (row.triggerMode != "Hold" || !IsInputTriggered(row.input) || !IsInputDown(row.input)) continue;
+		const auto input = SceneComboBranches::CanonicalInput(row.input);
+		if (!entering || (!input.empty() && input == comboEntryInput_)) pressedAt[input] = attackTime;
+	}
+}
+
+std::string StateContext::SelectComboBranch(const std::unordered_map<std::string, float>* pressedAt,
+	float holdSampleTime, float* pendingSeconds) const {
+	if (!HasComboBranches() || !acceptGameplayInput_) return {};
+	const auto& world = object_->GetWorldMatrix();
+	Vector3 forward{world.m[2][0], 0.0f, world.m[2][2]};
+	if (const auto before = attackRunnerSystem_.GetComboForward(entity_.id, document_.GetContentGeneration()))
+		forward = *before;
+	std::string direction;
+	if (Math::Length(forward) > 0.0001f) {
+		forward = Math::Normalize(forward);
+		const float z = playerMoveInput_.x * forward.x + playerMoveInput_.z * forward.z;
+		const float x = playerMoveInput_.x * forward.z - playerMoveInput_.z * forward.x;
+		if (std::isfinite(x) && std::isfinite(z) && (std::max)(std::abs(x), std::abs(z)) > 0.0001f)
+			direction = std::abs(z) >= std::abs(x) ? (z >= 0 ? "Forward" : "Back") : (x >= 0 ? "Right" : "Left");
+	}
+	// 同順位の異なる遷移先は競合。低順位のAnyへ落とさず、通常派生へ委ねる。
+	for (const std::string& match : {direction, std::string("Any")}) {
+		if (match.empty()) continue;
+		std::string selected;
+		float selectedRemaining = 0.0f;
+		for (size_t i = 0; i < state_.comboBranches.size(); ++i) {
+			const auto& row = state_.comboBranches[i];
+			if (row.direction != match || row.triggerMode != (pressedAt ? "Hold" : "Press")) continue;
+			float remaining = 0.0f;
+			if (pressedAt) {
+				const auto held = pressedAt->find(SceneComboBranches::CanonicalInput(row.input));
+				if (held == pressedAt->end()) continue;
+				remaining = row.holdSeconds - (holdSampleTime - held->second);
+				if (!pendingSeconds && remaining > 0.0f) continue;
+			} else if (!IsInputTriggered(row.input)) continue;
+			if (!SceneComboBranches::RowIssue(document_, entity_, state_, i).empty()) continue;
+			if (!selected.empty() && selected != row.nextState) return {};
+			selected = row.nextState;
+			selectedRemaining = remaining;
+		}
+		if (!selected.empty()) {
+			if (pendingSeconds) *pendingSeconds = selectedRemaining;
+			return selected;
+		}
+	}
+	return {};
+}
+
+void StateContext::SetHorizontalVelocity(float x, float z, HorizontalMotionSource source) {
 	if (body_) {
 		body_->velocity.x = x;
 		body_->velocity.z = z;
+		if (movement_) {
+			if (source == HorizontalMotionSource::Locomotion) movement_->voluntaryVelocity[body_] = {x, 0.0f, z};
+			else movement_->voluntaryVelocity.erase(body_);
+		}
 	}
 }
 
@@ -869,17 +1204,40 @@ bool StateContext::StartAttack(
 	SceneEntity* attackSetEntity,
 	const std::string& attackName
 ) {
+	if (usesWeaponPickup_ && (finishBrokenWeapon_ || !attackSetEntity ||
+		attackSetEntity->id != equippedWeaponId_ ||
+		!SceneEntityQuery::IsEntityActiveInHierarchy(document_, *attackSetEntity))) return false;
 	return attackSetEntity && attackRunnerSystem_.Start(
-		document_, entity_.id, attackSetEntity->id, attackName, upgrades_
+		document_, entity_.id, attackSetEntity->id, attackName, upgrades_, usesWeaponPickup_
 	);
 }
 
 void StateContext::StopAttack() {
+	if (preserveAttackOnExit_) return;
+	if (attackRunnerSystem_.IsSpearAction(entity_.id, document_.GetContentGeneration())) {
+		if (!attackRunnerSystem_.IsFinished(entity_.id)) PlayReturnPrefabAnimation(*this);
+	} else if (usesWeaponPickup_ && !finishBrokenWeapon_ && attackRunnerSystem_.GetExecutionId(entity_.id)) {
+		auto* weapon = GetEntityParameter("AnimationTarget");
+		const auto* pickup = weapon ? SceneEntityQuery::FindEnabledComponent(*weapon, "PickupWeapon") : nullptr;
+		if (pickup && AnimatesEquippedWeaponScale(*this, *weapon) && PlayReturnPrefabAnimation(*this)) {
+			// 戻りClipにScaleキーがない場合も、拡大はこの攻撃の外へ持ち越さない。
+			weapon->transform.scale = pickup->pickupWeaponMountScale;
+		}
+	}
 	attackRunnerSystem_.Stop(document_, entity_.id);
 }
 
 bool StateContext::IsAttackFinished() const {
 	return attackRunnerSystem_.IsFinished(entity_.id);
+}
+
+bool StateContext::TryQueueSwordDive(const std::string& attackInput) {
+	if (!realPlayer_ || !usesWeaponPickup_ || finishBrokenWeapon_ || !AcceptsGameplayInput() ||
+		!IsInputTriggered(attackInput)) return false;
+	const auto next = attackRunnerSystem_.QueueSwordDive(entity_.id, document_.GetContentGeneration());
+	if (next.empty()) return false;
+	RequestState(next);
+	return true;
 }
 
 float StateContext::GetAttackTime() const {
@@ -896,6 +1254,7 @@ float StateContext::GetRecoveryMultiplier() const {
 
 float StateContext::GetAttackTimeParameter(const std::string& name, float fallback,
 	const SceneAttackRecoveryTiming* legacyTiming) const {
+	if (name == "ComboTransitionTime" && attackRunnerSystem_.IsSpearAction(entity_.id, document_.GetContentGeneration())) return GetAttackDuration();
 	const auto* parameter = FindParameter(state_, name);
 	if (!parameter) return fallback;
 	return legacyTiming ? legacyTiming->MapTime(parameter->floatValue)
@@ -947,7 +1306,8 @@ void SceneStateMachineSystem::Update(
 	float deltaTime,
 	const std::unordered_set<uint64_t>& blockedEntityIds,
 	bool acceptGameplayInput,
-	const SceneRunUpgradeModifiers& upgrades
+	const SceneRunUpgradeModifiers& upgrades,
+	SceneParticleMovementObservation* movement
 ) {
 	auto findBinding = [&](uint64_t entityId) -> const SceneRuntimeObjectBinding* {
 		const auto found = std::find_if(
@@ -970,28 +1330,79 @@ void SceneStateMachineSystem::Update(
 		if (player && object && player->GetObject() == object) {
 			body = &player->GetPhysicsBody();
 		}
-		return StateContext(
+		StateContext context(
 			document, entity, object, body, attackRunnerSystem, prefabAnimationSystem,
-			state, stateTime, requestedState, acceptGameplayInput, upgrades
+			state, stateTime, requestedState, acceptGameplayInput, upgrades, movement
 		);
+		context.realPlayer_ = player && object && player->GetObject() == object;
+		context.usesWeaponPickup_ = entity.id == weaponOwner_;
+		context.equippedWeaponId_ = context.usesWeaponPickup_ ? equippedWeapon_ : 0;
+		context.finishBrokenWeapon_ = context.usesWeaponPickup_ && breakingWeapon_;
+		context.guardOwnsRight_ = context.realPlayer_ && guardOwner_ == entity.id;
+		context.guardHeld_ = context.guardOwnsRight_ && guardHeld_;
+		if (context.guardHeld_) context.acceptGameplayInput_ = false;
+		if (context.realPlayer_) context.playerMoveInput_ = player->GetMoveInputDirection();
+		return context;
 	};
 	auto transition = [&] (
 		SceneEntity& entity,
 		const SceneComponent& machine,
 		Runtime& runtime,
-		const std::string& nextState
+		const std::string& nextState,
+		bool fromAction = false, bool fromDeferred = false
 	) {
 		const SceneStateDefinition* next = FindState(machine, nextState);
 		if (!next || next->name == runtime.currentState) {
 			return;
 		}
+		if (entity.id == weaponOwner_) {
+			// 終端をまたいだ判定もCombatへ渡してから、Runtime側で破壊と状態リセットを行う。
+			if (breakingWeapon_ && fromAction && attackRunnerSystem.GetExecutionId(entity.id)) return;
+			// 低fpsで終端と命中を同時に越えた場合も、この段のCombat/耐久処理までは実行IDを保つ。
+			if (fromAction && attackRunnerSystem.IsSpearAction(entity.id, document.GetContentGeneration()) &&
+				attackRunnerSystem.IsFinished(entity.id)) {
+				deferredWeaponFollowup_ = nextState;
+				return;
+			}
+			if (IsWeaponAttackAction(next->actionId)) {
+				const auto name = WeaponAttackName(*next);
+				if (breakingWeapon_ || next->actionId == "Builtin.MeleeAttack" ||
+					!SceneAttackRunnerSystem::CanStartEquippedAttack(document, equippedWeapon_, name)) return;
+				const bool needsSwordAnchor = attackRunnerSystem.CanCarrySwordBackflipAnchor(
+					entity.id, equippedWeapon_, document.GetContentGeneration(), name);
+				const bool swordDive = attackRunnerSystem.CanCarrySwordDive(entity.id, equippedWeapon_,
+					document.GetContentGeneration(), name);
+				const auto* weapon = document.FindEntity(equippedWeapon_);
+				const auto* set = weapon ? SceneEntityQuery::FindEnabledComponent(*weapon, "AttackSet") : nullptr;
+				if (set && set->attackSetSwordBackflip.enabled && name == set->attackSetSwordBackflip.diveAttackName &&
+					(!swordDive || !acceptGameplayInput || guardHeld_ || !(fromAction || fromDeferred))) return;
+				if (fromAction && (deferWeaponFollowup_ || needsSwordAnchor || swordDive) && attackRunnerSystem.GetExecutionId(entity.id)) {
+					deferredWeaponFollowup_ = nextState;
+					return;
+				}
+			}
+		}
 		std::string ignoredRequest;
+		std::string comboEntryInput;
 		if (runtime.action) {
 			if (const SceneStateDefinition* current =
 				FindState(machine, runtime.currentState)) {
 				StateContext context = makeContext(
 					entity, *current, runtime.stateTime, ignoredRequest
 				);
+				if (fromAction && (current->actionId == "Builtin.Idle" || current->actionId == "Builtin.Move")) {
+					const auto input = GetAttackInput(context);
+					if (context.IsInputTriggered(input) && context.GetString("AttackState") == nextState)
+						comboEntryInput = SceneComboBranches::CanonicalInput(input);
+				}
+				if (entity.id == weaponOwner_ && IsWeaponAttackAction(next->actionId)) {
+					const auto attack = WeaponAttackName(*next);
+					context.preserveAttackOnExit_ =
+						attackRunnerSystem.CanContinueSpear(entity.id, equippedWeapon_, document.GetContentGeneration(), attack) ||
+						((fromAction || fromDeferred) &&
+							(attackRunnerSystem.CanCarrySwordBackflipAnchor(entity.id, equippedWeapon_, document.GetContentGeneration(), attack) ||
+							 attackRunnerSystem.CanCarrySwordDive(entity.id, equippedWeapon_, document.GetContentGeneration(), attack)));
+				}
 				runtime.action->Exit(context);
 			}
 		}
@@ -1003,6 +1414,7 @@ void SceneStateMachineSystem::Update(
 			StateContext context = makeContext(
 				entity, *next, 0.0f, ignoredRequest
 			);
+			context.comboEntryInput_ = std::move(comboEntryInput);
 			runtime.action->Enter(context);
 		}
 	};
@@ -1047,8 +1459,13 @@ void SceneStateMachineSystem::Update(
 		}
 		if (const auto external = externalRequests_.find(entity.id);
 			external != externalRequests_.end()) {
+			if (entity.id == weaponOwner_) deferredWeaponFollowup_.clear();
 			transition(entity, *machine, runtime, external->second);
 			externalRequests_.erase(external);
+		} else if (entity.id == weaponOwner_ && !deferredWeaponFollowup_.empty()) {
+			// 前回Combatの耐久消費確認を経た派生だけを開始する。
+			const auto deferred = std::exchange(deferredWeaponFollowup_, std::string{});
+			transition(entity, *machine, runtime, deferred, false, true);
 		}
 		const SceneStateDefinition* current =
 			FindState(*machine, runtime.currentState);
@@ -1064,7 +1481,7 @@ void SceneStateMachineSystem::Update(
 		}
 		runtime.stateTime += (std::max)(deltaTime, 0.0f);
 		if (!requestedState.empty()) {
-			transition(entity, *machine, runtime, requestedState);
+			transition(entity, *machine, runtime, requestedState, true);
 		}
 	}
 
@@ -1088,6 +1505,32 @@ bool SceneStateMachineSystem::RequestState(
 	return true;
 }
 
+bool SceneStateMachineSystem::HasPendingTransition(uint64_t entityId) const {
+	const auto requested = externalRequests_.find(entityId);
+	const auto* current = GetCurrentState(entityId);
+	return requested != externalRequests_.end() && (!current || requested->second != *current);
+}
+
+void SceneStateMachineSystem::CollectLegacySkippedHitWindows(SceneDocument& document, SceneAttackRunnerSystem& attacks,
+	ScenePrefabAnimationSystem& animations, const std::unordered_set<uint64_t>& blocked,
+	std::vector<SceneSkippedAttackWindow>& skipped) {
+	for (const auto& [id, runtime] : runtimes_) {
+		if (!runtime.action || blocked.contains(id) || HasPendingTransition(id)) continue;
+		auto* entity = document.FindEntity(id);
+		const auto* machine = entity ? SceneEntityQuery::FindEnabledComponent(*entity, "StateMachine") : nullptr;
+		const auto* state = machine ? FindState(*machine, runtime.currentState) : nullptr;
+		if (!state || !SceneEntityQuery::IsEntityActiveInHierarchy(document, *entity)) continue;
+		std::string ignored;
+		StateContext context(document, *entity, nullptr, nullptr, attacks, animations, *state, runtime.stateTime,
+			ignored, false, {}, nullptr);
+		runtime.action->CollectSkippedHitWindows(context, skipped);
+	}
+}
+
+void SceneStateMachineSystem::SuspendComboInput(bool discard) {
+	for (auto& entry : runtimes_) if (entry.second.action) entry.second.action->SuspendComboInput(discard);
+}
+
 const std::string* SceneStateMachineSystem::GetCurrentState(
 	uint64_t entityId
 ) const {
@@ -1098,11 +1541,21 @@ const std::string* SceneStateMachineSystem::GetCurrentState(
 }
 
 void SceneStateMachineSystem::ResetEntity(uint64_t entityId) {
+	if (entityId == weaponOwner_) deferredWeaponFollowup_.clear();
 	runtimes_.erase(entityId);
 	externalRequests_.erase(entityId);
 }
 
+bool SceneStateMachineSystem::OwnsLocomotionPose(const SceneDocument& document, uint64_t entityId) const {
+	const auto* name = GetCurrentState(entityId);
+	const auto* entity = document.FindEntity(entityId);
+	const auto* machine = entity ? SceneEntityQuery::FindEnabledComponent(*entity, "StateMachine") : nullptr;
+	const auto* state = name && machine ? FindState(*machine, *name) : nullptr;
+	return state && state->actionId != "Builtin.Idle" && state->actionId != "Builtin.Move";
+}
+
 void SceneStateMachineSystem::Clear() {
+	SetPickupWeapon(0, 0, false);
 	runtimes_.clear();
 	externalRequests_.clear();
 }

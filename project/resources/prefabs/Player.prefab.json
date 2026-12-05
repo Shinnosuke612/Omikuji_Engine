@@ -16,19 +16,81 @@
       "active": true,
       "components": [
         {
-          "cullMode": "Back",
+          "cullMode": "None",
           "enabled": true,
           "environmentReflectionIntensity": 0.30000001192092896,
           "environmentReflectionOverride": false,
           "materialOverrides": [],
-          "modelPath": "Cube.obj",
+          "modelPath": "characters/urban_mage/UrbanMage.gltf",
           "type": "MeshRenderer"
         },
         {
+          "blendCurve": "SmoothStep",
+          "boneClips": [
+            "resources/animations/player/Attack1.bone.json",
+            "resources/animations/player/Attack2.bone.json",
+            "resources/animations/player/SpinStart.bone.json",
+            "resources/animations/player/SpinLoop.bone.json",
+            "resources/animations/player/SpinFinish.bone.json",
+            "resources/animations/player/SpearThrust.bone.json",
+            "resources/animations/player/HammerSlam.bone.json",
+            "resources/animations/player/SpearSweep.bone.json",
+            "resources/animations/player/HammerSwing.bone.json",
+            "resources/animations/player/SpearLaunch.bone.json",
+            "resources/animations/player/SpearVortex.bone.json",
+            "resources/animations/player/SpearSkyPierce.bone.json",
+            "resources/animations/player/HammerLeapSlam.bone.json"
+          ],
+          "defaultClip": 0,
+          "enabled": true,
+          "localId": 17,
+          "loop": true,
+          "playOnStart": true,
+          "speed": 1,
+          "transitionDuration": 0.20000000298023224,
+          "locomotion": {
+            "enabled": true,
+            "motionOwnerEntityId": 0,
+            "idleClip": "Idle",
+            "walk": {
+              "clip": "Walk",
+              "referenceSpeed": 19.8
+            },
+            "run": {
+              "clip": "Run",
+              "referenceSpeed": 32.67
+            },
+            "back": {
+              "clip": "",
+              "referenceSpeed": 1
+            },
+            "strafeLeft": {
+              "clip": "",
+              "referenceSpeed": 1
+            },
+            "strafeRight": {
+              "clip": "",
+              "referenceSpeed": 1
+            }
+          },
+          "type": "Animator"
+        },
+        {
           "allowJump": true,
+          "bodyFacingMode": "MoveInputDirection",
           "cameraRelativeMove": true,
           "dashMultiplier": 1.649999976158142,
           "enabled": true,
+          "guard": {
+            "damageReduction": 0.65,
+            "enabled": true,
+            "parryHitStopSeconds": 0.18,
+            "parryHorizontalSpeed": 18.0,
+            "parryUpwardSpeed": 4.0,
+            "parryRadius": 12.0,
+            "parryRearmSeconds": 2.0,
+            "parryWindowSeconds": 0.16
+          },
           "jumpVelocity": 37.20000076293945,
           "moveSpeed": 19.799999237060547,
           "turnResponsiveness": 0.017999999225139618,
@@ -74,7 +136,7 @@
           "type": "Camera"
         },
         {
-          "aimDistance": 3.0,
+          "aimDistance": 12.0,
           "aimModeEnabled": true,
           "aimTargetOffset": [
             0.0,
@@ -87,9 +149,11 @@
           "invertPitch": true,
           "invertYaw": false,
           "maxPitch": 1.350000023841858,
-          "minPitch": -1.4500000476837158,
+          "minPitch": -1.05,
           "mouseSensitivity": 0.004999999888241291,
           "occlusionEnabled": true,
+          "occlusionMask": 2147483648,
+          "occlusionPullInSmoothTime": 0.16,
           "occlusionMargin": 0.44999998807907104,
           "positionSmoothTime": 0.11999999731779099,
           "rotationSmoothTime": 0.07999999821186066,
@@ -101,7 +165,9 @@
             0.0
           ],
           "type": "ThirdPersonCamera",
-          "yawReference": "World"
+          "yawReference": "World",
+          "zoomMinDistance": 18.0,
+          "zoomMaxDistance": 45.0
         },
         {
           "bodyType": "Dynamic",
@@ -122,13 +188,62 @@
             0.0,
             0.0
           ]
+        },
+        {
+          "enabled": true,
+          "particleRules": [
+            {
+              "particleEffectPath": "resources/particles/PlayerParryWindow.json",
+              "particleSpawnOffset": [
+                0.0,
+                0.3,
+                0.0
+              ],
+              "particleTrigger": "WhilePlayerParryWindow"
+            },
+            {
+              "particleEffectPath": "resources/particles/PlayerParryShards.json",
+              "particleSpawnOffset": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "particleTrigger": "OnPlayerParry"
+            },
+            {
+              "particleEffectPath": "resources/particles/PlayerParryWave.json",
+              "particleSpawnOffset": [
+                0.0,
+                0.3,
+                0.0
+              ],
+              "particleTrigger": "OnPlayerParry"
+            }
+          ],
+          "type": "Particle"
+        },
+        {
+          "type": "WeaponPickup",
+          "enabled": true,
+          "localId": 18,
+          "initialWeaponEntityId": 0,
+          "mountEntityId": 1,
+          "pickupDistance": 20,
+          "viewHalfAngleDegrees": 35,
+          "maxHeightDifference": 0.75,
+          "pullSeconds": 0.40,
+          "breakSwapSlow": {
+            "seconds": 3.5,
+            "scale": 0.10,
+            "pickupDistanceMultiplier": 2.0
+          }
         }
       ],
       "folder": false,
       "folderTeamEnabled": false,
       "id": 1,
       "locked": false,
-      "modelPath": "Cube.obj",
+      "modelPath": "characters/urban_mage/UrbanMage.gltf",
       "name": "Player",
       "parentId": 0,
       "sprite": {

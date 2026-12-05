@@ -26,6 +26,13 @@ namespace {
 	float RotationFollowAmount(float responsiveness) {
 		return Math::EaseOutCubic(std::clamp(responsiveness, 0.0f, 1.0f));
 	}
+
+	float ScaleRotationFollowAmount(float base, float step) {
+		if (!std::isfinite(base) || base <= 0.0f) return 0.0f;
+		if (step == 1.0f || base >= 1.0f) return base;
+		// 残り角度の減衰を時間係数で伸縮する。小さい倍率でも1からの引き算で精度を失わない。
+		return static_cast<float>(-std::expm1(double(step) * std::log1p(-double(base))));
+	}
 }
 
 void Player::Initialize(Object3dCommon* object3dCommon, const char* modelName) {
@@ -71,8 +78,12 @@ void Player::SetCollider(Collider* collider) {
 
 void Player::Update(
 	const Camera* camera,
-	bool acceptGameplayInput
+	bool acceptGameplayInput,
+	float bodyTurnStep
 ) {
+	// 入力なしのフレームでは、後段へ前フレームの移動方向を渡さない。
+	moveInputDirection_ = {};
+	runRequested_ = false;
 	if (!object_) {
 		return;
 	}
@@ -95,6 +106,7 @@ void Player::Update(
 		inputMove.x += 1.0f;
 	}
 
+	// 重力やジャンプで生じた鉛直速度を引き継ぎ、水平速度は今回の入力から作り直す。
 	Vector3 desiredVelocity = physicsBody_.velocity;
 	desiredVelocity.x = 0.0f;
 	desiredVelocity.z = 0.0f;
@@ -117,6 +129,7 @@ void Player::Update(
 
 	Vector3 movementRight = cameraRight;
 	Vector3 movementForward = cameraForward;
+	// 陸上ではカメラの傾きを水平移動に持ち込まない。水中では前後入力で上下にも泳げる。
 	if (!inWater_) {
 		movementRight = FlattenAndNormalize(movementRight);
 		movementForward = FlattenAndNormalize(movementForward);
@@ -129,6 +142,7 @@ void Player::Update(
 			? Math::Normalize(movementForward)
 			: Vector3{ 0.0f, 0.0f, 1.0f };
 	}
+	// カメラが真上や真下を向いて水平成分が消えた軸は、ワールド軸に戻して入力方向を確保する。
 	if (Math::Length(movementRight) < 0.000001f) {
 		movementRight = { 1.0f, 0.0f, 0.0f };
 	}
@@ -138,6 +152,7 @@ void Player::Update(
 
 	const bool dash =
 		input && (input->PushKey(DIK_LSHIFT) || input->PushKey(DIK_RSHIFT));
+	runRequested_ = dash;
 	const float speedMultiplier = dash ? dashMultiplier_ : 1.0f;
 
 	if (Math::Length(inputMove) > 0.000001f) {
@@ -149,7 +164,9 @@ void Player::Update(
 			moveSpeed_ *
 			speedMultiplier *
 			(inWater_ ? waterMoveSpeedMultiplier_ : 1.0f);
-		move = Math::Multiply(Math::Normalize(move), activeMoveSpeed);
+		// 斜め入力でも速度を一定にし、後段の向き判定には速度倍率を掛ける前の方向を渡す。
+		moveInputDirection_ = Math::Normalize(move);
+		move = Math::Multiply(moveInputDirection_, activeMoveSpeed);
 		desiredVelocity.x = move.x;
 		desiredVelocity.z = move.z;
 		if (inWater_) {
@@ -157,13 +174,17 @@ void Player::Update(
 		}
 	}
 
-	if (acceptGameplayInput && cameraRelativeMove_ && camera && !IsAttackBodyFacingLocked()) {
-		Vector3 facing = cameraForward;
-		if (!inWater_) {
+	// 攻撃中のロックは体の向きだけに適用する。移動速度は上で求めた値を使う。
+	if (acceptGameplayInput && std::isfinite(bodyTurnStep) && bodyTurnStep > 0.0f && !IsAttackBodyFacingLocked() &&
+		(faceMoveInput_ || (cameraRelativeMove_ && camera))) {
+		Vector3 facing = faceMoveInput_ ? moveInputDirection_ : cameraForward;
+		// 移動方向に体を向ける設定では、水中でも水平成分だけを使う。カメラ追従では水中の上下角も使う。
+		if (!inWater_ || faceMoveInput_) {
 			facing = FlattenAndNormalize(facing);
 		} else if (Math::Length(facing) > 0.000001f) {
 			facing = Math::Normalize(facing);
 		}
+		// 入力が相殺された場合など、向く方向が決まらなければ現在の姿勢を保つ。
 		if (Math::Length(facing) > 0.000001f) {
 			const float horizontalLength = std::sqrt(
 				facing.x * facing.x + facing.z * facing.z
@@ -181,10 +202,10 @@ void Player::Update(
 					kMaxWaterPitch
 				)
 				: 0.0f;
-			const float yawT = RotationFollowAmount(turnResponsiveness_);
-			const float pitchT = inWater_
-				? yawT
-				: Math::SmoothStep(yawT);
+			const float yawBase = RotationFollowAmount(turnResponsiveness_);
+			const float pitchBase = inWater_ ? yawBase : Math::SmoothStep(yawBase);
+			const float yawT = ScaleRotationFollowAmount(yawBase, bodyTurnStep);
+			const float pitchT = ScaleRotationFollowAmount(pitchBase, bodyTurnStep);
 			const Quaternion targetRotation =
 				MakeLookRotationQuaternion(facing, { 0.0f, 1.0f, 0.0f });
 			currentYaw_ = Math::LerpAngle(currentYaw_, targetYaw, yawT);
@@ -195,6 +216,7 @@ void Player::Update(
 		}
 	}
 
+	// 上下の遊泳入力は前後移動で求めた鉛直速度より優先する。Space と Ctrl の同時押しでは上昇する。
 	if (acceptGameplayInput && inWater_) {
 		const bool swimUp = input && input->PushKey(DIK_SPACE);
 		const bool swimDown = input && input->PushKey(DIK_LCONTROL);
@@ -205,6 +227,7 @@ void Player::Update(
 			desiredVelocity.y = -waterSwimUpSpeed_ * 10.6f * speedMultiplier;
 			physicsBody_.isGrounded = false;
 		} else {
+			// 上下キーがない間は、カメラの傾きや直前の速度による上下移動を小さい範囲に抑える。
 			desiredVelocity.y = std::clamp(
 				desiredVelocity.y,
 				-waterSwimUpSpeed_ * 0.35f * speedMultiplier,
@@ -224,6 +247,7 @@ void Player::PostPhysicsUpdate() {
 	if (!object_) {
 		return;
 	}
+	// 物理が共有 Transform に反映した位置を取り込み、その結果で描画行列を更新する。
 	position_ = object_->GetTransform().translate;
 	object_->Update();
 }
@@ -255,6 +279,7 @@ void Player::SetTransform(const Transform& transform) {
 		return;
 	}
 	position_ = transform.translate;
+	// 外部から姿勢を設定した位置に、変更前の速度や接地判定を持ち越さない。
 	physicsBody_.velocity = {};
 	physicsBody_.isGrounded = false;
 	object_->GetTransform() = transform;
@@ -276,6 +301,7 @@ bool Player::SetAttackBodyFacingLock(bool active, uint64_t documentGeneration, u
 	}
 	if (!active && !attackBodyFacingLocked_) return false;
 	if (active && !attackBodyFacingLocked_) {
+		// ロックの開始時だけ姿勢を採取し、継続中は同じ姿勢を適用する。
 		attackBodyEuler_ = object_->GetRotate();
 		attackBodyQuaternion_ = object_->GetRotateQuaternion();
 		attackBodyUsesQuaternion_ = object_->UsesQuaternionRotation();
@@ -303,13 +329,15 @@ void Player::SetBehaviorSettings(
 	float turnResponsiveness,
 	float dashMultiplier,
 	bool cameraRelativeMove,
-	bool allowJump
+	bool allowJump,
+	bool faceMoveInput
 ) {
 	moveSpeed_ = (std::max)(moveSpeed, 0.0f);
 	jumpVelocity_ = (std::max)(jumpVelocity, 0.0f);
 	turnResponsiveness_ = std::clamp(turnResponsiveness, 0.0f, 1.0f);
 	dashMultiplier_ = (std::max)(dashMultiplier, 1.0f);
 	cameraRelativeMove_ = cameraRelativeMove;
+	faceMoveInput_ = faceMoveInput;
 	allowJump_ = allowJump;
 }
 

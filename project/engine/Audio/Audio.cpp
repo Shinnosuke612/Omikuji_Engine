@@ -21,6 +21,9 @@
 #include <ksmedia.h>
 
 namespace {
+	constexpr float kMinimumDopplerFactor = 0.75f;
+	constexpr float kMaximumDopplerFactor = 1.33f;
+
 	std::string ToLower(std::string value) {
 		std::transform(
 			value.begin(),
@@ -450,12 +453,15 @@ Audio::PlaybackHandle Audio::PlayAudioClip(
 	}
 
 	const uint64_t playbackId = nextPlaybackId_++;
+	const float maxRatio = options.dopplerHeadroom
+		? (std::min)(XAUDIO2_MAX_FREQ_RATIO, XAUDIO2_DEFAULT_FREQ_RATIO * kMaximumDopplerFactor)
+		: XAUDIO2_DEFAULT_FREQ_RATIO;
 	IXAudio2SourceVoice* sourceVoice = nullptr;
 	HRESULT result = xAudio2_->CreateSourceVoice(
 		&sourceVoice,
 		waveFormat,
 		0,
-		XAUDIO2_DEFAULT_FREQ_RATIO,
+		maxRatio,
 		&voiceCallback_
 	);
 	if (FAILED(result)) {
@@ -475,6 +481,9 @@ Audio::PlaybackHandle Audio::PlayAudioClip(
 	playback->bus = options.bus;
 	playback->sourceVolume = (std::max)(options.volume, 0.0f);
 	playback->pitch = (std::clamp)(options.pitch, 0.01f, XAUDIO2_MAX_FREQ_RATIO);
+	playback->maximumFrequencyRatio = maxRatio;
+	playback->sceneSuspended = options.initiallySceneSuspended;
+	playback->boundedSpatialPitch = options.dopplerHeadroom;
 	playback->loop = options.loop;
 	playback->trackNaturalCompletion = options.trackNaturalCompletion;
 	playback->clipContext = std::make_unique<BufferCallbackContext>(
@@ -490,9 +499,9 @@ Audio::PlaybackHandle Audio::PlayAudioClip(
 	PlaybackState& playbackState = *playback;
 	playbacks_.emplace(playbackId, std::move(playback));
 	ApplyVolume(playbackState);
-	sourceVoice->SetFrequencyRatio(playbackState.pitch);
+	ApplyPitch(playbackState);
 	// 停止中の新規Voiceを一瞬鳴らさない。解除時は手動理由とのORを再確認する。
-	const bool startNow = !IsGamePauseTarget(playbackState);
+	const bool startNow = !playbackState.sceneSuspended && !IsGamePauseTarget(playbackState);
 	result = startNow ? sourceVoice->Start() : S_OK;
 	if (FAILED(result)) {
 		DestroyPlayback(playbackId);
@@ -584,7 +593,7 @@ void Audio::SetGamePause(bool paused, bool pauseBgm) {
 		const bool nowPaused = IsGamePauseTarget(p);
 		if (!p.voice || wasPaused == nowPaused) continue;
 		if (nowPaused) p.voice->Stop();
-		else if (!p.paused && (!p.streaming || p.submittedStreamBuffers > 0)) {
+		else if (!p.paused && !p.sceneSuspended && (!p.streaming || p.submittedStreamBuffers > 0)) {
 			if (SUCCEEDED(p.voice->Start())) p.voiceStarted = true;
 		}
 	}
@@ -606,12 +615,40 @@ void Audio::Resume(PlaybackHandle& handle) {
 		return;
 	}
 	found->second->paused = false;
-	if (found->second->voice && !IsGamePauseTarget(*found->second) &&
+	if (found->second->voice && !found->second->sceneSuspended && !IsGamePauseTarget(*found->second) &&
 		(!found->second->streaming || found->second->submittedStreamBuffers > 0)) {
 		if (SUCCEEDED(found->second->voice->Start())) {
 			found->second->voiceStarted = true;
 		}
 	}
+}
+
+void Audio::SetScenePlaybackSuspended(const PlaybackHandle& handle, bool suspended) {
+	const auto found = playbacks_.find(handle.id_);
+	if (found == playbacks_.end()) return;
+	auto& playback = *found->second;
+	if (playback.sceneSuspended == suspended) return;
+	playback.sceneSuspended = suspended;
+	if (!playback.voice) return;
+	if (suspended) playback.voice->Stop();
+	else if (!playback.paused && !IsGamePauseTarget(playback) &&
+		(!playback.streaming || playback.submittedStreamBuffers > 0)) {
+		if (SUCCEEDED(playback.voice->Start())) playback.voiceStarted = true;
+	}
+}
+
+void Audio::ApplyPitch(PlaybackState& playback) {
+	if (!playback.voice) return;
+	const auto ratio = playback.pitch * playback.dopplerFactor;
+	playback.voice->SetFrequencyRatio(playback.boundedSpatialPitch
+		? std::clamp(ratio, XAUDIO2_MIN_FREQ_RATIO, playback.maximumFrequencyRatio) : ratio);
+}
+
+void Audio::ResetSpatialPitch(const PlaybackHandle& handle) {
+	const auto found = playbacks_.find(handle.id_);
+	if (found == playbacks_.end() || found->second->dopplerFactor == 1.0f) return;
+	found->second->dopplerFactor = 1.0f;
+	ApplyPitch(*found->second);
 }
 
 void Audio::SetPlaybackFadeGain(const PlaybackHandle& handle, float gain) {
@@ -640,9 +677,7 @@ void Audio::SetPlaybackProperties(
 		found->second->streamDecoder->SetLoop(loop);
 	}
 	ApplyVolume(*found->second);
-	if (found->second->voice) {
-		found->second->voice->SetFrequencyRatio(found->second->pitch);
-	}
+	ApplyPitch(*found->second);
 }
 
 bool Audio::IsPlaybackStarted(const PlaybackHandle& handle) const {
@@ -672,15 +707,23 @@ bool Audio::SetSpatialParameters(
 	const AudioSpatialParameters& parameters
 ) {
 	const auto found = playbacks_.find(handle.id_);
+	const auto finite = [](const Vector3& v) {
+		return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+	};
 	if (
 		!x3dAudioInitialized_ || !masterVoice_ ||
 		masteringChannelCount_ == 0 ||
 		found == playbacks_.end() || !found->second->voice ||
 		!found->second->audioClip ||
 		!found->second->audioClip->GetWaveFormat() ||
+		!finite(parameters.listenerPosition) || !finite(parameters.emitterPosition) ||
+		!finite(parameters.listenerFront) || !finite(parameters.listenerTop) ||
+		!finite(parameters.emitterFront) || !finite(parameters.emitterTop) ||
+		!std::isfinite(parameters.minimumDistance) || !std::isfinite(parameters.maximumDistance) ||
 		parameters.minimumDistance < 0.0f ||
 		parameters.minimumDistance >= parameters.maximumDistance
 	) {
+		ResetSpatialPitch(handle);
 		return false;
 	}
 	const UINT32 sourceChannelCount = found->second->audioClip->GetWaveFormat()->nChannels;
@@ -690,6 +733,7 @@ bool Audio::SetSpatialParameters(
 			(sourceChannelCount != 2 || !std::isfinite(parameters.stereoAreaWidth) ||
 				parameters.stereoAreaWidth <= 0.0f))
 	) {
+		ResetSpatialPitch(handle);
 		return false;
 	}
 
@@ -751,14 +795,37 @@ bool Audio::SetSpatialParameters(
 	settings.SrcChannelCount = sourceChannelCount;
 	settings.DstChannelCount = masteringChannelCount_;
 	settings.pMatrixCoefficients = matrix.data();
-	// Dopplerは速度とTeleport規約が未設計のため、このPackageでは計算しない。
+	const auto& a = parameters.listenerPosition;
+	const auto& b = parameters.emitterPosition;
+	const bool useDoppler = parameters.layout == AudioSpatialLayout::Point &&
+		std::isfinite(parameters.dopplerScale) && parameters.dopplerScale > 0.0f &&
+		(a.x != b.x || a.y != b.y || a.z != b.z) &&
+		finite(parameters.listenerVelocity) && finite(parameters.emitterVelocity);
+	if (useDoppler) {
+		const auto& lv = parameters.listenerVelocity;
+		const auto& ev = parameters.emitterVelocity;
+		listener.Velocity = {lv.x, lv.y, lv.z};
+		emitter.Velocity = {ev.x, ev.y, ev.z};
+		emitter.DopplerScaler = (std::min)(parameters.dopplerScale, 1.0f);
+	}
 	X3DAudioCalculate(
 		x3dAudio_,
 		&listener,
 		&emitter,
-		X3DAUDIO_CALCULATE_MATRIX,
+		X3DAUDIO_CALCULATE_MATRIX | (useDoppler ? X3DAUDIO_CALCULATE_DOPPLER : 0),
 		&settings
 	);
+	if (useDoppler && std::isfinite(settings.DopplerFactor) && settings.DopplerFactor > 0.0f) {
+		auto& playback = *found->second;
+		const auto factor = std::clamp(settings.DopplerFactor, kMinimumDopplerFactor, kMaximumDopplerFactor);
+		if (!playback.boundedSpatialPitch || factor != playback.dopplerFactor) {
+			playback.boundedSpatialPitch = true;
+			playback.dopplerFactor = factor;
+			ApplyPitch(playback);
+		}
+	} else {
+		ResetSpatialPitch(handle);
+	}
 	return SUCCEEDED(found->second->voice->SetOutputMatrix(
 		masterVoice_,
 		sourceChannelCount,
@@ -986,7 +1053,8 @@ void Audio::UpdateStreamingPlaybacks() {
 			DestroyPlayback(playbackId);
 			continue;
 		}
-		if (!playback.voiceStarted && !playback.paused && !IsGamePauseTarget(playback) && playback.submittedStreamBuffers > 0) {
+		if (!playback.voiceStarted && !playback.paused && !playback.sceneSuspended &&
+			!IsGamePauseTarget(playback) && playback.submittedStreamBuffers > 0) {
 			if (FAILED(playback.voice->Start())) {
 				DestroyPlayback(playbackId);
 				continue;

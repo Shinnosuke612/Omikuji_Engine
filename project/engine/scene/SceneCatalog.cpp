@@ -1,5 +1,7 @@
 // 役割: Scene設定JSONを検証し、実行環境で利用できるScene一覧へ変換する。
 #include "SceneCatalog.h"
+#include "SceneDocument.h"
+#include "SceneDocumentRead.h"
 
 #include "../utility/EditableResourcePath.h"
 #include "../utility/StringUtility.h"
@@ -9,9 +11,51 @@
 #include <cctype>
 #include <filesystem>
 #include <utility>
+#if defined(DEVELOPMENT)
+#include "../utility/Logger.h"
+#include <chrono>
+#include <format>
+#endif
 
 namespace {
 	using json = nlohmann::json;
+}
+
+bool PrepareSceneVisualReference(SceneDocument& target, const SceneCatalog& catalog, std::string& diagnostic) {
+	diagnostic.clear();
+	const auto& ref = target.GetVisualReference();
+	if (!ref) return true;
+#if defined(DEVELOPMENT)
+	const auto started = std::chrono::steady_clock::now();
+#endif
+	const auto* source = catalog.Find(ref->sourceSceneId);
+	const auto* rig = target.FindEntity(ref->shotRootId);
+	if (!source || !rig || rig->parentId != 0) {
+		diagnostic = "Invalid scenery source or shot root: " + ref->sourceSceneId + " / #" + std::to_string(ref->shotRootId);
+		return false;
+	}
+	std::unique_ptr<SceneDocumentRead> read;
+	if (!TryReadSceneVisualBranches(source->filePath, ref->rootEntityIds, read, diagnostic)) {
+		diagnostic = ref->sourceSceneId + ": " + diagnostic;
+		return false;
+	}
+	auto visuals = std::make_shared<SceneDocument>();
+	if (!visuals->LoadReadCandidate(*read)) {
+		diagnostic = ref->sourceSceneId + ": " + visuals->GetLastLoadError();
+		return false;
+	}
+	QuaternionTransform frame;
+	if (!TryResolveSceneVisualAnchor(*visuals, ref->surfaceEntityId, ref->surfacePoint, frame, diagnostic)) {
+		diagnostic = ref->sourceSceneId + " / #" + std::to_string(ref->surfaceEntityId) + ": " + diagnostic;
+		return false;
+	}
+	target.SetResolvedVisualBackground(std::move(visuals), frame);
+#if defined(DEVELOPMENT)
+	const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
+	Logger::Log(std::format("[TitleTiming] event=reference_prepared source=\"{}\" reference_read_and_expand_us={} entities={}\n",
+		ref->sourceSceneId, elapsed.count(), target.GetResolvedVisualBackground()->GetEntities().size()));
+#endif
+	return true;
 }
 
 bool SceneCatalog::Load(

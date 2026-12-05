@@ -1,0 +1,310 @@
+{
+  "behavior": {
+    "color": {
+      "endColorMax": [
+        1.0,
+        1.0,
+        1.0,
+        0.20000000298023224
+      ],
+      "endColorMin": [
+        1.0,
+        1.0,
+        1.0,
+        0.20000000298023224
+      ],
+      "mode": "Constant",
+      "randomColorChangeIntervalMax": 0.3499999940395355,
+      "randomColorChangeIntervalMin": 0.15000000596046448,
+      "randomColorLerpSpeed": 6.0,
+      "randomColorMax": [
+        1.0,
+        1.0,
+        1.0,
+        0.20000000298023224
+      ],
+      "randomColorMin": [
+        0.0,
+        0.0,
+        0.0,
+        0.20000000298023224
+      ],
+      "startColorMax": [
+        1.0,
+        1.0,
+        1.0,
+        0.20000000298023224
+      ],
+      "startColorMin": [
+        1.0,
+        1.0,
+        1.0,
+        0.20000000298023224
+      ]
+    },
+    "life": {
+      "enableLifeFade": true,
+      "fadeOutStartRatio": 0.05999999865889549,
+      "isLooping": false,
+      "lifeTimeMax": 0.20000000298023224,
+      "lifeTimeMin": 0.20000000298023224,
+      "loopDuration": 1.0,
+      "loopPingPong": true
+    },
+    "motion": {
+      "linear": {
+        "accelerationRandomRange": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "baseAcceleration": [
+          0.0,
+          -0.0010000000474974513,
+          0.0
+        ],
+        "baseVelocity": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "enableAcceleration": true,
+        "velocityRandomRange": [
+          0.0,
+          0.0,
+          0.009999999776482582
+        ]
+      },
+      "mode": "Linear",
+      "pointField": {
+        "attractionStrength": 0.0,
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "damping": 0.0,
+        "enabled": false,
+        "falloff": 1.0,
+        "orbitAxis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "orbitStrength": 0.0,
+        "radius": 0.0,
+        "repulsionStrength": 0.0,
+        "useEmitterOffset": true
+      },
+      "sway": {
+        "amplitude": 0.0,
+        "frequency": 0.0
+      },
+      "vortex": {
+        "angularSpeedMax": 8.0,
+        "angularSpeedMin": 4.0,
+        "axis": "Y",
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "inwardSpeedMax": 1.7999999523162842,
+        "inwardSpeedMin": 0.800000011920929,
+        "useEmitterOffset": true,
+        "verticalSpeedMax": 0.10000000149011612,
+        "verticalSpeedMin": -0.10000000149011612
+      },
+      "wind": {
+        "acceleration": 8.0,
+        "boundaryFalloff": 2.0,
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "deceleration": 5.0,
+        "direction": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "enableBoundaryFalloff": true,
+        "enabled": false,
+        "recoverOutsideField": true,
+        "size": [
+          20.0,
+          20.0,
+          20.0
+        ],
+        "smoothVelocity": true,
+        "strength": 0.0,
+        "turbulenceFrequency": 1.0,
+        "turbulenceScale": 0.10000000149011612,
+        "turbulenceStrength": 0.0,
+        "useEmitterOffset": true
+      }
+    },
+    "render": {
+      "alphaCutoff": 0.0,
+      "billboardMode": "None",
+      "cullMode": "None",
+      "cylinder": {
+        "bottomColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "bottomRadius": 1.0,
+        "divisions": 32,
+        "endAngle": 6.2831854820251465,
+        "height": 3.0,
+        "startAngle": 0.0,
+        "topColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "topRadius": 1.0,
+        "uvMode": "Horizontal"
+      },
+      "depthTest": true,
+      "depthWrite": false,
+      "emissiveIntensity": 1.0,
+      "flipU": false,
+      "flipV": true,
+      "primitiveType": "Cylinder",
+      "ring": {
+        "divisions": 32,
+        "endAngle": 6.2831854820251465,
+        "innerColor": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "innerRadius": 0.20000000298023224,
+        "outerColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "outerRadius": 1.0,
+        "startAngle": 0.0,
+        "uvMode": "Horizontal"
+      },
+      "uvScrollSpeed": [
+        0.0,
+        0.0
+      ]
+    },
+    "rotation": {
+      "alignAxis": "Y",
+      "alignToVelocity": false,
+      "enableRotationOverTime": true,
+      "initialRotationMax": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "initialRotationMin": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotationSpeed": [
+        0.0,
+        15.380000114440918,
+        0.0
+      ]
+    },
+    "scale": {
+      "depthToWidthRatio": 1.0,
+      "enableScaleOverLife": true,
+      "endScaleMax": [
+        4.0,
+        1.0,
+        4.0
+      ],
+      "endScaleMin": [
+        4.0,
+        1.0,
+        1.0
+      ],
+      "lockXZRatio": true,
+      "startScaleMax": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "startScaleMin": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  },
+  "blendMode": "Add",
+  "emitter": {
+    "count": 1,
+    "frequency": 0.10000000149011612,
+    "isActive": false,
+    "spawnRadius": 0.0,
+    "spawnShape": "DiskXZ",
+    "spawnSize": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "translate": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "lightning": {
+    "branchColor": [
+      2.0,
+      4.0,
+      12.0,
+      1.0
+    ],
+    "branchLength": 0.800000011920929,
+    "branchProbability": 0.3499999940395355,
+    "coreColor": [
+      8.0,
+      10.0,
+      16.0,
+      1.0
+    ],
+    "duration": 0.11999999731779099,
+    "enabled": false,
+    "endOffset": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "flashExposure": true,
+    "flashExposureValue": 3.5,
+    "flashReturnSpeed": 6.0,
+    "jitter": 0.44999998807907104,
+    "randomRange": [
+      4.0,
+      0.0,
+      4.0
+    ],
+    "segmentCount": 16,
+    "startOffset": [
+      0.0,
+      6.0,
+      0.0
+    ],
+    "thickness": 0.03999999910593033
+  },
+  "name": "move_wave",
+  "simulationType": "CPU",
+  "textureFilePath": "resources/gradationLine.png"
+}

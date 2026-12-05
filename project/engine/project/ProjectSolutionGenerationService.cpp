@@ -93,7 +93,12 @@ namespace {
 		}
 		if (count != 1) { errorMessage = "Source root detector marker is ambiguous. Update this Project Source."; return false; }
 		content.replace(foundPosition, foundMarker.size(), canonical);
-		if (HashContent(content) != "1D00E42E62656193") { errorMessage = "Source root detector is not the verified descriptor-aware version. Update this Project Source and verify its Build and Editor assets."; return false; }
+		const auto sourceHash = HashContent(content);
+		// 2026-11-27確認の版は、exe横と制作元の読込を切り替え、保存を制作元に限定する。
+		if (sourceHash != "1D00E42E62656193" && sourceHash != "7913AA721085CD7D") {
+			errorMessage = "Source root detector is not the verified descriptor-aware version. Update this Project Source and verify its Build and Editor assets.";
+			return false;
+		}
 		return true;
 	}
 	std::string MakeOperationId() {

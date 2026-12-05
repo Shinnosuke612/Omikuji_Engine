@@ -1,0 +1,124 @@
+{
+  "name": "AvenueSpearVortexLift",
+  "textureFilePath": "resources/textures/effects/avenue_spear_vortex_lift.png",
+  "simulationType": "CPU",
+  "blendMode": "Add",
+  "emitter": {
+    "isActive": true,
+    "spawnShape": "DiskXZ",
+    "spawnSize": [
+      0,
+      0,
+      0
+    ],
+    "translate": [
+      0,
+      0,
+      0
+    ],
+    "count": 8,
+    "frequency": 0.055,
+    "spawnRadius": 1.85
+  },
+  "behavior": {
+    "render": {
+      "primitiveType": "Plane",
+      "billboardMode": "Billboard",
+      "cullMode": "None",
+      "depthTest": true,
+      "depthWrite": false,
+      "alphaCutoff": 0.004,
+      "emissiveIntensity": 1.42
+    },
+    "life": {
+      "isLooping": false,
+      "lifeTimeMin": 0.38,
+      "lifeTimeMax": 0.51,
+      "enableLifeFade": true,
+      "fadeOutStartRatio": 0.53
+    },
+    "color": {
+      "mode": "OverLife",
+      "sampling": "BetweenColors",
+      "startColorMin": [
+        0.12,
+        0.6,
+        0.78,
+        0.47
+      ],
+      "startColorMax": [
+        0.48,
+        0.96,
+        1,
+        0.74
+      ],
+      "endColorMin": [
+        0.13,
+        0.42,
+        0.91,
+        0.14
+      ],
+      "endColorMax": [
+        0.38,
+        0.68,
+        1,
+        0.25
+      ]
+    },
+    "rotation": {
+      "initialRotationMin": [
+        0,
+        0,
+        -0.32
+      ],
+      "initialRotationMax": [
+        0,
+        0,
+        0.32
+      ],
+      "enableRotationOverTime": false,
+      "alignToVelocity": false
+    },
+    "motion": {
+      "mode": "VortexInward",
+      "vortex": {
+        "axis": "Y",
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "useEmitterOffset": true,
+        "angularSpeedMin": 10.5,
+        "angularSpeedMax": 13.0,
+        "inwardSpeedMin": 0.8,
+        "inwardSpeedMax": 1.23,
+        "verticalSpeedMin": 2.7,
+        "verticalSpeedMax": 3.6
+      }
+    },
+    "scale": {
+      "enableScaleOverLife": true,
+      "startScaleMin": [
+        0.3,
+        0.075,
+        1
+      ],
+      "startScaleMax": [
+        0.54,
+        0.14,
+        1
+      ],
+      "endScaleMin": [
+        0.24,
+        0.05,
+        1
+      ],
+      "endScaleMax": [
+        0.45,
+        0.1,
+        1
+      ]
+    }
+  }
+}

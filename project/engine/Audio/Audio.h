@@ -37,6 +37,9 @@ struct AudioPlaybackOptions {
 	bool loop = false;
 	// Scene Runtimeだけが自然終了をEventへ接続するための内部opt-in。
 	bool trackNaturalCompletion = false;
+	bool dopplerHeadroom = false;
+	// 3D音源を最初の定位確定まで開始しない。Scene側が停止理由を解除する。
+	bool initiallySceneSuspended = false;
 };
 
 struct PersistentBgmRequest {
@@ -63,6 +66,9 @@ struct AudioSpatialParameters {
 	float maximumDistance = 30.0f;
 	AudioSpatialLayout layout = AudioSpatialLayout::Point;
 	float stereoAreaWidth = 1.0f;
+	// 左手系のScene単位/秒。倍率0または不連続の標本は基準Pitchへ戻す。
+	Vector3 listenerVelocity{}, emitterVelocity{};
+	float dopplerScale = 0.0f;
 };
 
 class Audio{
@@ -144,6 +150,9 @@ public:
 	// 新規Voiceにも開始前から適用し、UI Busは常に対象外とする。
 	void SetGamePause(bool paused, bool pauseBgm);
 	void Pause(PlaybackHandle& handle);
+	// Scene停止理由だけを更新する。個別のPauseとゲームメニューの停止理由は保持する。
+	void SetScenePlaybackSuspended(const PlaybackHandle& handle, bool suspended);
+	void ResetSpatialPitch(const PlaybackHandle& handle);
 	void Resume(PlaybackHandle& handle);
 	void SetPlaybackFadeGain(const PlaybackHandle& handle, float gain);
 	void SetPlaybackProperties(
@@ -223,8 +232,12 @@ private:
 		float sourceVolume = 1.0f;
 		float fadeGain = 1.0f;
 		float pitch = 1.0f;
+		float dopplerFactor = 1.0f;
+		float maximumFrequencyRatio = XAUDIO2_DEFAULT_FREQ_RATIO;
 		bool loop = false;
 		bool paused = false;
+		bool sceneSuspended = false;
+		bool boundedSpatialPitch = false;
 		bool trackNaturalCompletion = false;
 		uint32_t submittedStreamBuffers = 0;
 		bool voiceStarted = false;
@@ -247,6 +260,7 @@ private:
 	void DestroyPlaybackVoice(PlaybackState& playback);
 	float GetEffectiveVolume(const PlaybackState& playback) const;
 	void ApplyVolume(PlaybackState& playback);
+	void ApplyPitch(PlaybackState& playback);
 	bool IsGamePauseTarget(const PlaybackState& playback) const;
 
 	static Audio* instance;

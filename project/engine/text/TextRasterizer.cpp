@@ -1,16 +1,128 @@
-// 役割: Windows GDIのSystem Font fallbackを使いText bitmapを生成する。
+// 役割: Windows GDIの同梱・システム書体でText bitmapを生成する。
 #include "TextRasterizer.h"
+#include "../utility/EditableResourcePath.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <string_view>
 #include <vector>
 
 #include <windows.h>
 #pragma comment(lib, "gdi32.lib")
 
 namespace {
-	std::wstring ToWide(const std::string& value) {
+	constexpr DWORD kPrivateFontFlags = FR_PRIVATE | FR_NOT_ENUM;
+
+	struct PrivateFontRegistration {
+		std::once_flag once;
+		std::vector<std::filesystem::path> files;
+		bool registered = false;
+
+		~PrivateFontRegistration() {
+			if (registered) for (const auto& file : files) RemoveFontResourceExW(file.c_str(), kPrivateFontFlags, nullptr);
+		}
+	};
+
+	uint16_t ReadUInt16(const uint8_t* data) {
+		return static_cast<uint16_t>((data[0] << 8) | data[1]);
+	}
+
+	uint32_t ReadUInt32(const uint8_t* data) {
+		return (uint32_t{ReadUInt16(data)} << 16) | ReadUInt16(data + 2);
+	}
+
+	std::string ReadTrueTypeFamily(const std::filesystem::path& path) {
+		std::ifstream input(path, std::ios::binary | std::ios::ate);
+		if (!input) return {};
+		const auto fileSize = static_cast<std::streamoff>(input.tellg());
+		std::array<uint8_t, 12> header{};
+		input.seekg(0);
+		if (!input.read(reinterpret_cast<char*>(header.data()), header.size()) ||
+			(ReadUInt32(header.data()) != 0x00010000 && ReadUInt32(header.data()) != 0x74727565)) return {};
+		std::array<uint8_t, 16> entry{};
+		for (unsigned index = 0; index < ReadUInt16(header.data() + 4); ++index) {
+			if (!input.read(reinterpret_cast<char*>(entry.data()), entry.size())) return {};
+			if (std::memcmp(entry.data(), "name", 4) != 0) continue;
+			const std::streamoff offset = ReadUInt32(entry.data() + 8);
+			const auto size = ReadUInt32(entry.data() + 12);
+			// OSに登録せず名前だけを読む。破損TTFでもファイル外参照や大きな確保を避ける。
+			if (size < 6 || size > 4 * 1024 * 1024 || offset > fileSize || size > fileSize - offset) return {};
+			std::vector<uint8_t> table(size);
+			input.seekg(offset);
+			if (!input.read(reinterpret_cast<char*>(table.data()), size) || ReadUInt16(table.data()) > 1) return {};
+			const size_t count = ReadUInt16(table.data() + 2);
+			const size_t storage = ReadUInt16(table.data() + 4);
+			if (storage < 6 + 12 * count || storage > table.size()) return {};
+			int bestPriority = 0;
+			std::string family;
+			for (size_t record = 0; record < count; ++record) {
+				const auto* name = table.data() + 6 + 12 * record;
+				const auto platform = ReadUInt16(name);
+				const auto encoding = ReadUInt16(name + 2);
+				const auto language = ReadUInt16(name + 4);
+				if (ReadUInt16(name + 6) != 1 || (platform != 0 &&
+					(platform != 3 || (encoding != 0 && encoding != 1 && encoding != 10)))) continue;
+				const int priority = platform == 0 ? 1 : language == 0x0409 ? 3 : 2;
+				const size_t length = ReadUInt16(name + 8);
+				const size_t start = storage + ReadUInt16(name + 10);
+				if (priority <= bestPriority || !length || length % 2 || length / 2 >= LF_FACESIZE ||
+					start > table.size() || length > table.size() - start) continue;
+				std::wstring wide;
+				for (size_t byte = 0; byte < length; byte += 2) wide += static_cast<wchar_t>(ReadUInt16(table.data() + start + byte));
+				if (wide.find(L'\0') != std::wstring::npos) continue;
+				char utf8[LF_FACESIZE * 4]{};
+				const auto bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+					static_cast<int>(wide.size()), utf8, sizeof(utf8), nullptr, nullptr);
+				if (bytes <= 0) continue;
+				family.assign(utf8, bytes);
+				bestPriority = priority;
+			}
+			return family;
+		}
+		return {};
+	}
+
+	auto& BundledFonts() {
+		static auto fonts = [] {
+			std::map<std::string, PrivateFontRegistration, std::less<>> result;
+			std::error_code error;
+			const auto root = EditableResourcePath::Resolve(L"resources/font");
+			for (std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, error), end;
+				!error && it != end; it.increment(error)) {
+				std::error_code entryError;
+				if (!std::filesystem::is_regular_file(it->symlink_status(entryError)) || entryError ||
+					CompareStringOrdinal(it->path().extension().c_str(), -1, L".ttf", -1, TRUE) != CSTR_EQUAL) continue;
+				auto family = ReadTrueTypeFamily(it->path());
+				if (!family.empty()) result[std::move(family)].files.push_back(it->path());
+			}
+		for (auto& entry : result) std::sort(entry.second.files.begin(), entry.second.files.end());
+			return result;
+		}();
+		return fonts;
+	}
+
+	bool RegisterFontIfBundled(std::string_view family) {
+		auto& fonts = BundledFonts();
+		const auto found = fonts.find(family);
+		if (found == fonts.end()) return true;
+
+		// 同名のRegular/Boldなどは一括登録し、GDIにウェイトの選択を任せる。
+		auto& registration = found->second;
+		std::call_once(registration.once, [&] {
+			std::erase_if(registration.files, [](const auto& file) {
+				return AddFontResourceExW(file.c_str(), kPrivateFontFlags, nullptr) == 0;
+			});
+			registration.registered = !registration.files.empty();
+		});
+		return registration.registered;
+	}
+
+	std::wstring ToWide(std::string_view value) {
 		if (value.empty()) {
 			return {};
 		}
@@ -78,6 +190,15 @@ namespace {
 	}
 }
 
+const std::vector<std::string>& TextRasterizer::BundledFontFamilies() {
+	static const auto families = [] {
+		std::vector<std::string> result;
+		for (const auto& entry : BundledFonts()) result.push_back(entry.first);
+		return result;
+	}();
+	return families;
+}
+
 bool TextRasterizer::Rasterize(const Settings& settings, Bitmap& bitmap) const {
 	bitmap = {};
 	const std::wstring text = ToWide(settings.text);
@@ -85,13 +206,20 @@ bool TextRasterizer::Rasterize(const Settings& settings, Bitmap& bitmap) const {
 		return false;
 	}
 
+	std::string_view requestedFamily = settings.fontFamily;
+	if (requestedFamily == "Fira Mono" && std::any_of(text.begin(), text.end(), [](wchar_t character) {
+		return (character >= 0x2E80 && character <= 0x9FFF) || (character >= 0xF900 && character <= 0xFAFF) ||
+			(character >= 0xFF00 && character <= 0xFFEF) || (character >= 0xD840 && character <= 0xD8FF);
+	})) {
+		// Fira Monoは和字を持たない。GDIの既存折返し・計測と揃えるため同じ書体で文字欄全体を描く。
+		requestedFamily = BundledFonts().contains("Noto Sans JP") ? "Noto Sans JP" : "Yu Gothic UI";
+	}
+	if (requestedFamily.empty() || !RegisterFontIfBundled(requestedFamily)) requestedFamily = "Yu Gothic UI";
+	const std::wstring family = ToWide(requestedFamily);
 	HDC deviceContext = CreateCompatibleDC(nullptr);
 	if (!deviceContext) {
 		return false;
 	}
-	const std::wstring family = ToWide(
-		settings.fontFamily.empty() ? "Yu Gothic UI" : settings.fontFamily
-	);
 	HFONT font = CreateFontW(
 		-static_cast<LONG>(std::round(std::clamp(settings.fontSize, 1.0f, 512.0f))),
 		0,
@@ -153,9 +281,9 @@ bool TextRasterizer::Rasterize(const Settings& settings, Bitmap& bitmap) const {
 		: (std::max)(1, static_cast<int>(std::ceil(
 			contentHeight * std::clamp(settings.lineSpacing, 0.1f, 8.0f)
 		)));
-	const int outlinePadding = settings.outlineEnabled
-		? static_cast<int>(std::ceil(std::clamp(settings.outlineWidth, 0.0f, 32.0f)))
-		: 0;
+	const float outlineWidth = settings.outlineEnabled && std::isfinite(settings.outlineWidth)
+		? std::clamp(settings.outlineWidth, 0.0f, 32.0f) : 0.0f;
+	const int outlinePadding = static_cast<int>(std::ceil(outlineWidth));
 	const int shadowPadding = settings.shadowEnabled
 		? static_cast<int>(std::ceil((std::max)(
 			std::abs(settings.shadowOffset.x), std::abs(settings.shadowOffset.y)
@@ -189,56 +317,72 @@ bool TextRasterizer::Rasterize(const Settings& settings, Bitmap& bitmap) const {
 	}
 	const HGDIOBJ previousBitmap = SelectObject(deviceContext, dib);
 	const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
-	std::vector<uint8_t> mask(pixelCount);
+	std::vector<uint8_t> glyphMask(pixelCount);
 	std::vector<uint8_t> output(pixelCount * 4, 0);
 
-	auto drawMask = [&](int offsetX, int offsetY, const Vector4& color) {
-		std::memset(rawPixels, 0, pixelCount * 4);
-		SetTextColor(deviceContext, RGB(255, 255, 255));
-		RECT drawRect{ padding + offsetX, padding + offsetY,
-			padding + offsetX + layoutWidth, padding + offsetY + layoutHeight };
-		if (settings.verticalAlignment == "Center") {
-			const int shift = (layoutHeight - contentHeight) / 2;
-			drawRect.top += shift;
-			drawRect.bottom += shift;
-		} else if (settings.verticalAlignment == "Bottom") {
-			const int shift = layoutHeight - contentHeight;
-			drawRect.top += shift;
-			drawRect.bottom += shift;
+	std::memset(rawPixels, 0, pixelCount * 4);
+	SetTextColor(deviceContext, RGB(255, 255, 255));
+	RECT drawRect{padding, padding, padding + layoutWidth, padding + layoutHeight};
+	const int unusedHeight = layoutHeight - contentHeight;
+	const int verticalShift = settings.verticalAlignment == "Center" ? unusedHeight / 2 :
+		settings.verticalAlignment == "Bottom" ? unusedHeight : 0;
+	drawRect.top += verticalShift;
+	drawRect.bottom += verticalShift;
+	DrawTextW(deviceContext, text.c_str(), static_cast<int>(text.size()), &drawRect, flags);
+	GdiFlush(); // DIBのメモリを直接読む前に、このスレッドのGDI描画を確定する。
+	const auto* source = static_cast<const uint8_t*>(rawPixels);
+	int inkLeft = width, inkTop = height, inkRight = 0, inkBottom = 0;
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+			const size_t index = static_cast<size_t>(y) * width + x;
+			const auto* pixel = source + index * 4;
+			const auto alpha = (std::max)(pixel[0], (std::max)(pixel[1], pixel[2]));
+			glyphMask[index] = alpha;
+			if (alpha == 0) continue;
+			inkLeft = (std::min)(inkLeft, x);
+			inkTop = (std::min)(inkTop, y);
+			inkRight = (std::max)(inkRight, x + 1);
+			inkBottom = y + 1;
 		}
-		DrawTextW(
-			deviceContext,
-			text.c_str(),
-			static_cast<int>(text.size()),
-			&drawRect,
-			flags
-		);
-		const uint8_t* source = static_cast<const uint8_t*>(rawPixels);
-		for (size_t index = 0; index < pixelCount; ++index) {
-			const uint8_t* pixel = source + index * 4;
-			mask[index] = (std::max)(pixel[0], (std::max)(pixel[1], pixel[2]));
-		}
-		CompositeMask(output, mask.data(), pixelCount, color, settings.opacity);
-	};
+	}
 
-	if (settings.shadowEnabled) {
-		drawMask(
-			static_cast<int>(std::round(settings.shadowOffset.x)),
-			static_cast<int>(std::round(settings.shadowOffset.y)),
-			settings.shadowColor
-		);
-	}
-	if (settings.outlineEnabled && outlinePadding > 0) {
-		for (int y = -outlinePadding; y <= outlinePadding; ++y) {
-			for (int x = -outlinePadding; x <= outlinePadding; ++x) {
-				if (x == 0 && y == 0 || x * x + y * y > outlinePadding * outlinePadding) {
-					continue;
+	if (inkLeft < inkRight && (settings.shadowEnabled || outlinePadding > 0)) {
+		std::vector<uint8_t> effectMask(pixelCount);
+		const auto mergeCoverage = [&](int dx, int dy, float coverage) {
+			const int firstX = (std::max)(inkLeft, -dx);
+			const int lastX = (std::min)(inkRight, width - dx);
+			const int firstY = (std::max)(inkTop, -dy);
+			const int lastY = (std::min)(inkBottom, height - dy);
+			for (int y = firstY; y < lastY; ++y) {
+				const size_t row = static_cast<size_t>(y) * width;
+				const size_t shifted = static_cast<size_t>(y + dy) * width;
+				for (int x = firstX; x < lastX; ++x) {
+					auto& pixel = effectMask[shifted + (x + dx)];
+					const auto alpha = static_cast<uint8_t>(glyphMask[row + x] * coverage + 0.5f);
+					pixel = (std::max)(pixel, alpha);
 				}
-				drawMask(x, y, settings.outlineColor);
 			}
+		};
+		if (settings.shadowEnabled) {
+			mergeCoverage(static_cast<int>(std::round(settings.shadowOffset.x)),
+				static_cast<int>(std::round(settings.shadowOffset.y)), 1.0f);
+			CompositeMask(output, effectMask.data(), pixelCount, settings.shadowColor, settings.opacity);
+		}
+		if (outlinePadding > 0) {
+			std::fill(effectMask.begin(), effectMask.end(), 0);
+			// 小数の幅は外周の被覆率に反映する。隣接する字画の輪郭が重なっても一度だけ合成する。
+			for (int y = -outlinePadding; y <= outlinePadding; ++y) {
+				for (int x = -outlinePadding; x <= outlinePadding; ++x) {
+					if (x == 0 && y == 0) continue;
+					const float distance = std::sqrt(static_cast<float>(x * x + y * y));
+					const float coverage = std::clamp(outlineWidth + 1.0f - distance, 0.0f, 1.0f);
+					if (coverage > 0.0f) mergeCoverage(x, y, coverage);
+				}
+			}
+			CompositeMask(output, effectMask.data(), pixelCount, settings.outlineColor, settings.opacity);
 		}
 	}
-	drawMask(0, 0, settings.color);
+	CompositeMask(output, glyphMask.data(), pixelCount, settings.color, settings.opacity);
 
 	SelectObject(deviceContext, previousBitmap);
 	DeleteObject(dib);

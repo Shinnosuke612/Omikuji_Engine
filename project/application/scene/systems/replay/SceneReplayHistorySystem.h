@@ -7,11 +7,10 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
-struct SceneReplayIdentity {
-    uint64_t instance = 0, generation = 0, owner = 0, deathSerial = 0;
-    bool operator==(const SceneReplayIdentity&) const = default;
-};
+struct SceneReplayParticleBatch;
+
 struct SceneReplaySubject {
     uint64_t entityId = 0, incarnation = 0;
     bool visible = true, castsShadow = true;
@@ -23,6 +22,7 @@ struct SceneReplayOwnerBasis {
 struct SceneReplayOriginSubject { uint64_t entityId = 0; Object3d::ReplayBounds bounds; };
 struct SceneReplayFrame {
     SceneReplayIdentity identity;
+    uint64_t captureDrawSerial = 0; // GPU層の照合用。補間しても粒子と同じ直前sampleを選ぶ。
     double realSeconds = 0, worldElapsedSeconds = 0;
     float gameViewEffectTime = 0;
     std::optional<float> waterTime;
@@ -31,6 +31,8 @@ struct SceneReplayFrame {
     // 最初のsampleだけが所有。同時刻の置換でも開始時の対象集合を維持する。
     std::vector<SceneReplayOriginSubject> originSubjects;
     std::vector<SceneReplaySubject> subjects;
+    // sample間は直前値。評価・描画では同じ不変値を共有する。
+    std::shared_ptr<const std::vector<SceneReplayParticleBatch>> particles;
 };
 class SceneReplayHistorySystem {
 public:
@@ -52,6 +54,7 @@ public:
     std::pair<const SceneReplayFrame*, const SceneReplayFrame*> FindBracket(double seconds) const;
     // Clearまでの同一呼出内だけ借用。再生側はこの参照を保存しない。
     const std::list<SceneReplayFrame>* SealedFrames() const;
+    bool RetainsCapture(uint64_t drawSerial) const noexcept;
     // 保持履歴+scratchの予算を事前確認。失敗はout不変、immutableな姿勢を返す。
     bool Evaluate(double seconds, SceneReplayFrame& out) const;
     bool FitsScratch(uint64_t bytes) const;

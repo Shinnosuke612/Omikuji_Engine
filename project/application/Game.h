@@ -1,5 +1,6 @@
 // 役割: エディタとゲーム実行を統合し、フレーム更新と描画順序を管理する。
 #pragma once
+#include "scene/GameCameraPreferences.h"
 #include "../engine/scene/SceneReplayPresentation.h"
 #include "../engine/base/Framework.h"
 #include "../engine/base/BloomRenderer.h"
@@ -16,6 +17,9 @@
 #include <vector>
 #include <d3d12.h>
 #include <wrl.h>
+
+class WeaponTrailRenderer;
+class RaymarchVolumeRenderer;
 
 class SceneRenderTarget;
 class FullscreenCopy;
@@ -41,13 +45,19 @@ struct ProjectLauncherView;
 struct DirectFrameResult;
 namespace SceneTransitionAsset { struct LoadLinkedAsset; }
 
+// 通常の起動入口は継承した Run()。初期化からフレームループ、終了処理まで Framework が順に呼び出す。
 class Game : public Framework {
+	GameCameraPreferences cameraPreferences_;
 public:
 	Game();
 	~Game() override;
+	// 描画基盤を初期化し、Editor または Runtime の初期シーンを開く。シーン起動エラー時は専用画面へ移る。
 	void Initialize() override;
+	// ループ終了後に保留中の転送を回収し、Game の資源を解放してから共通基盤を終了する。
 	void Finalize() override;
+	// フレームの先頭で入力と実行状態を反映する。戻った時点で終了要求があれば、そのフレームの Draw は省く。
 	void Update() override;
+	// Update 後の状態を描画し、GPU への提出結果を転送・シーン遷移に返す。
 	void Draw() override;
 
 private:
@@ -67,6 +77,7 @@ private:
 	bool TryBeginTextureUpload(const TextureUploadInput& input, uint64_t& outId);
 	bool CreateTextureUpload(const TextureUploadInput& input, std::unique_ptr<TextureUploadState>& destination, uint64_t& outId);
 	enum class SceneUploadAdmission { Accepted, Busy, Rejected };
+	// Accepted のときだけ outId に今回の転送番号を返す。Busy の場合は画像を保持し、枠が空いてから再試行する。
 	SceneUploadAdmission TryBeginSceneTextureUpload(const SceneTextureUploadLoan&, uint64_t maxStagingBytes, uint64_t& outId);
 	void PumpScenePreparationBridge();
 	std::optional<SceneTextureUploadTicket> sceneTextureUploadTicket_;
@@ -77,7 +88,7 @@ private:
 	// 終端結果を一度だけmoveする。失敗時out不変、cache公開は行わない。
 	bool TryTakeTextureUploadResult(uint64_t expectedId,
 		const TextureUploadOwner& expectedOwner, TextureUploadResult& out) noexcept;
-	// Finalize先頭専用。通常UpdateではGPUを待たない。
+	// Finalize でシーン準備を取り消した後、チケットを返す前に保留中の転送を回収する。
 	void DrainTextureUploadForShutdown();
 	struct TextureDirectState;
 	struct TextureDirectReceipt;
@@ -96,6 +107,9 @@ private:
 	uint64_t menuPointerViewportSerial_ = 0;
 	bool menuPointerAllowed_ = false;
 	uint64_t replayDrawSerial_ = 0; // Game Drawごとの採取通知。Viewごとには発行しない。
+	uint64_t weaponFxCompletedSerial_ = 0;
+	std::unique_ptr<WeaponTrailRenderer> weaponTrailRenderer_;
+	std::unique_ptr<RaymarchVolumeRenderer> raymarchVolumeRenderer_;
 	struct PresentedTransitionState;
 	std::unique_ptr<PresentedTransitionState> presentedTransition_;
 	// 資源交換/取消は前Frameの全利用完了後。Drawは借用Displayへcommandを記録するだけ。
@@ -108,7 +122,9 @@ private:
 		const std::filesystem::path& resourcesRoot, std::string& issue);
 	void UpdateLoadLinkedTransitionBeforeScene(double delta, bool paused);
 	void UpdateLoadLinkedTransitionAfterScene();
+	// 採用した表示用 SRV と同じフレームの PostDraw 結果を渡し、遷移で記録した描画と照合する。
 	void ResolveLoadLinkedFrame(uint64_t adoptedSrv, const DirectFrameResult&);
+	// 幅と高さは表示画像のピクセル数。合成結果を採用できない場合は入力の SRV をそのまま返す。
 	D3D12_GPU_DESCRIPTOR_HANDLE DrawPresentedTransition(D3D12_GPU_DESCRIPTOR_HANDLE source, uint32_t width, uint32_t height);
 	bool IsPresentedTransitionDrawable() const;
 	struct CameraSnapshot {
@@ -147,14 +163,26 @@ private:
 
 	int GetEnabledPostEffectCount() const;
 	ScenePostProcessSettings CapturePostProcessSettings() const;
+	struct MainViewPostProcess {
+		ScenePostProcessSettings settings{};
+		float grayscaleMix = 1.0f;
+		float noiseTime = 0.0f;
+		bool overrideExposure = false;
+		bool drawAfterimages = false;
+	};
+	MainViewPostProcess ComposeMainViewPostProcess(
+		const ScenePostProcessSettings& base, float normalNoiseTime, bool allowWeaponSwap);
+	void UpdateWeaponSwapNoiseClock(float deltaTime);
 	void ApplyPostProcessSettings(const ScenePostProcessSettings& settings);
 	void ApplyRuntimePostProcessSettings();
 	// Scene更新後だけ累積秒の差分を消費。Drawは確定位相の読取のみ。
 	void UpdateViewEffectClock();
 	float GetGameViewEffectTime() const;
 	std::string GetActivePostProcessSourceKey() const;
+	// 編集時のみ同期する。対象文書が切り替わった初回は文書から読み、以後の編集を文書へ戻す。
 	void StorePostProcessSettingsToDocument();
 	void InvalidateMotionBlurHistory();
+	// frozen を渡すとリプレイ用に保存した水域を使い、省略すると現在のシーンから選ぶ。
 	WaterPostEffectState ResolveWaterPostEffectState(const Camera* camera, const std::vector<WaterPostEffectState>* frozen = nullptr) const;
     std::vector<WaterPostEffectState> CaptureWaterPostEffectStates(bool activeOnly) const;
     std::vector<WaterPostEffectState> replayWaterStates_;
@@ -162,7 +190,10 @@ private:
     bool replayWasActive_ = false, replayWasFinished_ = false;
     Camera replayEditorCamera_;
 	void DrawModelPreview();
+	void DrawBodyAnimationPreview();
 	void DrawPrefabPreview();
+	// このフレームのプレビュー画像を Editor に渡せたときだけ true。要求なし・非表示・失敗はいずれも false。
+	bool DrawParticleEditPreview();
 	// Ghost GPU資源は前Frame Fence完了後のUpdateとFinalizeだけで作成/破棄する。
 	void PrepareSceneSpatialPreview();
 	void DrawSceneSpatialPreview();
@@ -205,6 +236,7 @@ private:
 	void InitializeProjectLauncher();
 	void UpdateProjectLauncher();
 	void RefreshProjectLauncherView();
+	// 操作が失敗しても要求を処理すれば true。呼び出し側は結果メッセージを含む表示を更新する。
 	bool ProcessProjectLauncherRequest();
 	bool LaunchProjectSolution(
 		const std::filesystem::path& descriptorPath,
@@ -220,6 +252,7 @@ private:
 		const std::filesystem::path& descriptorPath,
 		std::string& errorMessage
 	);
+	// switchCurrentEditor が有効なら、切替先の起動に成功した後で現在の Editor に終了を要求する。
 	bool LaunchProjectEditor(
 		const std::filesystem::path& descriptorPath,
 		bool switchCurrentEditor,
@@ -231,18 +264,23 @@ private:
 		std::string& errorMessage
 	);
 
+	// 起動経路から借りる参照。Editor では EditorSession が実行コンテキストを兼ねる。
 	SceneManager* sceneManager_ = nullptr;
 	SceneExecutionContext* executionContext_ = nullptr;
 	EditorSession* editorSession_ = nullptr;
+	// Game が起動モードに応じて一方を生成し、上の参照を外してから Finalize で破棄する。
 	EditorBootstrap* editorBootstrap_ = nullptr;
 	RuntimeBootstrap* runtimeBootstrap_ = nullptr;
 	SceneCatalog* sceneCatalog_ = nullptr;
 	SceneAssetService* sceneAssetService_ = nullptr;
 	SceneStartupErrorScreen* startupErrorScreen_ = nullptr;
+	SceneInstanceId reportedOpeningError_ = kInvalidSceneInstanceId;
 	SceneTemplateRegistry* sceneTemplateRegistry_ = nullptr;
 	SceneRenderTarget* sceneRenderTarget_ = nullptr;
 	SceneRenderTarget* postProcessRenderTargets_[2]{};
 	SceneRenderTarget* textOverlayRenderTarget_ = nullptr;
+	std::unique_ptr<SceneRenderTarget> attackShakeCompositeRenderTarget_;
+	std::unique_ptr<SceneRenderTarget> milestoneFlightRenderTarget_;
 	SceneRenderTarget* motionBlurHistoryRenderTarget_ = nullptr;
 	SceneRenderTarget* foregroundComposeRenderTarget_ = nullptr;
 	// UI編集View専用。共有Scene/textureを描き、RTとPostEffectの定数領域だけを分離する。
@@ -258,6 +296,13 @@ private:
 	Camera* modelPreviewCamera_ = nullptr;
 	Object3d* modelPreviewObject_ = nullptr;
 	PrefabPreviewRenderer* prefabPreviewRenderer_ = nullptr;
+	struct ParticleEditPreview;
+	struct BodyAnimationPreview;
+	struct ModelFracturePreview;
+	std::unique_ptr<ModelFracturePreview> modelFracturePreview_;
+	std::unique_ptr<BodyAnimationPreview> bodyAnimationPreview_;
+	std::unique_ptr<ParticleEditPreview> particleEditPreview_;
+	std::unique_ptr<FullscreenCopy> weaponFxPreviewCopy_;
 	ProjectRegistry* projectRegistry_ = nullptr;
 	ProjectCreationService* projectCreationService_ = nullptr;
 	ProjectSolutionGenerationService* projectSolutionGenerationService_ = nullptr;
@@ -356,6 +401,18 @@ private:
 	bool motionBlurWasEnabled_ = false;
 	bool motionBlurLastPlaying_ = false;
 	SceneInstanceId motionBlurLastSceneInstanceId_ = kInvalidSceneInstanceId;
+	struct WeaponSwapPostEffectHistory {
+		SceneInstanceId instance = kInvalidSceneInstanceId;
+		uint64_t runSerial = 0;
+		bool drawAfterimages = false;
+		int switchedGaussianKernel = 0;
+		int switchedMotionSamples = 0;
+		SceneWeaponSwapPostEffectSettings overrides{};
+	};
+	WeaponSwapPostEffectHistory weaponSwapPostEffectHistory_{};
+	SceneInstanceId swapNoiseInstance_ = kInvalidSceneInstanceId;
+	uint64_t swapNoiseRunSerial_ = 0;
+	float swapNoiseTime_ = 0.0f;
 	float chromaticAberrationCenter_[2]{ 0.5f, 0.5f };
 	float chromaticAberrationIntensity_ = 0.003f;
 	float chromaticAberrationFalloff_ = 1.5f;

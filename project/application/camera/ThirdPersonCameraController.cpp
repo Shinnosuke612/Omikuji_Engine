@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 
 namespace {
@@ -18,6 +19,7 @@ namespace {
 		return std::remainder(radians, kTwoPi);
 	}
 
+	// 1フレームで残りの差をどれだけ詰めるかを経過時間から求める。平滑化時間がほぼ0なら即時反映する。
 	float SmoothAlpha(float smoothTime, float deltaTime) {
 		if (smoothTime <= 0.000001f) {
 			return 1.0f;
@@ -57,6 +59,7 @@ void ThirdPersonCameraController::SyncFromCameraPose(
 	const Vector3 toFocus = Math::Subtract(focusPosition, cameraPosition);
 	const float distance = Math::Length(toFocus);
 	if (distance <= 0.0001f) {
+		// 視線方向を求められないため、角度は維持して距離だけを同期する。
 		distance_ = zoomMinDistance_;
 		targetDistance_ = distance_;
 		normalDistance_ = distance_;
@@ -136,6 +139,7 @@ void ThirdPersonCameraController::Update(
 
 	Input* input = Input::GetInstance();
 	if (followTargetYaw_) {
+		// 追従開始時の向きを基準にし、以後の回転差だけを手動操作の向きに加える。
 		if (!targetYawInitialized_) {
 			previousTargetYaw_ = targetYaw;
 			targetYawInitialized_ = true;
@@ -145,6 +149,7 @@ void ThirdPersonCameraController::Update(
 		}
 	}
 
+	// 入力を受け付けないフレームは照準状態を維持する。カメラの追従と補間は続ける。
 	if (acceptMouseInput) {
 		isAimMode_ = aimModeEnabled_ && input &&
 			input->PushMouse(Input::MouseButton::Right);
@@ -173,6 +178,8 @@ void ThirdPersonCameraController::Update(
 			}
 		}
 	}
+	// 対象の旋回とマウス操作を目標角度に合算してから、表示に使う角度を追従させる。
+	// Yaw は一周の境界をまたいでも短い側へ回す。
 	const float rotationAlpha = SmoothAlpha(rotationSmoothTime_, deltaTime);
 	yaw_ += NormalizeAngle(desiredYaw_ - yaw_) * rotationAlpha;
 	pitch_ += (desiredPitch_ - pitch_) * rotationAlpha;
@@ -183,6 +190,7 @@ void ThirdPersonCameraController::Update(
 		isAimMode_ ? aimTargetOffset_ : targetOffset_
 	);
 
+	// 初回は対象の注視点から開始し、以後は前フレームの注視点を起点に追従する。
 	if (!focusInitialized_) {
 		currentFocus_ = desiredFocus;
 		focusInitialized_ = true;
@@ -224,6 +232,8 @@ void ThirdPersonCameraController::Update(
 		desiredOffset
 	);
 
+	// ここまでの distance_ はズーム・照準で決まる距離。遮蔽による短縮は別に保持し、
+	// 障害物がなくなれば、その時点のズーム・照準に応じた位置まで復帰できるようにする。
 	Vector3 ray = Math::Subtract(desiredCameraPosition, currentFocus_);
 	const float rayLength = Math::Length(ray);
 	Vector3 cameraPosition = desiredCameraPosition;
@@ -287,6 +297,8 @@ void ThirdPersonCameraController::Update(
 		);
 	}
 
+	// 遮蔽による距離調整が無効でも、カメラ本体の半径は考慮する。
+	// 一つの障害物から押し出すと別の障害物に近づくことがあるため、最大3回調べる。
 	for (int iteration = 0; iteration < 3; ++iteration) {
 		bool pushed = false;
 		for (const OBBCollider* collider : obstacleColliders) {
@@ -318,7 +330,101 @@ void ThirdPersonCameraController::Update(
 		}
 	}
 
-	camera_->SetLookAt(cameraPosition, currentFocus_);
+	if (occlusionEnabled_ && ConstrainCameraPosition(desiredFocus, obstacleColliders, cameraPosition)) {
+		// 壁や床で寄った視点が注視点に近くても、見上げ角を水平へ戻さない。
+		camera_->SetLookAt(cameraPosition, Math::Add(cameraPosition, GetForwardDirection()));
+	} else {
+		camera_->SetLookAt(cameraPosition, currentFocus_);
+	}
+}
+
+float ThirdPersonCameraController::CameraClearance(const Camera& camera) const {
+	// 近クリップ四隅までを含む球を使うと、後で視線を変えても同じ安全距離を使える。
+	const float nearClip = camera.GetNearClip();
+	const float halfHeight = nearClip * std::tan(camera.GetFovY() * 0.5f);
+	const float halfWidth = halfHeight * camera.GetAspectRatio();
+	const float nearCorner = std::hypot(nearClip, halfWidth, halfHeight);
+	constexpr float kClearanceSkin = 0.02f;
+	return (std::max)(cameraBodyRadius_,
+		std::isfinite(nearCorner) ? nearCorner : 0.0f) + kClearanceSkin;
+}
+
+Vector3 ThirdPersonCameraController::LimitPresentationOffset(const Camera& camera, const Vector3& offset,
+	const std::vector<OBBCollider*>& obstacles) const {
+	const float distance = Math::Length(offset);
+	if (!std::isfinite(distance) || distance <= 0.0001f) return {};
+	const Vector3 direction = Math::Multiply(offset, 1.0f / distance);
+	const float clearance = CameraClearance(camera);
+	constexpr float kBoundaryGap = 0.002f;
+	float safeDistance = distance;
+	// 安全な入力視点から、既存の近クリップ余裕を持つ球で寄り方向だけを掃引する。
+	for (const auto* collider : obstacles) {
+		float entry = 0.0f;
+		if (collider && RayIntersectOBB(camera.GetTranslate(), direction, distance, *collider, entry, clearance)) {
+			safeDistance = (std::min)(safeDistance, (std::max)(0.0f, entry - kBoundaryGap));
+		}
+	}
+	return Math::Multiply(direction, safeDistance);
+}
+
+bool ThirdPersonCameraController::ConstrainCameraPosition(
+	const Vector3& desiredFocus,
+	const std::vector<OBBCollider*>& obstacleColliders,
+	Vector3& position
+) const {
+	if (obstacleColliders.empty()) return false;
+
+	constexpr float kBoundaryGap = 0.002f;
+	const float clearance = CameraClearance(*camera_);
+	const Vector3 up{0.0f, 1.0f, 0.0f};
+	const auto pointIsObstructed = [&](const Vector3& point) {
+		return std::any_of(obstacleColliders.begin(), obstacleColliders.end(),
+			[&](const OBBCollider* collider) {
+				float entry = 0.0f;
+				return collider && RayIntersectOBB(point, up, 0.0f, *collider, entry, clearance);
+			});
+	};
+	Vector3 anchor = currentFocus_;
+	bool anchorMoved = false;
+	if (pointIsObstructed(anchor)) {
+		// 段差への移動直後に平滑化された注視点が埋まる場合は、まず対象の現在位置を使う。
+		anchor = desiredFocus;
+		anchorMoved = true;
+		// 現在の注視点も近すぎる場合は、重なる実OBBの上側の出口まで逃がす。
+		// 一回で少なくとも一つの箱の外へ出るので、障害物数を上限とする。
+		for (std::size_t i = 0; i < obstacleColliders.size(); ++i) {
+			float rise = 0.0f;
+			for (const OBBCollider* collider : obstacleColliders) {
+				float entry = 0.0f;
+				float exit = 0.0f;
+				if (collider && RayIntersectOBB(anchor, up, (std::numeric_limits<float>::max)(),
+					*collider, entry, clearance, &exit) && entry == 0.0f) {
+					rise = (std::max)(rise, exit + kBoundaryGap);
+				}
+			}
+			if (rise <= 0.0f) break;
+			anchor.y += rise;
+		}
+	}
+
+	const Vector3 delta = Math::Subtract(position, anchor);
+	const float length = Math::Length(delta);
+	if (length <= 0.0001f) {
+		position = anchor;
+		return true;
+	}
+	const Vector3 direction = Math::Multiply(delta, 1.0f / length);
+	float safeDistance = length;
+	for (const OBBCollider* collider : obstacleColliders) {
+		float entry = 0.0f;
+		if (collider && RayIntersectOBB(anchor, direction, length, *collider, entry, clearance)) {
+			safeDistance = (std::min)(safeDistance, (std::max)(0.0f, entry - kBoundaryGap));
+		}
+	}
+	if (safeDistance >= length) return anchorMoved;
+	// ズームや遮蔽補間の下限は、安全距離を超える場合には適用しない。
+	position = Math::Add(anchor, Math::Multiply(direction, safeDistance));
+	return true;
 }
 
 Vector3 ThirdPersonCameraController::ClosestPointOnOBB(
@@ -376,6 +482,7 @@ float ThirdPersonCameraController::ResolveOcclusionDistance(
 		up = Math::Normalize(up);
 	}
 
+	// 中心線の脇にある障害物も拾うため、注視点とその上下左右から平行にレイを飛ばす。
 	constexpr float kHorizontalProbe = 0.08f;
 	constexpr float kVerticalProbe = 0.08f;
 	const Vector3 origins[] = {
@@ -423,17 +530,20 @@ bool ThirdPersonCameraController::RayIntersectOBB(
 	const Vector3& direction,
 	float maxDistance,
 	const OBBCollider& collider,
-	float& outDistance
+	float& outDistance,
+	float clearance,
+	float* outExitDistance
 ) const {
 	const OBBCollider::OBB obb = collider.GetOBB();
 	Vector3 delta = Math::Subtract(obb.center, origin);
 
+	// 各軸で箱の内側を通る距離区間を重ねる。始点が箱の中なら入口の距離は0になる。
 	float tMin = 0.0f;
 	float tMax = maxDistance;
 	const float halfSizes[3] = {
-		obb.halfSize.x,
-		obb.halfSize.y,
-		obb.halfSize.z
+		obb.halfSize.x + clearance,
+		obb.halfSize.y + clearance,
+		obb.halfSize.z + clearance
 	};
 
 	for (uint32_t axisIndex = 0; axisIndex < 3; ++axisIndex) {
@@ -461,5 +571,6 @@ bool ThirdPersonCameraController::RayIntersectOBB(
 	}
 
 	outDistance = tMin;
+	if (outExitDistance) *outExitDistance = tMax;
 	return outDistance >= 0.0f && outDistance <= maxDistance;
 }

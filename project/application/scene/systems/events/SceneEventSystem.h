@@ -121,6 +121,10 @@ struct SceneEventResult {
 
 class SceneEventSystem {
 public:
+	// Playerの専用Gameplayバインドを前段で読む。通常Event表からは実行しない。
+	std::string ReadWeaponPickupInput(const SceneEntity& player, bool consumeInput, bool& pressed) const;
+	// 専用拾得行のキー名を返し、受付可能な更新だけ押下端を読む。
+	std::string ReadMilestonePickupInput(const SceneEntity& player, bool acceptInput, bool& pressed) const;
 	// blocked ownerの状態/時計は保持し、外部Actionからの対象操作は取消以外を不適用にする。
 	// evaluateGameplay=falseは開始pulseだけをdt=0で評価し、他のbinding状態/時計/掃除を変更しない。
 	SceneEventResult Update(

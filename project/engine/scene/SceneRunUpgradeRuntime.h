@@ -21,6 +21,7 @@ struct SceneUpgradeSlot {
 struct SceneUpgradeToken {
 	uint64_t instance = 0, generation = 0, directorId = 0, selectionSerial = 0;
 	std::string clearedPhaseId;
+	uint64_t killMilestone = 0; // 0は従来Phase。正値はRun内の討伐しきい値番号。
 	bool operator==(const SceneUpgradeToken&) const = default;
 };
 struct SceneUpgradePresentation {

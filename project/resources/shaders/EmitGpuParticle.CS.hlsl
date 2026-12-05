@@ -4,6 +4,7 @@
 RWStructuredBuffer<GpuParticle> gParticles : register(u0);
 RWStructuredBuffer<int32_t> gFreeListIndex : register(u1);
 RWStructuredBuffer<uint32_t> gFreeList : register(u2);
+RWStructuredBuffer<uint32_t> gBirthIds : register(u3);
 ConstantBuffer<EmitterSphere> gEmitter : register(b0);
 ConstantBuffer<PerFrame> gPerFrame : register(b1);
 ConstantBuffer<GpuParticleBehavior> gBehavior : register(b2);
@@ -12,6 +13,14 @@ ConstantBuffer<GpuParticleDispatch> gDispatch : register(b3);
 float32_t Rand1d(float32_t3 seed)
 {
     return frac(sin(dot(seed, float32_t3(12.9898f, 78.233f, 37.719f))) * 43758.5453f);
+}
+
+float32_t4 SampleColorRange(float32_t4 first, float32_t4 second, float32_t3 seed, float32_t4 offsets)
+{
+    float t = Rand1d(seed + offsets.x);
+    if (gBehavior.rotationFlags.z > 0.5f)
+        return lerp(first, second, t);
+    return lerp(first, second, float4(t, Rand1d(seed + offsets.y), Rand1d(seed + offsets.z), Rand1d(seed + offsets.w)));
 }
 
 float32_t3 Rand3d(float32_t3 seed)
@@ -64,7 +73,20 @@ void main(uint32_t3 dispatchThreadId : SV_DispatchThreadID)
             Rand3d(seed + 9.43f)
         );
 
+        // 既存の定数バッファの未使用wに固定フラグとZ/X比を運ぶ。
+        if (gBehavior.startScaleMin.w > 0.5f)
+        {
+            const float32_t ratio = gBehavior.startScaleMax.w;
+            startScale.z = startScale.x * ratio;
+            endScale.z = endScale.x * ratio;
+        }
+
         GpuParticle particle = (GpuParticle)0;
+        // 実取得slotだけ記録。上位17 bitは発生ID、下位15 bitはバースト内の位置。
+        if (gDispatch.flags.y != 0u)
+        {
+            gBirthIds[particleIndex] = (gDispatch.flags.y << 15u) | countIndex;
+        }
         if (gEmitter.shape == 1)
         {
             particle.translate =
@@ -159,26 +181,10 @@ void main(uint32_t3 dispatchThreadId : SV_DispatchThreadID)
             uint32_t alignAxis = uint32_t(gBehavior.rotationFlags.y + 0.5f);
             particle.rotate = CalculateVelocityAlignedRotation(particle.velocity, alignAxis);
         }
-        particle.startColor = lerp(
-            gBehavior.colorMin,
-            gBehavior.colorMax,
-            float32_t4(
-                Rand1d(seed + 29.73f),
-                Rand1d(seed + 41.29f),
-                Rand1d(seed + 53.47f),
-                Rand1d(seed + 61.91f)
-            )
-        );
-        particle.endColor = lerp(
-            gBehavior.endColorMin,
-            gBehavior.endColorMax,
-            float32_t4(
-                Rand1d(seed + 67.13f),
-                Rand1d(seed + 71.31f),
-                Rand1d(seed + 79.07f),
-                Rand1d(seed + 83.53f)
-            )
-        );
+        particle.startColor = SampleColorRange(gBehavior.colorMin, gBehavior.colorMax, seed,
+            float4(29.73f, 41.29f, 53.47f, 61.91f));
+        particle.endColor = SampleColorRange(gBehavior.endColorMin, gBehavior.endColorMax, seed,
+            float4(67.13f, 71.31f, 79.07f, 83.53f));
         particle.color = particle.startColor;
         particle.initialAlpha = particle.color.a;
 

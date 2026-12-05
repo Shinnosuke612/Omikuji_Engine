@@ -14,6 +14,10 @@ public:
 	void Finalize();
 	//メッセージの処理
 	bool ProcessMessage();
+	// Editor hostの確認UIが利用可能な間だけ通常Closeを保留する。Asset状態は所有しない。
+	void SetEditorCloseDeferralEnabled(bool enabled) noexcept;
+	// WM_CLOSE連打を一件として取り出す。確定停止を意味しない。
+	bool ConsumeEditorCloseRequest() noexcept;
 
 	//クライアント領域のサイズ
 	static const int32_t kClientWidth = 1280;
@@ -43,6 +47,8 @@ private:
 	WNDCLASS wc{};
 
 	bool isFullscreen_ = false;
+	bool editorCloseDeferralEnabled_ = false;
+	bool editorCloseRequested_ = false;
 	RECT windowedRect_{};
 	LONG_PTR windowedStyle_ = WS_OVERLAPPEDWINDOW;
 };

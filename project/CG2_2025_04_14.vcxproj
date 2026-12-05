@@ -700,7 +700,7 @@
   <Target Name="CopyRuntimeAssets" AfterTargets="Build">
     <ItemGroup>
       <!-- 制作用データと確認済みの不要バックアップだけを除外し、JSONの復旧用バックアップは保持する。 -->
-      <RuntimeResource Include="$(ProjectDir)resources\**\*" Exclude="$(ProjectDir)resources\**\*.blend;$(ProjectDir)resources\skyboxes\generated_space.dds.bak;$(ProjectDir)resources\scenes\title_presentation_verify.scene.json.bak" />
+      <RuntimeResource Include="$(ProjectDir)resources\**\*" Exclude="$(ProjectDir)resources\**\*.blend;$(ProjectDir)resources\skyboxes\generated_space.dds.bak;$(ProjectDir)resources\scenes\title_presentation_verify.scene.json.bak;$(ProjectDir)resources\font\*.zip" />
     </ItemGroup>
     <Copy SourceFiles="@(RuntimeResource)" DestinationFiles="@(RuntimeResource->'$(TargetDir)resources\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>

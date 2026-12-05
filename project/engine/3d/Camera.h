@@ -8,16 +8,18 @@
 #include "../base/WinApp.h"
 class Camera{
 
-public://メンバ関数
-	//更新
+public:
+	// Orbit 有効時は操作可能なマウス入力を先に反映し、視点と投影の各行列を更新する。
 	void Update();
+	// Orbit の設定から位置と向きを求め、ワールド・ビュー行列を更新する。投影と ViewProjection も必要なら Update または UpdatePreviewMatrices を呼ぶ。
 	void UpdateOrbitTransform();
+	// 設定済みの視点と投影を各行列に反映する。マウス入力は取得しない。
 	void UpdatePreviewMatrices();
 
-	// ImGui表示
+	// ImGui で視点・投影の設定を編集する。反映には Update または UpdatePreviewMatrices を呼ぶ。
 	void DrawImGui(const char* label = "Camera");
 
-	// OrbitCamera設定
+	// Orbit を有効にすると、SetLookAt で設定した向きの保持を解除する。
 	void SetOrbitMode(bool isOrbitMode) {
 		isOrbitMode_ = isOrbitMode;
 		if (isOrbitMode_) {
@@ -26,17 +28,20 @@ public://メンバ関数
 	}
 	bool IsOrbitMode() const { return isOrbitMode_; }
 
+	// Orbit の中心はワールド座標で渡す。
 	void SetOrbitTarget(const Vector3& target) { orbitTarget_ = target; }
+	// 距離の下限は Orbit の行列更新時に適用される。
 	void SetOrbitDistance(float distance) { orbitDistance_ = distance; }
+	// yaw と pitch はラジアン。pitch の制限は Orbit の行列更新時に適用される。
 	void SetOrbitAngle(float yaw, float pitch) {
 		orbitYaw_ = yaw;
 		orbitPitch_ = pitch;
 	}
 
-	//デフォルトコンストラクタ
 	Camera();
 
-	// ---- setter ----
+	// Transform の直接指定は SetLookAt の向きの保持を解除する。Orbit 有効時は更新で Orbit の位置と向きが適用される。
+	// SetRotate の Euler 角はラジアン。
 	void SetRotate(const Vector3& rotate){
 		usesLookAtMatrix_ = false;
 		transform.rotate = rotate;
@@ -51,14 +56,17 @@ public://メンバ関数
 		usesLookAtMatrix_ = false;
 		transform.translate = translate;
 	}
+	// Orbit を解除し、ワールド座標の位置から対象を向く行列をその場で作る。位置と対象が同じ場合は +Z を向く。
 	void SetLookAt(const Vector3& translate, const Vector3& target);
 
+	// 縦視野角をラジアンで指定する。投影の設定は次回の行列更新で反映される。
 	void SetFovY(float fovY){ fovY_ = fovY; }
 	void SetAspectRatio(float aspectRatio){ aspectRatio_ = aspectRatio; }
+	// クリップ距離はビュー空間の距離。0 < nearClip < farClip を満たす値を渡す。
 	void SetNearClip(float nearClip){ nearClip_ = nearClip; }
 	void SetFarClip(float farClip){ farClip_ = farClip; }
 
-	// ---- getter ----
+	// 行列への参照を返す。更新を挟むと、同じ参照から更新後の値が見える。
 	const Matrix4x4& GetWorldMatrix() const{ return worldMatrix; }
 	const Matrix4x4& GetViewMatrix() const{ return viewMatrix; }
 	const Matrix4x4& GetProjectionMatrix() const{ return projectionMatrix; }
@@ -90,7 +98,7 @@ private:
 	Matrix4x4 worldMatrix;
 	Matrix4x4 viewMatrix;
 	Matrix4x4 projectionMatrix;
-	float fovY_ = 0.45f;                                  // 水平方向視野角…ではなく通常これは「縦FOV」(rad)
+	float fovY_ = 0.45f;
 	float aspectRatio_ = float(WinApp::kClientWidth) / float(WinApp::kClientHeight);
 	float nearClip_ = 0.1f;
 	float farClip_ = 1000.0f;
@@ -102,7 +110,6 @@ private:
 	Vector3 orbitTarget_ = { 0.0f, 0.0f, 0.0f };
 	float orbitDistance_ = 10.0f;
 
-	// radian
 	float orbitYaw_ = 0.0f;
 	float orbitPitch_ = 0.0f;
 

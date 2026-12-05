@@ -1,4 +1,5 @@
 // 役割: パーティクルの生成、更新、GPU Compute、描画を実装する。
+#include "../math/Math.h"
 #include "ParticleManager.h"
 #include "ParticleCommon.h"
 
@@ -9,16 +10,20 @@
 
 #include <cassert>
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
+#include <numbers>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 #include "../externals/imgui/imgui.h"
 #include "../externals/nlohmann/json.hpp"
@@ -104,8 +109,18 @@ namespace {
 			tMin <= 1.0f;
 	}
 
+	Vector3 ParticleWorldPosition(const ParticleManager::Particle& particle) {
+		const auto& atSpawn = particle.sourceTranslation;
+		const Vector3& position = particle.transform.translate;
+		if (!atSpawn.source || atSpawn.source->publication == atSpawn.publication) return position;
+		const Vector3& latest = atSpawn.source->origin;
+		// 基準Transformに差分を書き戻さず、渦や速度向きの計算から親の移動を分離する。
+		return {position.x + (latest.x - atSpawn.origin.x), position.y + (latest.y - atSpawn.origin.y),
+			position.z + (latest.z - atSpawn.origin.z)};
+	}
+
 	bool ShouldIncludeParticleInWaterPass(
-		const ParticleManager::Particle& particle,
+		const Vector3& position,
 		const ParticleManager::WaterDrawFilter& filter
 	) {
 		if (filter.mode == ParticleManager::WaterDrawMode::kAll) {
@@ -115,7 +130,7 @@ namespace {
 		const bool refracted =
 			IntersectsSegmentAabb(
 				filter.cameraPosition,
-				particle.transform.translate,
+				position,
 				filter.waterCenter,
 				filter.waterHalfSize
 			);
@@ -138,12 +153,69 @@ void ParticleManager::DeleteInstance() {
 }
 
 ParticleManager::~ParticleManager() {
+	if (previewRandomEngine_) {
+		// Gameが前フレームのGPU完了後に破棄する専用インスタンスだけ即時回収できる。
+		for (const auto& [name, group] : particleGroups_) {
+			(void)name;
+			srvManager_->Free(group.instanceSrvIndex);
+		}
+		for (auto& [key, particle] : gpuParticles_) {
+			(void)key;
+			particle->ReleaseOwnedDescriptors();
+		}
+	}
 	for (auto& [sceneName, instances] : sceneParticleAssetInstances_) {
 		(void)sceneName;
 		for (SceneParticleAssetInstance& instance : instances) {
 			ReleasePlacements(instance.runtimePlacements);
 		}
 	}
+}
+
+std::unique_ptr<ParticleManager> ParticleManager::CreateEditorPreview(
+	ParticleCommon* common, SrvManager* srv
+) {
+	if (!common || !srv) return nullptr;
+	auto manager = std::unique_ptr<ParticleManager>(new ParticleManager());
+	manager->previewRandomEngine_.emplace(std::random_device{}());
+	manager->Initialize(common, srv);
+	return manager;
+}
+
+bool ParticleManager::ApplyEditorPreviewEffect(const ParticleEffectDesc& effect, ParticleEmitter& emitter) {
+	if (!previewRandomEngine_) return false;
+	if (effect.simulationType == ParticleSimulationType::kGPU) {
+		if (!TextureManager::GetInstance()->LoadTexture(effect.textureFilePath)) return false;
+		const std::string key = "editor:preview";
+		auto* particle = FindGpuParticle(key);
+		if (!particle) {
+			const auto slot = gpuParticles_.try_emplace(key, std::make_unique<GpuParticle>()).first;
+			particle = slot->second.get();
+			// 専用プレビューは編集値から初期化し、既存GPUエディターの既定設定を読まない。
+			if (!particle->InitializeResources(particleCommon_, srvManager_, effect.textureFilePath, false)) {
+				gpuParticles_.erase(slot);
+				return false;
+			}
+		}
+		particle->ApplyEffectDesc(effect);
+		gpuParticleEnabled_ = true;
+		return true;
+	}
+
+	// 専用インスタンスでは素材名に依存せず、同じCPUグループの資源を使い回す。
+	const std::string group = "editor:preview";
+	if (!CreateParticleGroupIfNeeded(group, effect.textureFilePath) ||
+		!SetParticleGroupTexture(group, effect.textureFilePath)) {
+		return false;
+	}
+	SetGroupBlendMode(group, effect.blendMode);
+	SetGroupRenderDesc(group, effect.behavior.render);
+	emitter.Initialize(this, group);
+	ParticleEffectResource::ApplyToEmitter(emitter, effect);
+	// 雷と露出フラッシュはScene側の描画を必要とする。専用粒子表示では発行しない。
+	emitter.SetLightning({});
+	gpuParticleEnabled_ = false;
+	return true;
 }
 
 void ParticleManager::Initialize(ParticleCommon* particleCommon, SrvManager* srvManager) {
@@ -158,6 +230,8 @@ void ParticleManager::Initialize(ParticleCommon* particleCommon, SrvManager* srv
 }
 
 void ParticleManager::Reset() {
+	assert(std::none_of(componentGpuBursts_.begin(), componentGpuBursts_.end(), [](const auto& slot) { return slot.particle != nullptr; }));
+	BeginComponentGpuBursts(0, 0.0f);
 	for (auto& [sceneName, instances] : sceneParticleAssetInstances_) {
 		(void)sceneName;
 		for (SceneParticleAssetInstance& instance : instances) {
@@ -185,6 +259,259 @@ void ParticleManager::Reset() {
 	particleCommon_ = nullptr;
 	srvManager_ = nullptr;
 	camera_ = nullptr;
+}
+
+void ParticleManager::BeginComponentGpuBursts(uint64_t sceneInstance, float liveDelta) {
+	if (componentGpuClosed_) return;
+	for (auto& slot : componentGpuBursts_) {
+		slot.count = 0;
+		if (!slot.particle) ReleaseComponentGpuSlot(slot);
+	}
+	componentGpuBurstScene_ = sceneInstance;
+	componentGpuLiveDelta_ = liveDelta;
+}
+
+ParticleManager::ComponentGpuBurstResult ParticleManager::QueueComponentGpuBurst(const ComponentGpuRow& row,
+	const ParticleEffectDesc& effect, const Vector3& position, uint32_t count) {
+	const auto& offset = effect.emitter.translate;
+	const Vector3 center{position.x + offset.x, position.y + offset.y, position.z + offset.z};
+	if (componentGpuClosed_ || componentGpuLiveDelta_ <= 0.0f || row.sceneInstance == 0 ||
+		row.sceneInstance != componentGpuBurstScene_ || row.ruleGeneration == 0 ||
+		effect.simulationType != ParticleSimulationType::kGPU || count == 0 ||
+		!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z)) {
+		return ComponentGpuBurstResult::Unavailable;
+	}
+	if (std::find(rejectedComponentGpuRows_.begin(), rejectedComponentGpuRows_.end(), row) != rejectedComponentGpuRows_.end())
+		return ComponentGpuBurstResult::Unavailable;
+
+	auto available = componentGpuBursts_.end();
+	for (auto it = componentGpuBursts_.begin(); it != componentGpuBursts_.end(); ++it) {
+		if (it->effect && !it->retiring && it->row == row) {
+			it->count += (std::min)(count, GpuParticle::kMaxParticles - it->count);
+			it->center = center;
+			return ComponentGpuBurstResult::Accepted;
+		}
+		if (!it->effect && available == componentGpuBursts_.end()) available = it;
+	}
+	if (available == componentGpuBursts_.end()) {
+		if (!componentGpuCapacityReported_) {
+			componentGpuCapacityReported_ = true;
+			Logger::Log("Particle component GPU start skipped: all four slots are occupied.\n");
+		}
+		return ComponentGpuBurstResult::CapacityExceeded;
+	}
+	try {
+		available->effect = std::make_shared<ParticleEffectDesc>(effect);
+	} catch (const std::bad_alloc&) {
+		return ComponentGpuBurstResult::Unavailable;
+	}
+	available->row = row;
+	available->center = center;
+	available->count = (std::min)(count, GpuParticle::kMaxParticles);
+	return ComponentGpuBurstResult::Accepted;
+}
+
+void ParticleManager::CancelComponentGpuBurst(const ComponentGpuRow& row) {
+	std::erase(rejectedComponentGpuRows_, row);
+	for (auto& burst : componentGpuBursts_) {
+		if (!burst.effect || burst.row != row) continue;
+		burst.count = 0;
+		if (!burst.particle) ReleaseComponentGpuSlot(burst);
+	}
+}
+
+void ParticleManager::DiscardComponentGpuBursts(uint64_t sceneInstance) {
+	if (componentGpuClosed_ || sceneInstance == 0) return;
+	if (componentGpuBurstScene_ == sceneInstance) {
+		componentGpuBurstScene_ = 0;
+		componentGpuLiveDelta_ = 0.0f;
+	}
+	std::erase_if(rejectedComponentGpuRows_, [sceneInstance](const auto& row) { return row.sceneInstance == sceneInstance; });
+	for (auto& slot : componentGpuBursts_) {
+		if (slot.effect && slot.row.sceneInstance == sceneInstance) {
+			slot.retiring = true;
+			if (slot.recordedSerial == 0) ReleaseComponentGpuSlot(slot);
+		}
+	}
+}
+
+void ParticleManager::ReleaseComponentGpuSlot(ComponentGpuBurst& slot) noexcept {
+	assert(slot.recordedSerial == 0);
+	if (slot.particle) slot.particle->ReleaseOwnedDescriptors();
+	if (slot.effect) componentGpuCapacityReported_ = false;
+	slot = {};
+}
+
+void ParticleManager::PrepareComponentGpuFrame(uint64_t serial, uint64_t sceneInstance, uint64_t generation, bool advance) {
+	if (componentGpuClosed_) return;
+	componentGpuFrameSerial_ = serial;
+	componentGpuFrameScene_ = sceneInstance;
+	componentGpuFrameGeneration_ = generation;
+	componentGpuFrameDelta_ = advance && sceneInstance == componentGpuBurstScene_ ? componentGpuLiveDelta_ : 0.0f;
+
+	for (auto& slot : componentGpuBursts_) {
+		if (!slot.effect || slot.recordedSerial != 0) continue;
+		slot.drawn = false;
+		if (slot.retiring || slot.row.sceneInstance != sceneInstance || slot.row.documentGeneration != generation) {
+			ReleaseComponentGpuSlot(slot);
+			continue;
+		}
+		if (slot.particle) continue;
+		if (componentGpuFrameDelta_ <= 0.0f || slot.count == 0) {
+			ReleaseComponentGpuSlot(slot);
+			continue;
+		}
+		try {
+			slot.particle = std::make_unique<GpuParticle>();
+			if (slot.particle->InitializeComponent(particleCommon_, srvManager_, *slot.effect)) {
+				slot.replayInstance = ++componentGpuReplayInstance_;
+				slot.replayCompatible = slot.particle->componentBirthIds_ != nullptr;
+				continue;
+			}
+		} catch (...) {
+			// 素材・定数・PSO準備は描画記録より前。この時点なら確保済みindexもrollbackできる。
+		}
+		const auto declined = slot.row;
+		ReleaseComponentGpuSlot(slot);
+		try {
+			rejectedComponentGpuRows_.push_back(declined);
+			Logger::Log("Particle component GPU start skipped: resources could not be initialized.\n");
+		} catch (...) {
+			// 診断の記録に失敗しても、構築途中のGPU実体とindexは返却済み。
+		}
+	}
+}
+
+void ParticleManager::DrawComponentGpuFrame(uint64_t sceneInstance, uint64_t generation, Camera* camera) {
+	if (!componentGpuMainView_ || !camera || !componentGpuFrameSerial_ ||
+		sceneInstance != componentGpuFrameScene_ || generation != componentGpuFrameGeneration_) return;
+	for (auto& slot : componentGpuBursts_) {
+		if (!slot.particle || slot.retiring || slot.recordedSerial != 0) continue;
+		// 初期化dispatchや保持中のDrawも含め、最初のGPU参照より先に提出番号を記録する。
+		slot.recordedSerial = componentGpuFrameSerial_;
+		constexpr uint32_t maxBirthId = (1u << 17u) - 1u;
+		if (slot.count != 0 && slot.nextBirthId > maxBirthId) slot.replayCompatible = false;
+		const uint32_t birthId = slot.replayCompatible && slot.count != 0 ? slot.nextBirthId : 0;
+		const bool advance = componentGpuFrameDelta_ > 0.0f &&
+			slot.particle->PrepareComponentStep(componentGpuFrameDelta_, slot.center, slot.count, birthId);
+		const auto step = slot.particle->RecordDraw(camera, advance);
+		slot.drawn = step.drawn;
+		const auto lifeTimeMax = slot.particle->config_.behavior.lifeTimeMax;
+		if (step.emitted) {
+			slot.ageOfNewestBurst = 0.0f;
+			if (birthId != 0) {
+				const auto& emitter = *slot.particle->emitterData_;
+				const float shaderTime = slot.particle->perFrameData_->time;
+				try {
+					slot.replayBirths.push_back({birthId, emitter.shape, emitter.translate, emitter.spawnSize,
+						emitter.radius, shaderTime, slot.replaySeconds, slot.replaySquaredSeconds});
+					slot.replayBirthAges.push_back(0.0f);
+					++slot.nextBirthId;
+				} catch (...) {
+					// 記録枠の確保に失敗しても、通常GPU描画の発生や寿命は維持する。
+					slot.replayCompatible = false;
+				}
+			}
+		}
+		if (step.updated) {
+			slot.ageOfNewestBurst += componentGpuFrameDelta_;
+			slot.replayLastStep = componentGpuFrameDelta_;
+			const double delta = componentGpuFrameDelta_;
+			slot.replaySeconds += delta;
+			slot.replaySquaredSeconds += delta * delta;
+			// GPUと同じfloatの粒齢で、どのslotにも生存し得ない発生だけを取り除く。
+			for (auto& age : slot.replayBirthAges) age += componentGpuFrameDelta_;
+			const auto alive = std::find_if(slot.replayBirthAges.begin(), slot.replayBirthAges.end(),
+				[lifeTimeMax](float age) { return age < lifeTimeMax; });
+			const auto expired = alive - slot.replayBirthAges.begin();
+			slot.replayBirthAges.erase(slot.replayBirthAges.begin(), alive);
+			slot.replayBirths.erase(slot.replayBirths.begin(), slot.replayBirths.begin() + expired);
+		}
+		if (!slot.replayCompatible) {
+			slot.replayBirths.clear();
+			slot.replayBirthAges.clear();
+		}
+		if (step.drawn && slot.replayCompatible && !slot.replayBirths.empty() &&
+			!TextureManager::GetInstance()->TryRetainLoadedTexture2D(slot.particle->textureFilePath_,
+				slot.replayTexture, slot.replayTextureFormat)) {
+			slot.replayTexture.Reset();
+			slot.replayTextureFormat = DXGI_FORMAT_UNKNOWN;
+		}
+		if (slot.ageOfNewestBurst >= lifeTimeMax) slot.retiring = true;
+		slot.count = 0;
+	}
+}
+
+size_t ParticleManager::GetComponentGpuReplayRows(uint64_t serial, std::array<SceneReplayGpuRowView, 4>& rows) const {
+	if (!serial) return 0;
+	size_t count = 0;
+	for (const auto& slot : componentGpuBursts_) {
+		if (!slot.particle || !slot.drawn || slot.recordedSerial != serial) continue;
+		if (slot.replayCompatible && slot.replayBirths.empty()) continue;
+		const auto& particle = *slot.particle;
+		auto& view = rows[count++];
+		view = {};
+		view.owner = {slot.row.sceneInstance, slot.row.documentGeneration};
+		view.rowInstance = slot.replayInstance;
+		view.settingsGeneration = slot.row.ruleGeneration;
+		view.particlesAddress = particle.particleResource_->GetGPUVirtualAddress();
+		view.birthIdsAddress = particle.componentBirthIds_ && !slot.replayBirths.empty()
+			? particle.componentBirthIds_->GetGPUVirtualAddress() : 0;
+		view.capacity = GpuParticle::kMaxParticles;
+		view.compatible = slot.replayCompatible && slot.replayTexture != nullptr;
+		view.billboard = particle.config_.useBillboard;
+		view.simulatedSeconds = slot.replaySeconds;
+		view.simulatedSquaredSeconds = slot.replaySquaredSeconds;
+		view.lastStepSeconds = slot.replayLastStep;
+		view.births = slot.replayBirths;
+		view.behavior = std::bit_cast<std::array<Vector4, 25>>(*particle.behaviorData_);
+		view.texture = slot.replayTexture.Get();
+		view.textureSrvFormat = static_cast<uint32_t>(slot.replayTextureFormat);
+		view.blendMode = static_cast<uint32_t>(particle.config_.blendMode);
+		view.graphicsRoot = particle.graphicsRootSignature_.Get();
+		view.graphicsPipeline = particle.graphicsPipelineStates_[view.blendMode].Get();
+		const auto& material = *particle.materialData_;
+		view.materialColor = material.color;
+		view.materialLighting = material.enableLighting;
+		view.materialAlphaCutoff = material.alphaCutoff;
+		view.materialEmissive = material.emissiveIntensity;
+		view.materialFlipU = material.flipU;
+		view.materialFlipV = material.flipV;
+		view.materialUv = material.uvTransform;
+		const auto& light = *particle.directionalLightData_;
+		view.lightColor = light.color;
+		view.lightDirection = light.direction;
+		view.lightIntensity = light.intensity;
+	}
+	return count;
+}
+
+bool ParticleManager::ResolveComponentGpuFrame(uint64_t serial, const DirectFrameResult& result) noexcept {
+	constexpr auto removedFence = (std::numeric_limits<uint64_t>::max)();
+	const bool completed = result.gpuState == DirectFrameGpuState::Completed && result.signaledFence != 0 &&
+		result.signaledFence <= result.completedFence && result.completedFence < removedFence;
+	const bool terminal = result.gpuState == DirectFrameGpuState::DeviceRemoved ||
+		result.gpuState == DirectFrameGpuState::NotSubmitted;
+	for (auto& slot : componentGpuBursts_) {
+		if (slot.recordedSerial == 0) continue;
+		if (slot.recordedSerial != serial || (!completed && !terminal)) return false;
+		slot.recordedSerial = 0;
+		if (completed && slot.retiring) ReleaseComponentGpuSlot(slot);
+	}
+	componentGpuMainView_ = false;
+	componentGpuFrameSerial_ = 0;
+	componentGpuLiveDelta_ = 0.0f;
+	if (terminal) componentGpuClosed_ = true;
+	return true;
+}
+
+bool ParticleManager::FinalizeComponentGpu() noexcept {
+	componentGpuClosed_ = true;
+	if (std::any_of(componentGpuBursts_.begin(), componentGpuBursts_.end(), [](const auto& slot) { return slot.recordedSerial != 0; }))
+		return false;
+	for (auto& slot : componentGpuBursts_) ReleaseComponentGpuSlot(slot);
+	rejectedComponentGpuRows_.clear();
+	return true;
 }
 
 void ParticleManager::QueueLightning(
@@ -299,7 +626,7 @@ void ParticleManager::SetGroupRenderDesc(
 	group.materialData->flipV = render.flipV ? 1 : 0;
 	group.materialData->emissiveIntensity = (std::max)(0.0f, render.emissiveIntensity);
 
-	if (!geometryUnchanged) {
+	if (!geometryUnchanged || !group.vertexCount) {
 		CreateGroupVertexResource(group);
 	}
 }
@@ -1073,6 +1400,21 @@ bool ParticleManager::SaveSceneParticleLayout(const std::string& filePath) const
 }
 
 void ParticleManager::UpdateSceneParticles(const std::string& sceneName) {
+	const float step = GetGameplayParticleStep(deltaTime_);
+	if (!gameplayParticleFrameOpen_) { TickSceneParticles(sceneName, step); return; }
+	// 旧配置はScene名をキーに共有する。同名のAdditiveが先に来ても、主Sceneの刻みを優先して一回だけ回す。
+	const auto existing = std::find_if(sceneParticleTicks_.begin(), sceneParticleTicks_.end(), [&sceneName](const SceneParticleTick& tick) {
+		return tick.sceneName == sceneName;
+	});
+	if (existing == sceneParticleTicks_.end()) {
+		sceneParticleTicks_.push_back({sceneName, replayParticleOwner_, step});
+	} else if (replayParticleOwner_.instance && replayParticleOwner_.instance == gameplayParticleInstance_) {
+		existing->owner = replayParticleOwner_;
+		existing->step = step;
+	}
+}
+
+void ParticleManager::TickSceneParticles(const std::string& sceneName, float step) {
 	if (!sceneParticleLayoutLoaded_) {
 		LoadSceneParticleLayout();
 	}
@@ -1083,11 +1425,15 @@ void ParticleManager::UpdateSceneParticles(const std::string& sceneName) {
 	}
 
 	SyncSceneGpuParticle(sceneName);
+	const std::string gpuPrefix = "scene|" + sceneName + "|";
+	for (const auto& key : sceneGpuParticleKeys_) {
+		if (key.starts_with(gpuPrefix)) sceneGpuParticleSteps_.insert_or_assign(key, step);
+	}
 
 	for (SceneParticleAssetInstance& instance : it->second) {
 		if (!instance.enabled) continue;
 		for (SceneParticlePlacement& placement : instance.runtimePlacements) {
-			if (placement.enabled && placement.emitter) placement.emitter->Update();
+			if (placement.enabled && placement.emitter) placement.emitter->Update(step);
 		}
 	}
 }
@@ -1404,11 +1750,27 @@ void ParticleManager::DrawSceneParticleImGui(
 #endif
 }
 
+Vector2 ParticleManager::RandomPolygonDesc::RadiusRange(bool triangle, size_t vertex) const {
+	const auto& range = triangle ? triangleRanges[vertex] : quadRanges[vertex];
+	return range.value_or(Vector2{1.0f - variation * (1.0f - minRadius), 1.0f + variation * (maxRadius - 1.0f)});
+}
+
+std::array<float, 4> ParticleManager::RandomPolygonDesc::SampleRadii(bool triangle, const std::array<float, 4>& fractions) const {
+	std::array<float, 4> radii{};
+	const size_t count = triangle ? 3 : 4;
+	for (size_t i = 0; i < count; ++i) {
+		const Vector2 range = RadiusRange(triangle, i);
+		radii[i] = range.x + (range.y - range.x) * fractions[i];
+	}
+	return radii;
+}
+
 void ParticleManager::CreateGroupVertexResource(ParticleGroup& group) {
-	if (group.render.primitiveType == PrimitiveType::kPlane) {
+	if (group.render.primitiveType == PrimitiveType::kPlane || group.render.primitiveType == PrimitiveType::kRandomPolygon) {
 		group.vertexResource.Reset();
 		group.vertexBufferView = particleCommon_->GetVertexBufferView();
 		group.vertexCount = 6;
+		std::vector<ParticleCommon::VertexData>().swap(group.replayVertices);
 		return;
 	}
 
@@ -1511,22 +1873,30 @@ void ParticleManager::CreateGroupVertexResource(ParticleGroup& group) {
 		}
 	}
 
-	group.vertexResource = particleCommon_->GetDxCommon()->CreateBufferResource(
-		sizeof(ParticleCommon::VertexData) * vertices.size()
-	);
+	const size_t vertexBytes = sizeof(ParticleCommon::VertexData) * vertices.size();
+	Microsoft::WRL::ComPtr<ID3D12Resource> vertexResource;
 	ParticleCommon::VertexData* mappedVertices = nullptr;
-	group.vertexResource->Map(0, nullptr, reinterpret_cast<void**>(&mappedVertices));
+	if (!particleCommon_->GetDxCommon()->TryCreateBufferResource(vertexBytes, vertexResource) ||
+		FAILED(vertexResource->Map(0, nullptr, reinterpret_cast<void**>(&mappedVertices)))) {
+		group.vertexBufferView = {};
+		group.vertexCount = 0;
+		group.replayVertices.clear();
+		return;
+	}
+	group.vertexResource = std::move(vertexResource);
 	std::memcpy(
 		mappedVertices,
 		vertices.data(),
-		sizeof(ParticleCommon::VertexData) * vertices.size()
+		vertexBytes
 	);
 
 	group.vertexBufferView.BufferLocation = group.vertexResource->GetGPUVirtualAddress();
 	group.vertexBufferView.SizeInBytes =
-		static_cast<UINT>(sizeof(ParticleCommon::VertexData) * vertices.size());
+		static_cast<UINT>(vertexBytes);
 	group.vertexBufferView.StrideInBytes = sizeof(ParticleCommon::VertexData);
 	group.vertexCount = static_cast<uint32_t>(vertices.size());
+	// 同じCPU頂点を履歴で使う。upload heapからの読み戻しは発生しない。
+	group.replayVertices = std::move(vertices);
 }
 
 void ParticleManager::CreateDirectionalLightResource() {
@@ -1543,10 +1913,11 @@ float ParticleManager::RandomRange(float min, float max) {
 		std::swap(min, max);
 	}
 
+	std::uniform_real_distribution<float> distribution(min, max);
+	if (previewRandomEngine_) return distribution(*previewRandomEngine_);
+
 	static std::random_device seedGenerator;
 	static std::mt19937 randomEngine(seedGenerator());
-
-	std::uniform_real_distribution<float> distribution(min, max);
 	return distribution(randomEngine);
 }
 
@@ -1558,7 +1929,8 @@ Vector3 ParticleManager::RandomVector3Range(const Vector3& min, const Vector3& m
 	};
 }
 
-Vector4 ParticleManager::RandomVector4Range(const Vector4& min, const Vector4& max) {
+Vector4 ParticleManager::SampleColorRange(const Vector4& min, const Vector4& max, bool interpolate) {
+	if (interpolate) return LerpColor(min, max, RandomRange(0.0f, 1.0f));
 	return {
 		RandomRange(min.x, max.x),
 		RandomRange(min.y, max.y),
@@ -1579,6 +1951,11 @@ Vector4 ParticleManager::LerpColor(const Vector4& start, const Vector4& end, flo
 }
 
 bool ParticleManager::CreateParticleGroup(const std::string& name, const std::string& textureFilePath) {
+	return CreateCpuParticleGroup(name, textureFilePath, kMaxInstanceCount);
+}
+
+bool ParticleManager::CreateCpuParticleGroup(const std::string& name, const std::string& textureFilePath,
+	uint32_t capacity) {
 	assert(particleCommon_);
 	assert(srvManager_);
 	if (!particleCommon_ || !srvManager_ || particleGroups_.contains(name)) {
@@ -1590,11 +1967,13 @@ bool ParticleManager::CreateParticleGroup(const std::string& name, const std::st
 	}
 
 	ParticleGroup group{};
+	group.instanceCapacity = capacity;
 	group.textureFilePath = textureFilePath;
 	group.textureSrvIndex = TextureManager::GetInstance()->GetSrvIndex(textureFilePath);
 
-	group.materialResource = particleCommon_->GetDxCommon()->CreateBufferResource(sizeof(Material));
-	group.materialResource->Map(0, nullptr, reinterpret_cast<void**>(&group.materialData));
+	auto* dx = particleCommon_->GetDxCommon();
+	if (!dx->TryCreateBufferResource(sizeof(Material), group.materialResource) ||
+		FAILED(group.materialResource->Map(0, nullptr, reinterpret_cast<void**>(&group.materialData)))) return false;
 	group.materialData->color = { 1.0f, 1.0f, 1.0f, 1.0f };
 	group.materialData->enableLighting = false;
 	group.materialData->alphaCutoff = 0.0f;
@@ -1603,10 +1982,8 @@ bool ParticleManager::CreateParticleGroup(const std::string& name, const std::st
 	group.materialData->uvTransform = MakeIdentity4x4();
 	group.materialData->emissiveIntensity = 1.0f;
 
-	group.instancingResource =
-		particleCommon_->GetDxCommon()->CreateBufferResource(sizeof(TransformationMatrix) * kMaxInstanceCount);
-
-	group.instancingResource->Map(0, nullptr, reinterpret_cast<void**>(&group.instancingData));
+	if (!dx->TryCreateBufferResource(sizeof(TransformationMatrix) * capacity, group.instancingResource) ||
+		FAILED(group.instancingResource->Map(0, nullptr, reinterpret_cast<void**>(&group.instancingData)))) return false;
 
 	if (!srvManager_->TryAllocate(group.instanceSrvIndex)) {
 		return false;
@@ -1615,7 +1992,7 @@ bool ParticleManager::CreateParticleGroup(const std::string& name, const std::st
 	if (!srvManager_->CreateSRVforStructuredBuffer(
 		group.instanceSrvIndex,
 		group.instancingResource.Get(),
-		kMaxInstanceCount,
+		capacity,
 		sizeof(TransformationMatrix)
 	)) {
 		srvManager_->Free(group.instanceSrvIndex);
@@ -1647,6 +2024,7 @@ void ParticleManager::ClearActiveParticles() {
 		(void)name;
 		group.particles.clear();
 		group.instanceCount = 0;
+		group.weaponBreakClock.reset();
 	}
 
 	for (auto& [key, particle] : gpuParticles_) {
@@ -1890,9 +2268,10 @@ void ParticleManager::InitializeParticleColor(Particle& particle, const Particle
 	const ParticleColorDesc& color = behavior.color;
 
 	particle.colorChangeMode = color.mode;
+	particle.interpolateColorRange = color.interpolateRange;
 
-	particle.startColor = RandomVector4Range(color.startColorMin, color.startColorMax);
-	particle.endColor = RandomVector4Range(color.endColorMin, color.endColorMax);
+	particle.startColor = SampleColorRange(color.startColorMin, color.startColorMax, color.interpolateRange);
+	particle.endColor = SampleColorRange(color.endColorMin, color.endColorMax, color.interpolateRange);
 
 	particle.randomColorMin = color.randomColorMin;
 	particle.randomColorMax = color.randomColorMax;
@@ -1902,7 +2281,7 @@ void ParticleManager::InitializeParticleColor(Particle& particle, const Particle
 	particle.randomColorLerpSpeed = color.randomColorLerpSpeed;
 
 	particle.randomCurrentColor = particle.startColor;
-	particle.randomTargetColor = RandomVector4Range(color.randomColorMin, color.randomColorMax);
+	particle.randomTargetColor = SampleColorRange(color.randomColorMin, color.randomColorMax, color.interpolateRange);
 	particle.randomColorChangeTimer = 0.0f;
 	particle.randomColorChangeInterval = RandomRange(
 		color.randomColorChangeIntervalMin,
@@ -1912,35 +2291,100 @@ void ParticleManager::InitializeParticleColor(Particle& particle, const Particle
 	particle.color = particle.startColor;
 }
 
+Vector3 ParticleManager::SampleSpawnOffset(const Vector3& spawnSize, const ParticleSpawnRegion& region) {
+	if (region.shape == ParticleSpawnShape::Box) {
+		const Vector3 halfSpawnSize = { spawnSize.x * 0.5f, spawnSize.y * 0.5f, spawnSize.z * 0.5f };
+		// 旧素材は位置の抽選回数とXYZの順序を変えない。
+		return RandomVector3Range(
+			{ -halfSpawnSize.x, -halfSpawnSize.y, -halfSpawnSize.z },
+			{ halfSpawnSize.x, halfSpawnSize.y, halfSpawnSize.z });
+	}
+	if (!std::isfinite(region.radius) || region.radius <= 0.0f) return {};
+
+	constexpr float fullTurn = 2.0f * std::numbers::pi_v<float>;
+	const float azimuth = RandomRange(0.0f, fullTurn);
+	const float radialSample = RandomRange(0.0f, 1.0f);
+	if (region.shape == ParticleSpawnShape::DiskXZ) {
+		// 半径の二乗に比例する面積を一様に抽選する。
+		const float radius = region.radius * std::sqrt(radialSample);
+		return { radius * std::cos(azimuth), 0.0f, radius * std::sin(azimuth) };
+	}
+
+	// 球面の高さと方位角で方向を一様にし、半径の三乗に比例する体積を抽選する。
+	const float height = RandomRange(-1.0f, 1.0f);
+	const float radius = region.radius * std::cbrt(radialSample);
+	const float horizontal = radius * std::sqrt((std::max)(0.0f, 1.0f - height * height));
+	return { horizontal * std::cos(azimuth), radius * height, horizontal * std::sin(azimuth) };
+}
+
 void ParticleManager::Emit(
 	const std::string& name,
 	const Vector3& position,
 	const Vector3& spawnSize,
 	uint32_t count,
-	const ParticleBehavior& behavior
+	const ParticleBehavior& behavior,
+	const ParticleSpawnRegion& spawnRegion,
+	const std::optional<SourceTranslationAtSpawn>& sourceTranslation
 ) {
 	auto it = particleGroups_.find(name);
 	assert(it != particleGroups_.end());
 
-	ParticleGroup& group = it->second;
+	auto* group = &it->second;
+	if (replayParticleOwner_.instance && replayParticleOwner_.generation && !group->selectionAuraOnly && !group->weaponBreakOnly &&
+		(group->render.uvScrollSpeed.x != 0.0f || group->render.uvScrollSpeed.y != 0.0f)) {
+		if (auto* owned = FindOwnedUvGroup(name, *group)) group = owned;
+	}
+	EmitIntoCpuGroup(*group, position, spawnSize, count, behavior, spawnRegion, sourceTranslation);
+}
 
+ParticleManager::ParticleGroup* ParticleManager::FindOwnedUvGroup(const std::string& name, const ParticleGroup& base) {
+	// 同じ素材でもSceneが違えばUVの時刻が違う。空き枠は同じ素材の次の世代で再使用する。
+	constexpr size_t kSlotsPerAsset = 4;
+	constexpr size_t kOwnedUvGroupLimit = 16;
+	ParticleGroup* vacant = nullptr;
+	std::string missing;
+	for (size_t i = 0; i < kSlotsPerAsset; ++i) {
+		const std::string key = "\x1fgame-uv:" + std::to_string(i) + ":" + name;
+		const auto it = particleGroups_.find(key);
+		if (it == particleGroups_.end()) { if (missing.empty()) missing = key; continue; }
+		if (it->second.uvClockOwner == replayParticleOwner_) return &it->second;
+		if (!vacant && it->second.particles.empty()) vacant = &it->second;
+	}
+	if (!vacant) {
+		const auto count = std::count_if(particleGroups_.begin(), particleGroups_.end(), [](const auto& entry) {
+			return entry.second.uvClockOwner.instance != 0;
+		});
+		if (missing.empty() || count >= kOwnedUvGroupLimit || !TextureManager::GetInstance()->HasTexture(base.textureFilePath) ||
+			!CreateCpuParticleGroup(missing, base.textureFilePath, base.instanceCapacity)) return nullptr;
+		vacant = &particleGroups_.at(missing);
+	}
+	vacant->uvClockOwner = replayParticleOwner_;
+	vacant->textureFilePath = base.textureFilePath;
+	vacant->textureSrvIndex = base.textureSrvIndex;
+	vacant->blendMode = base.blendMode;
+	vacant->render = base.render;
+	vacant->vertexResource = base.vertexResource;
+	vacant->vertexBufferView = base.vertexBufferView;
+	vacant->vertexCount = base.vertexCount;
+	vacant->replayVertices = base.replayVertices;
+	vacant->uvOffset = base.uvOffset;
+	*vacant->materialData = *base.materialData;
+	return vacant;
+}
+
+void ParticleManager::EmitIntoCpuGroup(ParticleGroup& group, const Vector3& position, const Vector3& spawnSize,
+	uint32_t count, const ParticleBehavior& behavior, const ParticleSpawnRegion& spawnRegion,
+	const std::optional<SourceTranslationAtSpawn>& sourceTranslation) {
 	for (uint32_t i = 0; i < count; ++i) {
-		if (group.particles.size() >= kMaxInstanceCount) {
+		if (group.particles.size() >= group.instanceCapacity) {
 			break;
 		}
 
 		Particle particle{};
+		particle.replayOwner = replayParticleOwner_;
+		if (sourceTranslation) particle.sourceTranslation = *sourceTranslation;
 
-		Vector3 halfSpawnSize = {
-			spawnSize.x * 0.5f,
-			spawnSize.y * 0.5f,
-			spawnSize.z * 0.5f
-		};
-
-		Vector3 spawnOffset = RandomVector3Range(
-			{ -halfSpawnSize.x, -halfSpawnSize.y, -halfSpawnSize.z },
-			{ halfSpawnSize.x, halfSpawnSize.y, halfSpawnSize.z }
-		);
+		const Vector3 spawnOffset = SampleSpawnOffset(spawnSize, spawnRegion);
 
 		particle.transform.translate = {
 			position.x + spawnOffset.x,
@@ -1967,6 +2411,13 @@ void ParticleManager::Emit(
 			behavior.scale.endScaleMin,
 			behavior.scale.endScaleMax
 		);
+		if (behavior.scale.lockXZRatio) {
+			const float ratio = behavior.scale.depthToWidthRatio;
+			const float validRatio = std::isfinite(ratio) && ratio >= 0.0f ? ratio : 1.0f;
+			// 抽選後にZだけ置換し、X/Yと後続の乱数消費を維持する。
+			particle.startScale.z = particle.startScale.x * validRatio;
+			particle.endScale.z = particle.endScale.x * validRatio;
+		}
 
 		particle.enableScaleOverLife = behavior.scale.enableScaleOverLife;
 		particle.transform.scale = particle.startScale;
@@ -1977,18 +2428,204 @@ void ParticleManager::Emit(
 
 		particle.billboardMode = behavior.render.billboardMode;
 
+		if (group.render.primitiveType == PrimitiveType::kRandomPolygon) {
+			const auto& polygon = group.render.polygon;
+			const bool triangle = RandomRange(0.0f, 1.0f) < polygon.triangleRatio;
+			particle.polygonRadii = polygon.SampleRadii(triangle, {
+				RandomRange(0.0f, 1.0f), RandomRange(0.0f, 1.0f), RandomRange(0.0f, 1.0f), RandomRange(0.0f, 1.0f)});
+		}
 		group.particles.push_back(particle);
 	}
 }
 
-void ParticleManager::UpdateParticleMotion(Particle& particle) {
+uint64_t ParticleManager::CreateManualParticle(const std::string& name, const Vector3& position, const ParticleBehavior& behavior) {
+	const auto group = particleGroups_.find(name);
+	if (group == particleGroups_.end() || group->second.particles.size() >= group->second.instanceCapacity) return 0;
+	EmitIntoCpuGroup(group->second, position, {}, 1, behavior, {}, std::nullopt);
+	const uint64_t handle = ++nextManualHandle_;
+	group->second.particles.back().manualHandle = handle;
+	return handle;
+}
+
+bool ParticleManager::SetManualParticle(const std::string& name, uint64_t handle, const Vector3& position, float progress) {
+	const auto group = particleGroups_.find(name);
+	if (!handle || group == particleGroups_.end()) return false;
+	for (auto& p : group->second.particles) if (p.manualHandle == handle) {
+		p.transform.translate = position;
+		p.transform.scale = Math::Lerp(p.startScale, p.endScale, std::clamp(progress, 0.0f, 1.0f));
+		return true;
+	}
+	return false;
+}
+
+void ParticleManager::RemoveManualParticle(const std::string& name, uint64_t handle) {
+	const auto group = particleGroups_.find(name);
+	if (handle && group != particleGroups_.end())
+		std::erase_if(group->second.particles, [&](const Particle& p) { return p.manualHandle == handle; });
+}
+
+namespace {
+	constexpr size_t kWeaponBreakSlotsPerEffect = 3;
+	constexpr size_t kWeaponBreakGroupLimit = 12;
+	constexpr uint32_t kWeaponBreakParticlesPerGroup = 512;
+	std::string WeaponBreakGroupName(const std::string& path, size_t index) {
+		return "\x1fweapon:break:" + std::to_string(index) + ":" + path;
+	}
+
+	std::string SelectionAuraGroupName(const std::string& path) {
+		return "\x1fweapon:selection:" + path;
+	}
+}
+
+bool ParticleManager::PrepareWeaponBreakBurst(const std::string& path, const ParticleEffectDesc& effect) {
+	if (path.empty() || effect.textureFilePath.empty() || effect.simulationType != ParticleSimulationType::kCPU ||
+		effect.behavior.life.isLooping || !effect.emitter.count) return false;
+	size_t allocated = std::count_if(particleGroups_.begin(), particleGroups_.end(), [](const auto& entry) {
+		return entry.second.weaponBreakOnly;
+	});
+	bool ready = false;
+	for (size_t i = 0; i < kWeaponBreakSlotsPerEffect; ++i) {
+		const auto name = WeaponBreakGroupName(path, i);
+		if (auto it = particleGroups_.find(name); it != particleGroups_.end()) {
+			ready |= it->second.weaponBreakOnly && it->second.vertexCount != 0;
+			continue;
+		}
+		if (allocated >= kWeaponBreakGroupLimit || !CreateCpuParticleGroup(name, effect.textureFilePath, kWeaponBreakParticlesPerGroup)) break;
+		++allocated;
+		auto& group = particleGroups_.at(name);
+		group.weaponBreakOnly = true;
+		SetGroupBlendMode(name, effect.blendMode);
+		SetGroupRenderDesc(name, effect.behavior.render);
+		ready |= group.vertexCount != 0;
+	}
+	return ready;
+}
+
+bool ParticleManager::EmitWeaponBreakBurst(const std::string& path, const ParticleEffectDesc& effect,
+	const Vector3& position, SceneReplayParticleOwner owner, uint64_t swapSerial) {
+	(void)swapSerial; // 既存の破片も現在のScene時計に従う。
+	if (!owner.instance || !owner.generation || !std::isfinite(position.x) || !std::isfinite(position.y) ||
+		!std::isfinite(position.z)) return false;
+	for (size_t i = 0; i < kWeaponBreakSlotsPerEffect; ++i) {
+		const auto name = WeaponBreakGroupName(path, i);
+		const auto found = particleGroups_.find(name);
+		if (found == particleGroups_.end()) continue;
+		auto& group = found->second;
+		if (!group.weaponBreakOnly || !group.vertexCount || !group.particles.empty() ||
+			group.textureFilePath != effect.textureFilePath) continue;
+		group.weaponBreakClock = WeaponBreakClock{owner};
+		group.uvOffset = {};
+		group.materialData->uvTransform = MakeIdentity4x4();
+		ReplayParticleScope scope(*this, owner);
+		Emit(name, position, effect.emitter.spawnSize, effect.emitter.count, effect.behavior, effect.emitter.spawnRegion);
+		return !group.particles.empty();
+	}
+	return false;
+}
+
+void ParticleManager::ClearWeaponBreakBursts(SceneReplayParticleOwner owner) {
+	if (!owner.instance) return;
+	for (auto& [name, group] : particleGroups_) {
+		if (!group.weaponBreakClock) continue;
+		const auto found = group.weaponBreakClock->owner;
+		if (found.instance != owner.instance || (owner.generation && found.generation != owner.generation)) continue;
+		group.particles.clear();
+		group.instanceCount = 0;
+		group.weaponBreakClock.reset();
+	}
+}
+
+bool ParticleManager::PrepareSelectionAura(const std::string& path, const ParticleEffectDesc& effect) {
+	const auto& behavior = effect.behavior;
+	const auto& life = behavior.life;
+	const auto positive = [](float seconds) { return std::isfinite(seconds) && seconds > 0.0f; };
+	if (path.empty() || effect.textureFilePath.empty() || effect.simulationType != ParticleSimulationType::kCPU ||
+		!behavior.render.depthTest || behavior.render.depthWrite ||
+		!positive(life.lifeTimeMin) || !positive(life.lifeTimeMax) ||
+		(life.isLooping && !positive(life.loopDuration))) return false;
+
+	// 素材ごとの描画資源は既存のParticleManagerの寿命で保持し、候補切替では解放しない。
+	const std::string name = SelectionAuraGroupName(path);
+	if (const auto existing = particleGroups_.find(name); existing != particleGroups_.end()) {
+		if (!existing->second.selectionAuraOnly || !existing->second.particles.empty() ||
+			!SetParticleGroupTexture(name, effect.textureFilePath)) return false;
+	} else {
+		if (!CreateCpuParticleGroup(name, effect.textureFilePath, 1)) return false;
+		particleGroups_.at(name).selectionAuraOnly = true;
+	}
+	SetGroupBlendMode(name, effect.blendMode);
+	SetGroupRenderDesc(name, behavior.render);
+	return particleGroups_.at(name).vertexCount != 0;
+}
+
+uint64_t ParticleManager::StartSelectionAura(const std::string& path, const ParticleBehavior& behavior) {
+	const std::string name = SelectionAuraGroupName(path);
+	const auto found = particleGroups_.find(name);
+	if (found == particleGroups_.end() || !found->second.selectionAuraOnly ||
+		!found->second.particles.empty()) return 0;
+	auto& group = found->second;
+	const uint64_t handle = CreateManualParticle(name, {}, behavior);
+	if (!handle) return 0;
+	Particle& particle = group.particles.front();
+	particle.replayOwner = {};
+	UpdateParticleScale(particle);
+	UpdateParticleColor(particle, 0.0f);
+	group.uvOffset = {};
+	group.materialData->uvTransform = MakeIdentity4x4();
+	return handle;
+}
+
+ParticleManager::ParticleGroup* ParticleManager::FindSelectionAuraGroup(const std::string& path, uint64_t handle) {
+	if (!handle) return nullptr;
+	const auto found = particleGroups_.find(SelectionAuraGroupName(path));
+	if (found == particleGroups_.end() || !found->second.selectionAuraOnly ||
+		found->second.particles.empty() || found->second.particles.front().manualHandle != handle) return nullptr;
+	return &found->second;
+}
+
+bool ParticleManager::AdvanceSelectionAura(const std::string& path, uint64_t handle, float delta) {
+	auto* group = FindSelectionAuraGroup(path, handle);
+	if (!group) return false;
+	if (!std::isfinite(delta) || delta <= 0.0f) return true;
+	auto& particle = group->particles.front();
+	particle.currentTime += delta;
+	if (IsDeadParticle(particle)) return false;
+	if (particle.isLooping) particle.currentTime = std::fmod(particle.currentTime, particle.loopDuration);
+	// 移動は素材から進めず、描画時に武器と同じワールド位置を借りる。
+	UpdateParticleRotation(particle, delta);
+	UpdateParticleScale(particle);
+	UpdateParticleColor(particle, delta);
+	group->uvOffset.x += group->render.uvScrollSpeed.x * delta;
+	group->uvOffset.y += group->render.uvScrollSpeed.y * delta;
+	group->materialData->uvTransform.m[3][0] = group->uvOffset.x;
+	group->materialData->uvTransform.m[3][1] = group->uvOffset.y;
+	return true;
+}
+
+bool ParticleManager::DrawSelectionAuraToDisplay(const std::string& path, uint64_t handle, const Vector3& position, Camera* camera) {
+	auto* group = FindSelectionAuraGroup(path, handle);
+	if (!group || !camera) return false;
+	group->particles.front().transform.translate = position;
+	RebuildCpuParticleGroup(*group, camera, WaterDrawFilter{});
+	return DrawCpuParticleGroup(*group, true);
+}
+
+void ParticleManager::RemoveSelectionAura(const std::string& path, uint64_t handle) {
+	if (auto* group = FindSelectionAuraGroup(path, handle)) {
+		group->particles.clear();
+		group->instanceCount = 0;
+	}
+}
+
+void ParticleManager::UpdateParticleMotion(Particle& particle, float step) {
 	const Vector3 previousPosition = particle.transform.translate;
 
 	if (particle.pointFieldEnabled && particle.movementMode == MovementMode::kLinear) {
+		const Vector3 position = ParticleWorldPosition(particle);
 		const Vector3 toCenter = {
-			particle.pointFieldCenter.x - particle.transform.translate.x,
-			particle.pointFieldCenter.y - particle.transform.translate.y,
-			particle.pointFieldCenter.z - particle.transform.translate.z
+			particle.pointFieldCenter.x - position.x,
+			particle.pointFieldCenter.y - position.y,
+			particle.pointFieldCenter.z - position.z
 		};
 		const float distance = std::sqrt(
 			toCenter.x * toCenter.x + toCenter.y * toCenter.y + toCenter.z * toCenter.z
@@ -2013,12 +2650,12 @@ void ParticleManager::UpdateParticleMotion(Particle& particle) {
 				particle.pointFieldOrbitAxis.x * radial.y - particle.pointFieldOrbitAxis.y * radial.x
 			};
 			const float radialStrength = particle.pointFieldAttraction - particle.pointFieldRepulsion;
-			particle.velocity.x += (radial.x * radialStrength + tangent.x * particle.pointFieldOrbit) * weight * deltaTime_;
-			particle.velocity.y += (radial.y * radialStrength + tangent.y * particle.pointFieldOrbit) * weight * deltaTime_;
-			particle.velocity.z += (radial.z * radialStrength + tangent.z * particle.pointFieldOrbit) * weight * deltaTime_;
+			particle.velocity.x += (radial.x * radialStrength + tangent.x * particle.pointFieldOrbit) * weight * step;
+			particle.velocity.y += (radial.y * radialStrength + tangent.y * particle.pointFieldOrbit) * weight * step;
+			particle.velocity.z += (radial.z * radialStrength + tangent.z * particle.pointFieldOrbit) * weight * step;
 		}
 
-		const float damping = std::exp(-particle.pointFieldDamping * deltaTime_);
+		const float damping = std::exp(-particle.pointFieldDamping * step);
 		particle.velocity.x *= damping;
 		particle.velocity.y *= damping;
 		particle.velocity.z *= damping;
@@ -2026,19 +2663,19 @@ void ParticleManager::UpdateParticleMotion(Particle& particle) {
 
 	if (particle.movementMode == MovementMode::kLinear) {
 		if (particle.linearAccelerationEnabled) {
-			particle.velocity.x += particle.acceleration.x * deltaTime_;
-			particle.velocity.y += particle.acceleration.y * deltaTime_;
-			particle.velocity.z += particle.acceleration.z * deltaTime_;
+			particle.velocity.x += particle.acceleration.x * step;
+			particle.velocity.y += particle.acceleration.y * step;
+			particle.velocity.z += particle.acceleration.z * step;
 		}
 
-		particle.transform.translate.x += particle.velocity.x * deltaTime_;
-		particle.transform.translate.y += particle.velocity.y * deltaTime_;
-		particle.transform.translate.z += particle.velocity.z * deltaTime_;
+		particle.transform.translate.x += particle.velocity.x * step;
+		particle.transform.translate.y += particle.velocity.y * step;
+		particle.transform.translate.z += particle.velocity.z * step;
 	}
 	else if (particle.movementMode == MovementMode::kVortexInward) {
-		particle.vortexAngle += particle.vortexAngularSpeed * deltaTime_;
-		particle.vortexRadius -= particle.vortexInwardSpeed * deltaTime_;
-		particle.vortexHeightOffset += particle.vortexVerticalSpeed * deltaTime_;
+		particle.vortexAngle += particle.vortexAngularSpeed * step;
+		particle.vortexRadius -= particle.vortexInwardSpeed * step;
+		particle.vortexHeightOffset += particle.vortexVerticalSpeed * step;
 
 		if (particle.vortexRadius < 0.0f) {
 			particle.vortexRadius = 0.0f;
@@ -2086,10 +2723,11 @@ void ParticleManager::UpdateParticleMotion(Particle& particle) {
 		}
 	}
 
+	const Vector3 windPosition = ParticleWorldPosition(particle);
 	const Vector3 windFieldOffset = {
-		particle.transform.translate.x - particle.windFieldCenter.x,
-		particle.transform.translate.y - particle.windFieldCenter.y,
-		particle.transform.translate.z - particle.windFieldCenter.z
+		windPosition.x - particle.windFieldCenter.x,
+		windPosition.y - particle.windFieldCenter.y,
+		windPosition.z - particle.windFieldCenter.z
 	};
 	const bool isInsideWindField =
 		std::abs(windFieldOffset.x) <= particle.windFieldHalfSize.x &&
@@ -2125,9 +2763,7 @@ void ParticleManager::UpdateParticleMotion(Particle& particle) {
 		if (isInsideWindField && particle.windTurbulenceStrength != 0.0f) {
 			const float spatial =
 				(
-					particle.transform.translate.x +
-					particle.transform.translate.y +
-					particle.transform.translate.z
+					windPosition.x + windPosition.y + windPosition.z
 				) * particle.windTurbulenceScale;
 			const float wave = std::sin(
 				spatial +
@@ -2162,7 +2798,7 @@ void ParticleManager::UpdateParticleMotion(Particle& particle) {
 					difference.y * difference.y +
 					difference.z * difference.z
 				);
-				const float maxChange = response * deltaTime_;
+				const float maxChange = response * step;
 				if (distance <= maxChange || distance <= 0.000001f) {
 					particle.windVelocity = targetWindVelocity;
 				} else {
@@ -2176,21 +2812,21 @@ void ParticleManager::UpdateParticleMotion(Particle& particle) {
 			particle.windVelocity = targetWindVelocity;
 		}
 
-		particle.transform.translate.x += particle.windVelocity.x * deltaTime_;
-		particle.transform.translate.y += particle.windVelocity.y * deltaTime_;
-		particle.transform.translate.z += particle.windVelocity.z * deltaTime_;
+		particle.transform.translate.x += particle.windVelocity.x * step;
+		particle.transform.translate.y += particle.windVelocity.y * step;
+		particle.transform.translate.z += particle.windVelocity.z * step;
 	}
 
 	if (particle.swayAmplitude != 0.0f) {
-		particle.swayTime += deltaTime_;
+		particle.swayTime += step;
 
 		float swayValue =
 			std::sin(particle.swayTime * particle.swayFrequency + particle.swayPhase) *
 			particle.swayAmplitude;
 
-		particle.transform.translate.x += particle.swayAxis.x * swayValue * deltaTime_;
-		particle.transform.translate.y += particle.swayAxis.y * swayValue * deltaTime_;
-		particle.transform.translate.z += particle.swayAxis.z * swayValue * deltaTime_;
+		particle.transform.translate.x += particle.swayAxis.x * swayValue * step;
+		particle.transform.translate.y += particle.swayAxis.y * swayValue * step;
+		particle.transform.translate.z += particle.swayAxis.z * swayValue * step;
 	}
 
 	if (particle.alignToVelocity) {
@@ -2212,7 +2848,7 @@ void ParticleManager::UpdateParticleMotion(Particle& particle) {
 	}
 }
 
-void ParticleManager::UpdateParticleColor(Particle& particle) {
+void ParticleManager::UpdateParticleColor(Particle& particle, float delta) {
 	const float lifeRatio = GetAnimationRatio(particle);
 
 	Vector4 baseColor = particle.startColor;
@@ -2227,14 +2863,15 @@ void ParticleManager::UpdateParticleColor(Particle& particle) {
 		break;
 
 	case ColorChangeMode::kRandomLoop:
-		particle.randomColorChangeTimer += deltaTime_;
+		particle.randomColorChangeTimer += delta;
 
 		if (particle.randomColorChangeTimer >= particle.randomColorChangeInterval) {
 			particle.randomColorChangeTimer = 0.0f;
 
-			particle.randomTargetColor = RandomVector4Range(
+			particle.randomTargetColor = SampleColorRange(
 				particle.randomColorMin,
-				particle.randomColorMax
+				particle.randomColorMax,
+				particle.interpolateColorRange
 			);
 
 			particle.randomColorChangeInterval = RandomRange(
@@ -2246,7 +2883,7 @@ void ParticleManager::UpdateParticleColor(Particle& particle) {
 		particle.randomCurrentColor = LerpColor(
 			particle.randomCurrentColor,
 			particle.randomTargetColor,
-			std::clamp(particle.randomColorLerpSpeed * deltaTime_, 0.0f, 1.0f)
+			std::clamp(particle.randomColorLerpSpeed * delta, 0.0f, 1.0f)
 		);
 
 		baseColor = particle.randomCurrentColor;
@@ -2310,7 +2947,7 @@ void ParticleManager::UpdateParticleScale(Particle& particle) {
 	);
 }
 
-void ParticleManager::UpdateParticleRotation(Particle& particle) {
+void ParticleManager::UpdateParticleRotation(Particle& particle, float delta) {
 	if (!particle.enableRotationOverTime && !particle.alignToVelocity) {
 		return;
 	}
@@ -2319,9 +2956,9 @@ void ParticleManager::UpdateParticleRotation(Particle& particle) {
 		Vector3& rotateTarget =
 			particle.alignToVelocity ? particle.rotationOffset : particle.transform.rotate;
 
-		rotateTarget.x = WrapRadian(rotateTarget.x + particle.rotationSpeed.x * deltaTime_);
-		rotateTarget.y = WrapRadian(rotateTarget.y + particle.rotationSpeed.y * deltaTime_);
-		rotateTarget.z = WrapRadian(rotateTarget.z + particle.rotationSpeed.z * deltaTime_);
+		rotateTarget.x = WrapRadian(rotateTarget.x + particle.rotationSpeed.x * delta);
+		rotateTarget.y = WrapRadian(rotateTarget.y + particle.rotationSpeed.y * delta);
+		rotateTarget.z = WrapRadian(rotateTarget.z + particle.rotationSpeed.z * delta);
 	}
 
 	if (particle.alignToVelocity && particle.hasVelocityAlignmentDirection) {
@@ -2333,6 +2970,36 @@ void ParticleManager::UpdateParticleRotation(Particle& particle) {
 			particle.rotationOffset
 		);
 	}
+}
+
+void ParticleManager::BeginGameplayParticleFrame(uint64_t activeInstance) {
+	EndGameplayParticleFrame();
+	gameplayParticleInstance_ = activeInstance;
+	gameplayParticleFrameOpen_ = true;
+}
+
+void ParticleManager::EndGameplayParticleFrame() {
+	gameplayParticleInstance_ = 0;
+	gameplayParticleFrameOpen_ = false;
+	gameplayParticleClock_.reset();
+	sceneParticleTicks_.clear();
+	sceneGpuParticleSteps_.clear();
+}
+
+void ParticleManager::PublishGameplayParticleClock(SceneReplayParticleOwner owner, uint64_t updateSerial,
+	bool swapActive, float effectiveScale, float gameplayDelta, bool paused) {
+	if (gameplayParticleClock_ || !owner.instance || owner.instance != gameplayParticleInstance_ || !owner.generation || !updateSerial) return;
+	const float scale = paused || (swapActive && (!(gameplayDelta > 0.0f) || !std::isfinite(gameplayDelta))) ? 0.0f :
+		swapActive && std::isfinite(effectiveScale) ? std::clamp(effectiveScale, 0.0f, 1.0f) : 1.0f;
+	gameplayParticleClock_ = GameplayParticleClock{owner, updateSerial, scale};
+}
+
+float ParticleManager::ResolveGameplayParticleStep(SceneReplayParticleOwner owner, float normalStep) const {
+	return gameplayParticleClock_ && gameplayParticleClock_->owner == owner ? normalStep * gameplayParticleClock_->scale : normalStep;
+}
+
+float ParticleManager::GetGameplayParticleStep(float normalStep) const {
+	return ResolveGameplayParticleStep(replayParticleOwner_, normalStep);
 }
 
 void ParticleManager::Update() {
@@ -2366,6 +3033,12 @@ void ParticleManager::Update() {
 		}
 	}
 
+	for (const auto& tick : sceneParticleTicks_) {
+		ReplayParticleScope scope(*this, tick.owner);
+		TickSceneParticles(tick.sceneName, tick.step);
+	}
+	sceneParticleTicks_.clear();
+
 	if (!camera_) {
 		return;
 	}
@@ -2373,9 +3046,11 @@ void ParticleManager::Update() {
 	if (gpuParticleEnabled_) {
 		const auto gpuUpdateStart = Clock::now();
 		for (auto& [key, particle] : gpuParticles_) {
-			(void)key;
-			particle->Update();
+			const auto step = sceneGpuParticleSteps_.find(key);
+			if (step == sceneGpuParticleSteps_.end()) particle->Update();
+			else particle->Update(step->second);
 		}
+		sceneGpuParticleSteps_.clear();
 		runtimeStats_.gpuParticleCpuUpdateMs =
 			elapsedMs(gpuUpdateStart, Clock::now());
 	}
@@ -2383,19 +3058,37 @@ void ParticleManager::Update() {
 	const auto cpuUpdateStart = Clock::now();
 	uint32_t cpuParticleActiveCount = 0;
 	for (auto& [name, group] : particleGroups_) {
-		group.uvOffset.x += group.render.uvScrollSpeed.x * deltaTime_;
-		group.uvOffset.y += group.render.uvScrollSpeed.y * deltaTime_;
+		if (group.selectionAuraOnly) continue;
+		auto uvOwner = group.uvClockOwner;
+		if (!uvOwner.instance && !group.particles.empty() &&
+			(group.render.uvScrollSpeed.x != 0.0f || group.render.uvScrollSpeed.y != 0.0f)) {
+			// UV専用枠が取れなくても、同じ所属だけのグループならその時計を共有できる。
+			const auto first = group.particles.front().replayOwner;
+			if (std::all_of(group.particles.begin(), group.particles.end(), [first](const Particle& particle) {
+				return particle.replayOwner == first;
+			})) uvOwner = first;
+		}
+		const float groupStep = ResolveGameplayParticleStep(uvOwner, deltaTime_);
+		if (group.weaponBreakOnly && (!group.weaponBreakClock || group.particles.empty())) continue;
+		const bool justEmitted = group.weaponBreakClock && std::exchange(group.weaponBreakClock->firstUpdate, false);
+		const float uvStep = group.weaponBreakClock ?
+			(justEmitted ? 0.0f : ResolveGameplayParticleStep(group.weaponBreakClock->owner, deltaTime_)) : groupStep;
+		group.uvOffset.x += group.render.uvScrollSpeed.x * uvStep;
+		group.uvOffset.y += group.render.uvScrollSpeed.y * uvStep;
 		group.materialData->uvTransform = MakeIdentity4x4();
 		group.materialData->uvTransform.m[3][0] = group.uvOffset.x;
 		group.materialData->uvTransform.m[3][1] = group.uvOffset.y;
 
 		for (auto& particle : group.particles) {
-			particle.currentTime += deltaTime_;
+			if (particle.manualHandle || justEmitted) continue;
+			const float step = ResolveGameplayParticleStep(particle.replayOwner, deltaTime_);
+			if (step <= 0.0f) continue;
+			particle.currentTime += step;
 
-			UpdateParticleMotion(particle);
-			UpdateParticleRotation(particle);
+			UpdateParticleMotion(particle, step);
+			UpdateParticleRotation(particle, step);
 			UpdateParticleScale(particle);
-			UpdateParticleColor(particle);
+			UpdateParticleColor(particle, step);
 		}
 
 		group.particles.erase(
@@ -2403,12 +3096,13 @@ void ParticleManager::Update() {
 				group.particles.begin(),
 				group.particles.end(),
 				[this](const Particle& particle) {
-					return IsDeadParticle(particle);
+					return !particle.manualHandle && IsDeadParticle(particle);
 				}
 			),
 			group.particles.end()
 		);
 
+		if (group.weaponBreakOnly && group.particles.empty()) group.weaponBreakClock.reset();
 		group.instanceCount = 0;
 		cpuParticleActiveCount += static_cast<uint32_t>(
 			(std::min)(group.particles.size(), static_cast<size_t>(kMaxInstanceCount))
@@ -2438,6 +3132,88 @@ void ParticleManager::Update() {
 	runtimeStats_.totalParticleUpdateMs = elapsedMs(updateStart, Clock::now());
 }
 
+ParticleManager::ReplayParticleScope::ReplayParticleScope(ParticleManager& manager,
+	SceneReplayParticleOwner owner) noexcept : manager_(manager), previous_(manager.replayParticleOwner_) {
+	manager_.replayParticleOwner_ = owner;
+}
+
+ParticleManager::ReplayParticleScope::~ReplayParticleScope() {
+	manager_.replayParticleOwner_ = previous_;
+}
+
+bool ParticleManager::IntersectsWaterVolume(const Vector3& cameraPosition, const Vector3& particlePosition,
+	const SceneReplayParticleWaterPass& water) {
+	return IntersectsSegmentAabb(cameraPosition, particlePosition, water.center, water.halfSize);
+}
+
+bool ParticleManager::EstimateReplayParticles(SceneReplayParticleOwner owner, uint64_t& bytes) const {
+	if (!owner.instance || !owner.generation) return false;
+	uint64_t estimate = 0;
+	for (const auto& [name, group] : particleGroups_) {
+		(void)name;
+		if (group.selectionAuraOnly) continue;
+		const auto count = std::count_if(group.particles.begin(), group.particles.end(),
+			[owner](const Particle& particle) { return particle.replayOwner == owner; });
+		if (!count) continue;
+		const uint64_t fixed = sizeof(SceneReplayParticleBatch) + 1 +
+			uint64_t(count) * sizeof(SceneReplayParticleValue) +
+			uint64_t(group.replayVertices.size()) * sizeof(ParticleCommon::VertexData);
+		const auto max = (std::numeric_limits<uint64_t>::max)();
+		if (fixed > max - estimate || group.textureFilePath.capacity() > max - estimate - fixed) return false;
+		estimate += fixed + group.textureFilePath.capacity();
+	}
+	if (estimate) {
+		constexpr uint64_t overhead = sizeof(std::vector<SceneReplayParticleBatch>) + 64;
+		if (estimate > (std::numeric_limits<uint64_t>::max)() - overhead) return false;
+		estimate += overhead;
+	}
+	bytes = estimate;
+	return true;
+}
+
+std::shared_ptr<const std::vector<SceneReplayParticleBatch>> ParticleManager::CaptureReplayParticles(
+	SceneReplayParticleOwner owner) const {
+	if (!owner.instance || !owner.generation) return {};
+	const auto belongs = [owner](const Particle& particle) { return particle.replayOwner == owner; };
+	const auto groupCount = std::count_if(particleGroups_.begin(), particleGroups_.end(), [&](const auto& entry) {
+		return !entry.second.selectionAuraOnly &&
+			std::any_of(entry.second.particles.begin(), entry.second.particles.end(), belongs);
+	});
+	if (!groupCount) return {};
+	auto batches = std::make_shared<std::vector<SceneReplayParticleBatch>>();
+	batches->reserve(static_cast<size_t>(groupCount));
+	// liveと同じグループ順・粒子順。Scene所属は素材名に依存しない。
+	for (const auto& [name, group] : particleGroups_) {
+		(void)name;
+		if (group.selectionAuraOnly) continue;
+		const auto count = std::count_if(group.particles.begin(), group.particles.end(), belongs);
+		if (!count) continue;
+		auto& batch = batches->emplace_back();
+		batch.textureKey = group.textureFilePath;
+		batch.vertices = group.replayVertices;
+		batch.uvTransform = group.materialData->uvTransform;
+		batch.alphaCutoff = group.materialData->alphaCutoff;
+		batch.emissiveIntensity = group.materialData->emissiveIntensity;
+		batch.flipU = group.materialData->flipU != 0;
+		batch.flipV = group.materialData->flipV != 0;
+		batch.blend = group.blendMode;
+		batch.cull = group.render.cullMode;
+		batch.depthTest = group.render.depthTest;
+		batch.depthWrite = group.render.depthWrite;
+		batch.particles.reserve(static_cast<size_t>(count));
+		for (const auto& particle : group.particles) {
+			if (!belongs(particle)) continue;
+			const auto radii = group.render.primitiveType == PrimitiveType::kRandomPolygon
+				? particle.polygonRadii : std::array<float, 4>{};
+			auto worldTransform = particle.transform;
+			worldTransform.translate = ParticleWorldPosition(particle);
+			batch.particles.push_back({worldTransform, particle.color, radii,
+				particle.billboardMode == BillboardMode::kBillboard});
+		}
+	}
+	return batches;
+}
+
 void ParticleManager::RefreshCpuParticleInstancesForCamera(Camera* camera) {
 	RefreshCpuParticleInstancesForCamera(camera, WaterDrawFilter{});
 }
@@ -2465,87 +3241,96 @@ uint32_t ParticleManager::RebuildCpuParticleInstances(
 	uint32_t cpuParticleInstanceCount = 0;
 	for (auto& [name, group] : particleGroups_) {
 		(void)name;
-		group.instanceCount = 0;
-		for (const auto& particle : group.particles) {
-			if (group.instanceCount >= kMaxInstanceCount) {
-				break;
-			}
-			if (!ShouldIncludeParticleInWaterPass(particle, filter)) {
-				continue;
-			}
-
-			Matrix4x4 worldMatrix{};
-			if (particle.billboardMode == BillboardMode::kBillboard) {
-				worldMatrix = MakeBillboardMatrix(
-					camera->GetWorldMatrix(),
-					particle.transform.scale,
-					particle.transform.translate,
-					particle.transform.rotate.z
-				);
-			} else {
-				worldMatrix = MakeAffineMatrix(
-					particle.transform.scale,
-					particle.transform.rotate,
-					particle.transform.translate
-				);
-			}
-			Matrix4x4 wvp = Multiply(
-				worldMatrix,
-				camera->GetViewProjectionMatrix()
-			);
-
-			group.instancingData[group.instanceCount].World = worldMatrix;
-			group.instancingData[group.instanceCount].WVP = wvp;
-			group.instancingData[group.instanceCount].color = particle.color;
-
-			++group.instanceCount;
-		}
-		cpuParticleInstanceCount += group.instanceCount;
+		if (group.selectionAuraOnly) continue;
+		cpuParticleInstanceCount += RebuildCpuParticleGroup(group, camera, filter);
 	}
 	return cpuParticleInstanceCount;
 }
 
-void ParticleManager::Draw(bool drawGpuParticles, bool advanceGpuSimulation) {
+uint32_t ParticleManager::RebuildCpuParticleGroup(ParticleGroup& group, Camera* camera,
+	const WaterDrawFilter& filter) {
+	group.instanceCount = 0;
+	for (const auto& particle : group.particles) {
+		if (group.instanceCount >= group.instanceCapacity) {
+			break;
+		}
+		const Vector3 position = ParticleWorldPosition(particle);
+		if (!ShouldIncludeParticleInWaterPass(position, filter)) {
+			continue;
+		}
+
+		Matrix4x4 worldMatrix{};
+		if (particle.billboardMode == BillboardMode::kBillboard) {
+			worldMatrix = MakeBillboardMatrix(
+				camera->GetWorldMatrix(),
+				particle.transform.scale,
+				position,
+				particle.transform.rotate.z
+			);
+		} else {
+			worldMatrix = MakeAffineMatrix(
+				particle.transform.scale,
+				particle.transform.rotate,
+				position
+			);
+		}
+		Matrix4x4 wvp = Multiply(
+			worldMatrix,
+			camera->GetViewProjectionMatrix()
+		);
+
+		group.instancingData[group.instanceCount].World = worldMatrix;
+		group.instancingData[group.instanceCount].WVP = wvp;
+		group.instancingData[group.instanceCount].color = particle.color;
+		group.instancingData[group.instanceCount].polygonRadii = group.render.primitiveType == PrimitiveType::kRandomPolygon
+			? particle.polygonRadii : std::array<float, 4>{};
+
+		++group.instanceCount;
+	}
+	return group.instanceCount;
+}
+
+bool ParticleManager::DrawCpuParticleGroup(const ParticleGroup& group, bool selectionDisplay) {
+	if (!group.instanceCount || !group.vertexCount || !group.vertexBufferView.BufferLocation) return false;
 	auto* commandList = particleCommon_->GetDxCommon()->GetCommandList();
-
-	for (auto& [name, group] : particleGroups_) {
-		if (group.instanceCount == 0) {
-			continue;
-		}
-
-		// ParticleGroupごとにBlendModeを切り替える
-		particleCommon_->SetRenderState(
-			group.blendMode,
-			group.render.cullMode,
-			group.render.depthTest,
-			group.render.depthWrite
-		);
+	if (selectionDisplay) {
+		if (!particleCommon_->SetSelectionAuraDisplayRenderState(group.render.cullMode)) return false;
+	} else {
+		particleCommon_->SetRenderState(group.blendMode, group.render.cullMode, group.render.depthTest, group.render.depthWrite);
 		particleCommon_->SetCommonRenderState();
-		commandList->IASetVertexBuffers(0, 1, &group.vertexBufferView);
+	}
+	commandList->IASetVertexBuffers(0, 1, &group.vertexBufferView);
 
-		// b0 Material
-		commandList->SetGraphicsRootConstantBufferView(
-			0,
-			group.materialResource->GetGPUVirtualAddress()
-		);
+	// b0 Material
+	commandList->SetGraphicsRootConstantBufferView(
+		0,
+		group.materialResource->GetGPUVirtualAddress()
+	);
 
-		// VS t0 StructuredBuffer<TransformationMatrix>
-		if (!srvManager_->SetGraphicsRootDescriptorTable(1, group.instanceSrvIndex)) {
-			continue;
-		}
+	// VS t0 StructuredBuffer<TransformationMatrix>
+	if (!srvManager_->SetGraphicsRootDescriptorTable(1, group.instanceSrvIndex)) {
+		return false;
+	}
 
-		// PS t0 Texture2D
-		if (!srvManager_->SetGraphicsRootDescriptorTable(2, group.textureSrvIndex)) {
-			continue;
-		}
+	// PS t0 Texture2D
+	if (!srvManager_->SetGraphicsRootDescriptorTable(2, group.textureSrvIndex)) {
+		return false;
+	}
 
-		// b1 DirectionalLight
-		commandList->SetGraphicsRootConstantBufferView(
-			3,
-			directionalLightResource_->GetGPUVirtualAddress()
-		);
+	// b1 DirectionalLight
+	commandList->SetGraphicsRootConstantBufferView(
+		3,
+		directionalLightResource_->GetGPUVirtualAddress()
+	);
 
-		commandList->DrawInstanced(group.vertexCount, group.instanceCount, 0, 0);
+	commandList->DrawInstanced(group.vertexCount, group.instanceCount, 0, 0);
+	return true;
+}
+
+void ParticleManager::Draw(bool drawGpuParticles, bool advanceGpuSimulation) {
+	for (const auto& [name, group] : particleGroups_) {
+		(void)name;
+		if (!group.selectionAuraOnly) DrawCpuParticleGroup(group);
 	}
 
 	if (gpuParticleEnabled_ && drawGpuParticles) {

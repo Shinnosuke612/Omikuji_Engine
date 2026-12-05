@@ -88,7 +88,7 @@ public:
 	// 同じresolver/flags/DXCを使う準備用入口。警告も失敗とし、失敗時outは不変。
 	// diagnosticは今回の結果へ置換する。GPU使用中のDrawから呼ばない。
 	bool TryCompileShader(const std::wstring& filePath, const wchar_t* profile,
-		Microsoft::WRL::ComPtr<IDxcBlob>& out, std::string& diagnostic);
+		Microsoft::WRL::ComPtr<IDxcBlob>& out, std::string& diagnostic, const wchar_t* entryPoint = L"main");
 
 	Microsoft::WRL::ComPtr <ID3D12Resource> CreateBufferResource(size_t sizeInBytes);
     // Replay準備用。失敗時out不変、assert/Map/command送信なし。

@@ -327,7 +327,11 @@ bool StarFieldGenerator::GenerateAndSave(
 	}
 
 	setProgress(0.96f, 4);
-	const std::filesystem::path target = EditableResourcePath::Resolve(requestedPath);
+	const auto target = EditableResourcePath::ResolveForSave(requestedPath);
+	if (target.empty()) {
+		status_ = "Project resource save location is unavailable.";
+		return false;
+	}
 	std::error_code error;
 	std::filesystem::create_directories(target.parent_path(), error);
 	if (error) {
@@ -371,7 +375,7 @@ bool StarFieldGenerator::GenerateAndSave(
 	}
 
 	status_ = "Saved BC6H: " + StringUtility::ToUtf8(
-		EditableResourcePath::ToProjectRelative(target)
+		EditableResourcePath::ToProjectRelative(EditableResourcePath::Resolve(requestedPath))
 	);
 	setProgress(1.0f, 5);
 	return true;

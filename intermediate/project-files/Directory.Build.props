@@ -1,0 +1,8 @@
+<Project>
+  <!-- Editor起動を共有設定に置き、個人用の .vcxproj.user がなくても同じ素材を使用する。 -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'WeaponHunter' and ('$(Configuration)' == 'Development' or '$(Configuration)' == 'Debug')">
+    <LocalDebuggerCommandArguments>--project-resources</LocalDebuggerCommandArguments>
+    <LocalDebuggerWorkingDirectory>$(MSBuildThisFileDirectory)..\..\project</LocalDebuggerWorkingDirectory>
+    <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
+  </PropertyGroup>
+</Project>

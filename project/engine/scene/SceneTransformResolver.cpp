@@ -51,11 +51,8 @@ namespace {
 		const SceneEntity& entity,
 		std::unordered_set<uint64_t>& visited
 	) {
-		const Matrix4x4 local = MakeAffineMatrix(
-			entity.transform.scale,
-			entity.transform.rotate,
-			entity.transform.translate
-		);
+		const auto pose = SceneTransformResolver::ResolveVisualLocalTransform(document, entity);
+		const Matrix4x4 local = MakeAffineMatrix(pose.scale, pose.rotate, pose.translate);
 		if (entity.parentId == 0 || !visited.insert(entity.id).second) {
 			return local;
 		}
@@ -72,6 +69,20 @@ namespace {
 }
 
 namespace SceneTransformResolver {
+	QuaternionTransform ResolveVisualLocalTransform(const SceneDocument& document, const SceneEntity& entity) {
+		const auto& reference = document.GetVisualReference();
+		if (!reference || reference->shotRootId != entity.id || !document.GetResolvedVisualBackground()) {
+			return entity.transform;
+		}
+		// 剣とカメラの距離は制作単位のまま保つ。壁の非一様scaleは面上の位置にだけ影響する。
+		const auto& frame = document.GetVisualSurfaceFrame();
+		const Vector3 unit{1.0f, 1.0f, 1.0f};
+		const auto pose = Multiply(MakeAffineMatrix(unit, entity.transform.rotate, entity.transform.translate),
+			MakeAffineMatrix(unit, frame.rotate, frame.translate));
+		return {entity.transform.scale, MakeQuaternionFromRotationMatrix(pose),
+			{pose.m[3][0], pose.m[3][1], pose.m[3][2]}};
+	}
+
 	Transform ResolveScene2DTransform(
 		const SceneDocument& document,
 		const SceneEntity& entity

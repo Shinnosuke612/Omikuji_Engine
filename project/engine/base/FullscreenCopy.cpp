@@ -62,6 +62,7 @@ void FullscreenCopy::Draw(
 	OutputFormat outputFormat
 ) {
 	assert(dxCommon_);
+	if (effect == Effect::kPremultipliedOverlay && (outputFormat != OutputFormat::kDisplay || !HasPremultipliedOverlay())) return;
 	assert(drawIndex_ < kMaxDrawsPerFrame);
 
 	const uint32_t parameterIndex = drawIndex_++;
@@ -78,6 +79,9 @@ void FullscreenCopy::Draw(
 		} else {
 			pipelineState = copySceneHdrPipelineState_.Get();
 		}
+	}
+	else if (effect == Effect::kPremultipliedOverlay) {
+		pipelineState = premultipliedOverlayPipelineState_.Get();
 	}
 	else if (effect == Effect::kGrayscale) {
 		pipelineState = grayscalePipelineState_.Get();
@@ -345,6 +349,20 @@ void FullscreenCopy::CreatePipelineState() {
 		IID_PPV_ARGS(&copyPipelineState_)
 	);
 	assert(SUCCEEDED(result));
+
+	// 透明HDRに通常αで描いた色はRGBがα乗算済み。合成時に二度掛けしない。
+	auto overlayDesc = pipelineDesc;
+	auto& overlay = overlayDesc.BlendState.RenderTarget[0];
+	overlay.BlendEnable = TRUE;
+	overlay.SrcBlend = D3D12_BLEND_ONE;
+	overlay.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+	overlay.BlendOp = D3D12_BLEND_OP_ADD;
+	overlay.SrcBlendAlpha = D3D12_BLEND_ONE;
+	overlay.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+	overlay.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+	// 未準備時は呼出元が従来の2Dカードへフォールバックできる。
+	if (FAILED(dxCommon_->GetDevice()->CreateGraphicsPipelineState(&overlayDesc,
+		IID_PPV_ARGS(&premultipliedOverlayPipelineState_)))) premultipliedOverlayPipelineState_.Reset();
 
 	pipelineDesc.PS = {
 		grayscalePixelShader->GetBufferPointer(),

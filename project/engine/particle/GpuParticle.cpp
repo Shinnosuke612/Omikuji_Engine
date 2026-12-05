@@ -21,11 +21,13 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
 
 #if defined(_DEBUG) || defined(DEVELOPMENT)
+#include "../base/ImGuiManager.h"
 #include <imgui.h>
 #endif
 
@@ -74,6 +76,10 @@ float SanitizeScale(float value, float fallback) {
 		return value;
 	}
 	return fallback;
+}
+
+float SanitizeDepthToWidthRatio(float ratio) {
+	return std::isfinite(ratio) && ratio >= 0.0f ? ratio : 1.0f;
 }
 
 std::string FormatHRESULT(HRESULT hr) {
@@ -186,7 +192,7 @@ Microsoft::WRL::ComPtr<ID3D12Resource> CreateUavBufferResource(
 		nullptr,
 		IID_PPV_ARGS(&resource)
 	);
-	assert(SUCCEEDED(hr));
+	if (FAILED(hr)) return {};
 	return resource;
 }
 
@@ -316,6 +322,15 @@ bool GpuParticle::Initialize(
 	SrvManager* srvManager,
 	const std::string& textureFilePath
 ) {
+	return InitializeResources(particleCommon, srvManager, textureFilePath, true);
+}
+
+bool GpuParticle::InitializeResources(
+	ParticleCommon* particleCommon,
+	SrvManager* srvManager,
+	const std::string& textureFilePath,
+	bool loadDefaultConfig
+) {
 	assert(particleCommon);
 	assert(srvManager);
 	if (!particleCommon || !srvManager || IsInitialized()) {
@@ -326,7 +341,7 @@ bool GpuParticle::Initialize(
 	srvManager_ = srvManager;
 	dxCommon_ = particleCommon_->GetDxCommon();
 	config_.textureFilePath = textureFilePath;
-	config_.filePath = "resources/particles/gpu_particle.json";
+	if (loadDefaultConfig) config_.filePath = "resources/particles/gpu_particle.json";
 	textureFilePath_ = textureFilePath;
 
 	const bool loaded = ApplyTexture(textureFilePath_);
@@ -339,10 +354,14 @@ bool GpuParticle::Initialize(
 		Reset();
 		return false;
 	}
-	CreateConstantBuffers();
-	CreateRootSignatures();
+	if (!CreateConstantBuffers() || !CreateRootSignatures()) {
+		// まだlistへの記録はない。Resetがindexを無効化する前に枠を返す。
+		ReleaseOwnedDescriptors();
+		Reset();
+		return false;
+	}
 	CreatePipelineStates();
-	if (!LoadConfig(config_.filePath)) {
+	if (!loadDefaultConfig || !LoadConfig(config_.filePath)) {
 		ApplyConfigToGpu();
 	}
 	CopyStringsToBuffers();
@@ -351,7 +370,20 @@ bool GpuParticle::Initialize(
 	return true;
 }
 
+void GpuParticle::ReleaseOwnedDescriptors() noexcept {
+	if (!srvManager_) return;
+	for (auto* index : { &particleSrvIndex_, &particleUavIndex_, &freeListIndexUavIndex_, &freeListUavIndex_ }) {
+		if (*index != SrvManager::kInvalidIndex) {
+			srvManager_->Free(*index);
+			*index = SrvManager::kInvalidIndex;
+		}
+	}
+}
+
 void GpuParticle::Reset() {
+	componentBirthIds_.Reset();
+	componentBirthIdsState_ = D3D12_RESOURCE_STATE_COMMON;
+	componentBirthId_ = 0;
 	particleResource_.Reset();
 	freeListIndexResource_.Reset();
 	freeListResource_.Reset();
@@ -521,9 +553,15 @@ bool GpuParticle::IsInitialized() const {
 		srvManager_->IsAllocated(freeListUavIndex_);
 }
 
-void GpuParticle::CreateConstantBuffers() {
-	materialResource_ = dxCommon_->CreateBufferResource(sizeof(Material));
-	materialResource_->Map(0, nullptr, reinterpret_cast<void**>(&materialData_));
+bool GpuParticle::CreateConstantBuffers() {
+	const auto createMapped = [this](auto*& data, Microsoft::WRL::ComPtr<ID3D12Resource>& resource) {
+		return dxCommon_->TryCreateBufferResource(sizeof(*data), resource) &&
+			SUCCEEDED(resource->Map(0, nullptr, reinterpret_cast<void**>(&data))) && data != nullptr;
+	};
+	if (!createMapped(materialData_, materialResource_) || !createMapped(directionalLightData_, directionalLightResource_) ||
+		!createMapped(perViewData_, perViewResource_) || !createMapped(emitterData_, emitterResource_) ||
+		!createMapped(perFrameData_, perFrameResource_) || !createMapped(behaviorData_, behaviorResource_)) return false;
+
 	materialData_->color = { 1.0f, 1.0f, 1.0f, 1.0f };
 	materialData_->enableLighting = false;
 	materialData_->alphaCutoff = 0.0f;
@@ -532,35 +570,21 @@ void GpuParticle::CreateConstantBuffers() {
 	materialData_->uvTransform = MakeIdentity4x4();
 	materialData_->emissiveIntensity = 1.0f;
 
-	directionalLightResource_ =
-		dxCommon_->CreateBufferResource(sizeof(DirectionalLight));
-	directionalLightResource_->Map(
-		0,
-		nullptr,
-		reinterpret_cast<void**>(&directionalLightData_)
-	);
 	directionalLightData_->color = { 1.0f, 1.0f, 1.0f, 1.0f };
 	directionalLightData_->direction = { 0.0f, -1.0f, 0.0f };
 	directionalLightData_->intensity = 1.0f;
 
-	perViewResource_ = dxCommon_->CreateBufferResource(sizeof(PerView));
-	perViewResource_->Map(0, nullptr, reinterpret_cast<void**>(&perViewData_));
 	std::memset(perViewData_, 0, sizeof(PerView));
 
-	emitterResource_ = dxCommon_->CreateBufferResource(sizeof(EmitterSphere));
-	emitterResource_->Map(0, nullptr, reinterpret_cast<void**>(&emitterData_));
 	*emitterData_ = config_.emitter;
 
-	perFrameResource_ = dxCommon_->CreateBufferResource(sizeof(PerFrame));
-	perFrameResource_->Map(0, nullptr, reinterpret_cast<void**>(&perFrameData_));
 	perFrameData_->time = 0.0f;
 	perFrameData_->deltaTime = deltaTime_;
 	perFrameData_->padding[0] = 0.0f;
 	perFrameData_->padding[1] = 0.0f;
 
-	behaviorResource_ = dxCommon_->CreateBufferResource(sizeof(BehaviorForGPU));
-	behaviorResource_->Map(0, nullptr, reinterpret_cast<void**>(&behaviorData_));
 	ApplyConfigToGpu();
+	return true;
 }
 
 void GpuParticle::ApplyConfigToGpu() {
@@ -587,17 +611,18 @@ void GpuParticle::ApplyConfigToGpu() {
 			behavior.velocityMax,
 			behavior.rotationSpeedMax
 		};
+		// Emit shaderと共有する既存のwを使い、定数バッファの配置を保つ。
 		behaviorData_->startScaleMin = {
 			behavior.startScaleMin.x,
 			behavior.startScaleMin.y,
 			behavior.startScaleMin.z,
-			0.0f
+			behavior.lockXZRatio ? 1.0f : 0.0f
 		};
 		behaviorData_->startScaleMax = {
 			behavior.startScaleMax.x,
 			behavior.startScaleMax.y,
 			behavior.startScaleMax.z,
-			0.0f
+			SanitizeDepthToWidthRatio(behavior.depthToWidthRatio)
 		};
 		behaviorData_->endScaleMin = {
 			behavior.endScaleMin.x,
@@ -644,7 +669,7 @@ void GpuParticle::ApplyConfigToGpu() {
 		behaviorData_->rotationFlags = {
 			behavior.alignToVelocity ? 1.0f : 0.0f,
 			static_cast<float>(behavior.alignAxis),
-			0.0f,
+			behavior.interpolateColorRange ? 1.0f : 0.0f, // Emit CSの色抽選。既存定数バッファの空き成分。
 			0.0f
 		};
 		behaviorData_->colorMin = behavior.colorMin;
@@ -724,13 +749,48 @@ bool GpuParticle::ApplyTexture(const std::string& textureFilePath) {
 }
 
 void GpuParticle::ApplyEffectDesc(const ParticleEffectDesc& effect) {
+	ApplyEffectDesc(effect, true);
+}
+
+bool GpuParticle::InitializeComponent(ParticleCommon* common, SrvManager* srv, const ParticleEffectDesc& effect) {
+	if (effect.simulationType != ParticleSimulationType::kGPU ||
+		!InitializeResources(common, srv, effect.textureFilePath, false)) return false;
+	ApplyEffectDesc(effect, false);
+	const auto& behavior = config_.behavior;
+	if (behavior.movementMode == 0 && behavior.lifeTimeMin == behavior.lifeTimeMax &&
+		!behavior.pointFieldEnabled && behavior.swayAmplitude == 0.0f) {
+		componentBirthIds_ = CreateUavBufferResource(dxCommon_->GetDevice(), sizeof(uint32_t) * kMaxParticles);
+	}
+	const auto blend = static_cast<size_t>(config_.blendMode);
+	return graphicsRootSignature_ && blend < _countof(graphicsPipelineStates_) && graphicsPipelineStates_[blend] &&
+		initializeRootSignature_ && initializePipelineState_ && emitRootSignature_ && emitPipelineState_ && updatePipelineState_;
+}
+
+bool GpuParticle::PrepareComponentStep(float delta, const Vector3& center, uint32_t count, uint32_t birthId) {
+	if (!IsInitialized() || !emitterData_ || !perFrameData_ || config_.autoEmit ||
+		!std::isfinite(delta) || delta <= 0.0f ||
+		(count > 0 && (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z)))) return false;
+
+	// 位置と個数だけを書き換え、free-listと既出粒の状態は引き継ぐ。
+	if (count > 0) emitterData_->translate = center;
+	emitterData_->count = (std::min)(count, kMaxParticles);
+	emitterData_->emit &= ~kEmitFlagEmitParticles;
+	if (count > 0) emitterData_->emit |= kEmitFlagEmitParticles;
+	componentBirthId_ = componentBirthIds_ ? birthId : 0;
+	deltaTime_ = delta;
+	Update();
+	return true;
+}
+
+void GpuParticle::ApplyEffectDesc(const ParticleEffectDesc& effect, bool allowAutoEmit) {
 	const std::string currentConfigPath = config_.filePath;
 	config_ = Config{};
 	config_.filePath = currentConfigPath;
 	config_.textureFilePath = effect.textureFilePath;
-	ApplyTexture(effect.textureFilePath);
+	// Component素材のテクスチャはInitializeResourcesで準備済み。
+	if (allowAutoEmit) ApplyTexture(effect.textureFilePath);
 	config_.blendMode = effect.blendMode;
-	config_.autoEmit = effect.emitter.isActive;
+	config_.autoEmit = allowAutoEmit && effect.emitter.isActive;
 	config_.useBillboard =
 		effect.behavior.render.billboardMode == ParticleManager::BillboardMode::kBillboard;
 	config_.forceVisible = false;
@@ -763,6 +823,8 @@ void GpuParticle::ApplyEffectDesc(const ParticleEffectDesc& effect) {
 	behavior.startScaleMin = effect.behavior.scale.startScaleMin;
 	behavior.startScaleMax = effect.behavior.scale.startScaleMax;
 	behavior.enableScaleOverLife = effect.behavior.scale.enableScaleOverLife;
+	behavior.lockXZRatio = effect.behavior.scale.lockXZRatio;
+	behavior.depthToWidthRatio = SanitizeDepthToWidthRatio(effect.behavior.scale.depthToWidthRatio);
 	behavior.endScaleMin = effect.behavior.scale.endScaleMin;
 	behavior.endScaleMax = effect.behavior.scale.endScaleMax;
 	behavior.scaleMin =
@@ -861,6 +923,7 @@ void GpuParticle::ApplyEffectDesc(const ParticleEffectDesc& effect) {
 	behavior.colorMode =
 		effect.behavior.color.mode == ParticleManager::ColorChangeMode::kOverLife ? 1u : 0u;
 	behavior.colorMin = effect.behavior.color.startColorMin;
+	behavior.interpolateColorRange = effect.behavior.color.interpolateRange;
 	behavior.colorMax = effect.behavior.color.startColorMax;
 	behavior.endColorMin = effect.behavior.color.endColorMin;
 	behavior.endColorMax = effect.behavior.color.endColorMax;
@@ -953,6 +1016,10 @@ bool GpuParticle::SaveConfig(const std::string& filePath) const {
 			 << behavior.startScaleMax.y << "," << behavior.startScaleMax.z << "\n";
 		output << "behavior.enableScaleOverLife,"
 			 << (behavior.enableScaleOverLife ? 1 : 0) << "\n";
+		output << "behavior.lockXZRatio," << (behavior.lockXZRatio ? 1 : 0) << "\n";
+		output << "behavior.depthToWidthRatio," << std::defaultfloat
+			 << std::setprecision(std::numeric_limits<float>::max_digits10) << behavior.depthToWidthRatio
+			 << "\n" << std::fixed << std::setprecision(6);
 		output << "behavior.endScaleMin," << behavior.endScaleMin.x << ","
 			 << behavior.endScaleMin.y << "," << behavior.endScaleMin.z << "\n";
 		output << "behavior.endScaleMax," << behavior.endScaleMax.x << ","
@@ -978,6 +1045,7 @@ bool GpuParticle::SaveConfig(const std::string& filePath) const {
 		output << "behavior.enableLifeFade," << (behavior.enableLifeFade ? 1 : 0) << "\n";
 		output << "behavior.fadeOutStartRatio," << behavior.fadeOutStartRatio << "\n";
 		output << "behavior.colorMode," << behavior.colorMode << "\n";
+		output << "behavior.interpolateColorRange," << (behavior.interpolateColorRange ? 1 : 0) << "\n";
 		output << "behavior.colorMin," << behavior.colorMin.x << ","
 			 << behavior.colorMin.y << "," << behavior.colorMin.z << ","
 			 << behavior.colorMin.w << "\n";
@@ -1015,6 +1083,8 @@ bool GpuParticle::SaveConfig(const std::string& filePath) const {
 		{ "startScaleMin", ToJson(behavior.startScaleMin) },
 		{ "startScaleMax", ToJson(behavior.startScaleMax) },
 		{ "enableScaleOverLife", behavior.enableScaleOverLife },
+		{ "lockXZRatio", behavior.lockXZRatio },
+		{ "depthToWidthRatio", behavior.depthToWidthRatio },
 		{ "endScaleMin", ToJson(behavior.endScaleMin) },
 		{ "endScaleMax", ToJson(behavior.endScaleMax) },
 		{ "velocity", json::array({ behavior.velocityMin, behavior.velocityMax }) },
@@ -1066,6 +1136,7 @@ bool GpuParticle::SaveConfig(const std::string& filePath) const {
 		{ "enableLifeFade", behavior.enableLifeFade },
 		{ "fadeOutStartRatio", behavior.fadeOutStartRatio },
 		{ "colorMode", behavior.colorMode },
+		{ "interpolateColorRange", behavior.interpolateColorRange },
 		{ "colorMin", ToJson(behavior.colorMin) },
 		{ "colorMax", ToJson(behavior.colorMax) },
 		{ "endColorMin", ToJson(behavior.endColorMin) },
@@ -1101,6 +1172,10 @@ bool GpuParticle::LoadConfig(const std::string& filePath) {
 	std::istringstream file(configText);
 
 	Config loaded = config_;
+	// これらの省略は旧形式の既定を表し、直前に開いた設定から引き継がない。
+	loaded.behavior.interpolateColorRange = false;
+	loaded.behavior.lockXZRatio = false;
+	loaded.behavior.depthToWidthRatio = 1.0f;
 	loaded.filePath = filePath;
 
 	try {
@@ -1153,6 +1228,10 @@ bool GpuParticle::LoadConfig(const std::string& filePath) {
 				ReadCsvVector3(table, "behavior.startScaleMax", loaded.behavior.startScaleMax);
 			loaded.behavior.enableScaleOverLife =
 				ReadCsvUint(table, "behavior.enableScaleOverLife", loaded.behavior.enableScaleOverLife ? 1u : 0u) != 0;
+			loaded.behavior.lockXZRatio = ReadCsvUint(table,
+				table.contains("behavior.lockXZRatio") ? "behavior.lockXZRatio" : "behavior.lockXYRatio", 0u) != 0;
+			loaded.behavior.depthToWidthRatio = ReadCsvFloat(table,
+				table.contains("behavior.depthToWidthRatio") ? "behavior.depthToWidthRatio" : "behavior.heightToWidthRatio", 0, 1.0f);
 			loaded.behavior.endScaleMin =
 				ReadCsvVector3(table, "behavior.endScaleMin", loaded.behavior.endScaleMin);
 			loaded.behavior.endScaleMax =
@@ -1261,6 +1340,7 @@ bool GpuParticle::LoadConfig(const std::string& filePath) {
 				ReadCsvFloat(table, "behavior.fadeOutStartRatio", 0, loaded.behavior.fadeOutStartRatio);
 			loaded.behavior.colorMode =
 				ReadCsvUint(table, "behavior.colorMode", loaded.behavior.colorMode);
+			loaded.behavior.interpolateColorRange = ReadCsvUint(table, "behavior.interpolateColorRange", 0u) != 0;
 			loaded.behavior.colorMin =
 				ReadCsvVector4(table, "behavior.colorMin", loaded.behavior.colorMin);
 			loaded.behavior.colorMax =
@@ -1323,6 +1403,9 @@ bool GpuParticle::LoadConfig(const std::string& filePath) {
 				}
 				loaded.behavior.enableScaleOverLife =
 					behavior.value("enableScaleOverLife", loaded.behavior.enableScaleOverLife);
+				loaded.behavior.lockXZRatio = behavior.value(behavior.contains("lockXZRatio") ? "lockXZRatio" : "lockXYRatio", false);
+				loaded.behavior.depthToWidthRatio = behavior.value(
+					behavior.contains("depthToWidthRatio") ? "depthToWidthRatio" : "heightToWidthRatio", 1.0f);
 				if (behavior.contains("endScaleMin")) {
 					loaded.behavior.endScaleMin =
 						ReadVector3(behavior.at("endScaleMin"), loaded.behavior.endScaleMin);
@@ -1445,6 +1528,7 @@ bool GpuParticle::LoadConfig(const std::string& filePath) {
 					behavior.value("fadeOutStartRatio", loaded.behavior.fadeOutStartRatio);
 				loaded.behavior.colorMode =
 					behavior.value("colorMode", loaded.behavior.colorMode);
+				loaded.behavior.interpolateColorRange = behavior.value("interpolateColorRange", false);
 				if (behavior.contains("colorMin")) {
 					loaded.behavior.colorMin =
 						ReadVector4(behavior.at("colorMin"), loaded.behavior.colorMin);
@@ -1476,6 +1560,7 @@ bool GpuParticle::LoadConfig(const std::string& filePath) {
 		(std::max)(loaded.behavior.lifeTimeMin, loaded.behavior.lifeTimeMax);
 	loaded.behavior.scaleMax =
 		(std::max)(loaded.behavior.scaleMin, loaded.behavior.scaleMax);
+	loaded.behavior.depthToWidthRatio = SanitizeDepthToWidthRatio(loaded.behavior.depthToWidthRatio);
 	loaded.behavior.velocityMax =
 		(std::max)(loaded.behavior.velocityMin, loaded.behavior.velocityMax);
 	loaded.behavior.fadeOutStartRatio =
@@ -1533,6 +1618,9 @@ void GpuParticle::DrawImGui(const char* windowTitle) {
 	}
 
 	bool dirty = false;
+	const auto* editor = ImGuiManager::GetInstance();
+	const auto language = editor ? editor->GetEditorLanguage() : EditorLanguage::English;
+	const auto text = [language](const char* ja, const char* en) { return SelectEditorText(language, ja, en); };
 	ImGui::InputText("Config Path", configPathBuffer_, sizeof(configPathBuffer_));
 	if (ImGui::Button("Save")) {
 		config_.filePath = configPathBuffer_;
@@ -1740,43 +1828,48 @@ void GpuParticle::DrawImGui(const char* windowTitle) {
 			dirty = true;
 		}
 
-		float scale[2] = { behavior.scaleMin, behavior.scaleMax };
-		if (ImGui::DragFloat2("Scale", scale, 0.001f, 0.0f, 100.0f)) {
-			behavior.scaleMin = scale[0];
-			behavior.scaleMax = (std::max)(scale[0], scale[1]);
-			behavior.startScaleMin = { behavior.scaleMin, behavior.scaleMin, 1.0f };
-			behavior.startScaleMax = { behavior.scaleMax, behavior.scaleMax, 1.0f };
-			dirty = true;
+		dirty |= ImGui::Checkbox(text("XZ比率を固定###LockXZRatio", "Lock XZ Ratio###LockXZRatio"), &behavior.lockXZRatio);
+		if (behavior.lockXZRatio) {
+			float ratio = behavior.depthToWidthRatio;
+			const char* rejected = text("XZ比率を設定できません###GpuParticleRatioRejected", "Cannot Set XZ Ratio###GpuParticleRatioRejected");
+			if (ImGui::InputFloat(text("奥行き／幅 (Z/X)###DepthToWidth", "Depth / Width (Z/X)###DepthToWidth"),
+				&ratio, 0.0f, 0.0f, "%.6g", ImGuiInputTextFlags_EnterReturnsTrue)) {
+				if (std::isfinite(ratio) && ratio >= 0.0f) {
+					behavior.depthToWidthRatio = ratio;
+					dirty = true;
+				} else {
+					ImGui::OpenPopup(rejected);
+				}
+			}
+			if (ImGui::BeginPopupModal(rejected, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+				ImGui::TextUnformatted(text("0以上の有限の数値を入力してください。", "Enter a finite number greater than or equal to zero."));
+				if (ImGui::Button(text("閉じる", "Close"))) ImGui::CloseCurrentPopup();
+				ImGui::EndPopup();
+			}
+		} else {
+			float scale[2] = { behavior.scaleMin, behavior.scaleMax };
+			if (ImGui::DragFloat2(text("サイズ###Scale", "Scale###Scale"), scale, 0.001f, 0.0f, 100.0f)) {
+				behavior.scaleMin = scale[0];
+				behavior.scaleMax = (std::max)(scale[0], scale[1]);
+				behavior.startScaleMin = { behavior.scaleMin, behavior.scaleMin, 1.0f };
+				behavior.startScaleMax = { behavior.scaleMax, behavior.scaleMax, 1.0f };
+				dirty = true;
+			}
 		}
-		dirty |= ImGui::DragFloat3(
-			"Start Scale Min",
-			&behavior.startScaleMin.x,
-			0.001f,
-			0.0f,
-			100.0f
-		);
-		dirty |= ImGui::DragFloat3(
-			"Start Scale Max",
-			&behavior.startScaleMax.x,
-			0.001f,
-			0.0f,
-			100.0f
-		);
-		dirty |= ImGui::Checkbox("Scale Over Life", &behavior.enableScaleOverLife);
-		dirty |= ImGui::DragFloat3(
-			"End Scale Min",
-			&behavior.endScaleMin.x,
-			0.001f,
-			0.0f,
-			100.0f
-		);
-		dirty |= ImGui::DragFloat3(
-			"End Scale Max",
-			&behavior.endScaleMax.x,
-			0.001f,
-			0.0f,
-			100.0f
-		);
+		const auto drawScale = [&](const char* label, Vector3& value) {
+			if (!behavior.lockXZRatio) return ImGui::DragFloat3(label, &value.x, 0.001f, 0.0f, 100.0f);
+			ImGui::PushID(label);
+			ImGui::TextUnformatted(label);
+			bool changed = ImGui::DragFloat(text("幅 (X)###Width", "Width (X)###Width"), &value.x, 0.001f, 0.0f, 100.0f);
+			changed |= ImGui::DragFloat(text("高さ (Y)###Height", "Height (Y)###Height"), &value.y, 0.001f, 0.0f, 100.0f);
+			ImGui::PopID();
+			return changed;
+		};
+		dirty |= drawScale(text("開始サイズの最小", "Start Scale Min"), behavior.startScaleMin);
+		dirty |= drawScale(text("開始サイズの最大", "Start Scale Max"), behavior.startScaleMax);
+		dirty |= ImGui::Checkbox(text("寿命に応じて拡縮###ScaleOverLife", "Scale Over Life###ScaleOverLife"), &behavior.enableScaleOverLife);
+		dirty |= drawScale(text("終了サイズの最小", "End Scale Min"), behavior.endScaleMin);
+		dirty |= drawScale(text("終了サイズの最大", "End Scale Max"), behavior.endScaleMax);
 
 		const char* movementModeItems[] = { "Linear", "Vortex Inward" };
 		int movementMode = static_cast<int>(behavior.movementMode);
@@ -2073,7 +2166,7 @@ void GpuParticle::DrawImGui(const char* windowTitle) {
 #endif
 }
 
-void GpuParticle::CreateRootSignatures() {
+bool GpuParticle::CreateRootSignatures() {
 	HRESULT hr = S_OK;
 
 	{
@@ -2125,8 +2218,8 @@ void GpuParticle::CreateRootSignatures() {
 		rootSignatureDesc.pStaticSamplers = &sampler;
 		rootSignatureDesc.NumStaticSamplers = 1;
 
-		ID3DBlob* signatureBlob = nullptr;
-		ID3DBlob* errorBlob = nullptr;
+		Microsoft::WRL::ComPtr<ID3DBlob> signatureBlob;
+		Microsoft::WRL::ComPtr<ID3DBlob> errorBlob;
 		hr = D3D12SerializeRootSignature(
 			&rootSignatureDesc,
 			D3D_ROOT_SIGNATURE_VERSION_1,
@@ -2137,7 +2230,7 @@ void GpuParticle::CreateRootSignatures() {
 			if (errorBlob) {
 				Logger::Log(reinterpret_cast<char*>(errorBlob->GetBufferPointer()));
 			}
-			assert(false);
+			return false;
 		}
 
 		hr = dxCommon_->GetDevice()->CreateRootSignature(
@@ -2146,7 +2239,7 @@ void GpuParticle::CreateRootSignatures() {
 			signatureBlob->GetBufferSize(),
 			IID_PPV_ARGS(&graphicsRootSignature_)
 		);
-		assert(SUCCEEDED(hr));
+		if (FAILED(hr)) return false;
 	}
 
 	{
@@ -2186,8 +2279,8 @@ void GpuParticle::CreateRootSignatures() {
 		rootSignatureDesc.pParameters = rootParameters;
 		rootSignatureDesc.NumParameters = _countof(rootParameters);
 
-		ID3DBlob* signatureBlob = nullptr;
-		ID3DBlob* errorBlob = nullptr;
+		Microsoft::WRL::ComPtr<ID3DBlob> signatureBlob;
+		Microsoft::WRL::ComPtr<ID3DBlob> errorBlob;
 		hr = D3D12SerializeRootSignature(
 			&rootSignatureDesc,
 			D3D_ROOT_SIGNATURE_VERSION_1,
@@ -2198,7 +2291,7 @@ void GpuParticle::CreateRootSignatures() {
 			if (errorBlob) {
 				Logger::Log(reinterpret_cast<char*>(errorBlob->GetBufferPointer()));
 			}
-			assert(false);
+			return false;
 		}
 
 		hr = dxCommon_->GetDevice()->CreateRootSignature(
@@ -2207,7 +2300,7 @@ void GpuParticle::CreateRootSignatures() {
 			signatureBlob->GetBufferSize(),
 			IID_PPV_ARGS(&initializeRootSignature_)
 		);
-		assert(SUCCEEDED(hr));
+		if (FAILED(hr)) return false;
 	}
 
 	{
@@ -2220,7 +2313,7 @@ void GpuParticle::CreateRootSignatures() {
 				D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 		}
 
-		D3D12_ROOT_PARAMETER rootParameters[7]{};
+		D3D12_ROOT_PARAMETER rootParameters[8]{};
 		rootParameters[0].ParameterType =
 			D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 		rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -2255,14 +2348,17 @@ void GpuParticle::CreateRootSignatures() {
 		rootParameters[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 		rootParameters[6].Constants.ShaderRegister = 3;
 		rootParameters[6].Constants.Num32BitValues = 4;
+		rootParameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		rootParameters[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		rootParameters[7].Descriptor.ShaderRegister = 3;
 
 		D3D12_ROOT_SIGNATURE_DESC rootSignatureDesc{};
 		rootSignatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 		rootSignatureDesc.pParameters = rootParameters;
 		rootSignatureDesc.NumParameters = _countof(rootParameters);
 
-		ID3DBlob* signatureBlob = nullptr;
-		ID3DBlob* errorBlob = nullptr;
+		Microsoft::WRL::ComPtr<ID3DBlob> signatureBlob;
+		Microsoft::WRL::ComPtr<ID3DBlob> errorBlob;
 		hr = D3D12SerializeRootSignature(
 			&rootSignatureDesc,
 			D3D_ROOT_SIGNATURE_VERSION_1,
@@ -2273,7 +2369,7 @@ void GpuParticle::CreateRootSignatures() {
 			if (errorBlob) {
 				Logger::Log(reinterpret_cast<char*>(errorBlob->GetBufferPointer()));
 			}
-			assert(false);
+			return false;
 		}
 
 		hr = dxCommon_->GetDevice()->CreateRootSignature(
@@ -2282,8 +2378,9 @@ void GpuParticle::CreateRootSignatures() {
 			signatureBlob->GetBufferSize(),
 			IID_PPV_ARGS(&emitRootSignature_)
 		);
-		assert(SUCCEEDED(hr));
+		if (FAILED(hr)) return false;
 	}
+	return true;
 }
 
 void GpuParticle::CreatePipelineStates() {
@@ -2561,9 +2658,9 @@ void GpuParticle::InitializeParticlesOnGPU() {
 	needsInitialize_ = false;
 }
 
-void GpuParticle::EmitParticlesOnGPU() {
+bool GpuParticle::EmitParticlesOnGPU() {
 	if (!emitterData_ || (emitterData_->emit & kEmitFlagEmitParticles) == 0) {
-		return;
+		return false;
 	}
 	if (
 		!dxCommon_ ||
@@ -2584,7 +2681,7 @@ void GpuParticle::EmitParticlesOnGPU() {
 			);
 			loggedEmitUnavailable = true;
 		}
-		return;
+		return false;
 	}
 
 	auto* commandList = dxCommon_->GetCommandList();
@@ -2600,7 +2697,7 @@ void GpuParticle::EmitParticlesOnGPU() {
 		srvManager_->SetComputeRootDescriptorTable(1, freeListIndexUavIndex_) &&
 		srvManager_->SetComputeRootDescriptorTable(2, freeListUavIndex_);
 	if (!descriptorsBound) {
-		return;
+		return false;
 	}
 	commandList->SetComputeRootConstantBufferView(
 		3,
@@ -2616,7 +2713,7 @@ void GpuParticle::EmitParticlesOnGPU() {
 	);
 	const uint32_t dispatchConstants[4] = {
 		emitterData_->emit,
-		0u,
+		componentBirthId_,
 		0u,
 		0u
 	};
@@ -2626,7 +2723,23 @@ void GpuParticle::EmitParticlesOnGPU() {
 		dispatchConstants,
 		0
 	);
+	// 旧GPU実体はu3へアクセスしない。ルート引数は同じlistにある既存UAVで埋める。
+	commandList->SetComputeRootUnorderedAccessView(7, componentBirthId_ != 0
+		? componentBirthIds_->GetGPUVirtualAddress() : freeListResource_->GetGPUVirtualAddress());
+	D3D12_RESOURCE_BARRIER birthBarrier{};
+	if (componentBirthId_ != 0) {
+		birthBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		birthBarrier.Transition = {componentBirthIds_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			componentBirthIdsState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+		commandList->ResourceBarrier(1, &birthBarrier);
+	}
 	commandList->Dispatch(1, 1, 1);
+	if (componentBirthId_ != 0) {
+		birthBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		birthBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		commandList->ResourceBarrier(1, &birthBarrier);
+		componentBirthIdsState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	}
 
 	D3D12_RESOURCE_BARRIER uavBarriers[3]{};
 	uavBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -2638,9 +2751,10 @@ void GpuParticle::EmitParticlesOnGPU() {
 	commandList->ResourceBarrier(_countof(uavBarriers), uavBarriers);
 
 	emitterData_->emit &= ~kEmitFlagEmitParticles;
+	return true;
 }
 
-void GpuParticle::UpdateParticlesOnGPU() {
+bool GpuParticle::UpdateParticlesOnGPU() {
 	if (
 		!dxCommon_ ||
 		!srvManager_ ||
@@ -2660,7 +2774,7 @@ void GpuParticle::UpdateParticlesOnGPU() {
 			);
 			loggedUpdateUnavailable = true;
 		}
-		return;
+		return false;
 	}
 	auto* commandList = dxCommon_->GetCommandList();
 	srvManager_->PreDraw();
@@ -2675,7 +2789,7 @@ void GpuParticle::UpdateParticlesOnGPU() {
 		srvManager_->SetComputeRootDescriptorTable(1, freeListIndexUavIndex_) &&
 		srvManager_->SetComputeRootDescriptorTable(2, freeListUavIndex_);
 	if (!descriptorsBound) {
-		return;
+		return false;
 	}
 	commandList->SetComputeRootConstantBufferView(
 		3,
@@ -2708,25 +2822,32 @@ void GpuParticle::UpdateParticlesOnGPU() {
 	commandList->ResourceBarrier(_countof(uavBarriers), uavBarriers);
 
 	TransitionParticleResource(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	return true;
 }
 
 void GpuParticle::Update() {
+	Update(deltaTime_);
+}
+
+void GpuParticle::Update(float step) {
 	if (!IsInitialized() || !emitterData_ || !perFrameData_) {
 		return;
 	}
 
-	elapsedTime_ += deltaTime_;
+	step = std::isfinite(step) && step > 0.0f ? step : 0.0f;
+	legacyStepPending_ = step > 0.0f;
+	elapsedTime_ += step;
 	perFrameData_->time = elapsedTime_;
-	perFrameData_->deltaTime = deltaTime_;
+	perFrameData_->deltaTime = step;
 
-	if (!config_.autoEmit) {
+	if (step == 0.0f || !config_.autoEmit) {
 		return;
 	}
 
 	const bool emitRequested =
 		(emitterData_->emit & kEmitFlagEmitParticles) != 0;
 	emitterData_->frequency = NormalizeEmitterFrequency(emitterData_->frequency);
-	emitterData_->frequencyTime += deltaTime_;
+	emitterData_->frequencyTime += step;
 	if (emitterData_->frequency <= emitterData_->frequencyTime) {
 		emitterData_->frequencyTime -= emitterData_->frequency;
 		emitterData_->emit |= kEmitFlagEmitParticles;
@@ -2737,8 +2858,16 @@ void GpuParticle::Update() {
 }
 
 void GpuParticle::Draw(Camera* camera, bool advanceSimulation) {
+	// 旧GPUの停止中は保留した手動発火を消費せず、表示だけ続ける。
+	const bool advance = advanceSimulation && legacyStepPending_;
+	const auto recorded = RecordDraw(camera, advance);
+	if (advance && (recorded.updated || recorded.emitted)) legacyStepPending_ = false;
+}
+
+GpuParticle::RecordedStep GpuParticle::RecordDraw(Camera* camera, bool advanceSimulation) {
+	RecordedStep recorded;
 	if (!camera || !IsInitialized()) {
-		return;
+		return recorded;
 	}
 	if (
 		!dxCommon_ ||
@@ -2756,7 +2885,7 @@ void GpuParticle::Draw(Camera* camera, bool advanceSimulation) {
 			);
 			loggedDrawUnavailable = true;
 		}
-		return;
+		return recorded;
 	}
 	static bool loggedFirstDraw = false;
 	if (!loggedFirstDraw) {
@@ -2766,12 +2895,12 @@ void GpuParticle::Draw(Camera* camera, bool advanceSimulation) {
 
 	InitializeParticlesOnGPU();
 	if (needsInitialize_) {
-		return;
+		return recorded;
 	}
 	// 初回buffer準備は上で行い、保持中は既存粒子を進めず同じ資源から描画する。
 	if (advanceSimulation) {
-		EmitParticlesOnGPU();
-		UpdateParticlesOnGPU();
+		recorded.emitted = EmitParticlesOnGPU();
+		recorded.updated = UpdateParticlesOnGPU();
 	}
 	TransitionParticleResource(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
@@ -2800,7 +2929,7 @@ void GpuParticle::Draw(Camera* camera, bool advanceSimulation) {
 			Logger::Log("GpuParticle draw skipped: graphics PSO is not ready\n");
 			loggedGraphicsPsoUnavailable = true;
 		}
-		return;
+		return recorded;
 	}
 	srvManager_->PreDraw();
 	commandList->SetPipelineState(graphicsPipelineStates_[blendIndex].Get());
@@ -2817,7 +2946,7 @@ void GpuParticle::Draw(Camera* camera, bool advanceSimulation) {
 		srvManager_->SetGraphicsRootDescriptorTable(1, particleSrvIndex_) &&
 		srvManager_->SetGraphicsRootDescriptorTable(2, textureSrvIndex_);
 	if (!descriptorsBound) {
-		return;
+		return recorded;
 	}
 	commandList->SetGraphicsRootConstantBufferView(
 		3,
@@ -2829,4 +2958,6 @@ void GpuParticle::Draw(Camera* camera, bool advanceSimulation) {
 	);
 
 	commandList->DrawInstanced(6, kMaxParticles, 0, 0);
+	recorded.drawn = true;
+	return recorded;
 }

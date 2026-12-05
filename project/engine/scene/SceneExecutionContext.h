@@ -22,6 +22,11 @@ public:
 		const std::string& sceneId,
 		const std::string& sceneFilePath
 	) = 0;
+	// 読込失敗をScene遷移の依頼元に返す補足診断。診断を提供しないContextは空を返す。
+	virtual const std::string& GetLastLoadError() const {
+		static const std::string empty;
+		return empty;
+	}
 	// mainのCommit専用。検証済み所有単位と交換し、旧Documentをcallerへ返す。
 	virtual void ExchangePreparedRuntime(std::unique_ptr<SceneRuntimeDocumentState>& state) noexcept = 0;
 };

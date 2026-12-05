@@ -6,7 +6,9 @@
 #include "scene/EditorBootstrap.h"
 #include "scene/RuntimeBootstrap.h"
 #include "scene/SceneFactory.h"
+#include "../engine/scene/SceneRunUpgradeRuntime.h"
 #include "scene/SceneStartupErrorScreen.h"
+#include "scene/systems/rendering/SceneObjectSystem.h"
 #include "../engine/scene/EditorSession.h"
 #include "../engine/scene/SceneAssetService.h"
 #include "../engine/scene/SceneCatalog.h"
@@ -21,6 +23,8 @@
 #include "../engine/base/SceneCopyBatch.h"
 #include "../engine/base/BloomRenderer.h"
 #include "../engine/base/FullscreenCopy.h"
+#include "../engine/effect/WeaponTrailRenderer.h"
+#include "../engine/effect/RaymarchVolumeRenderer.h"
 #include "../engine/base/ImGuiManager.h"
 #include "../engine/base/PostProcessSettingsEditor.h"
 #include "../engine/base/RenderFormats.h"
@@ -41,6 +45,7 @@
 #include "../engine/3d/SrvManager.h"
 #include "../engine/particle/ParticleCommon.h"
 #include "../engine/particle/ParticleManager.h"
+#include "../engine/particle/ParticleEffectResource.h"
 #include "../engine/particle/ParticleEmitter.h"
 #include "../engine/debug/DebugRenderer.h"
 #include "../engine/debug/EditorGridRenderer.h"
@@ -83,6 +88,7 @@
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -115,12 +121,20 @@ namespace {
         return false;
     }
 
-    bool HandleDirectFrameResult(const DirectFrameResult& result) {
+    bool HandleDirectFrameResult(const DirectFrameResult& result) noexcept {
         if (result.CanContinue()) return true;
-        Logger::Log(std::string("DIRECT frame failed at ") + result.failedOperation +
-            " (HRESULT " + std::to_string(result.error) +
-            ", signaled fence " + std::to_string(result.signaledFence) +
-            ", completed fence " + std::to_string(result.completedFence) + ")\n");
+        char message[512]{};
+        std::snprintf(message, sizeof(message),
+            "DIRECT frame failed at %s (HRESULT %ld, signaled fence %llu, completed fence %llu).\n",
+            result.failedOperation ? result.failedOperation : "unknown operation", static_cast<long>(result.error),
+            static_cast<unsigned long long>(result.signaledFence), static_cast<unsigned long long>(result.completedFence));
+        try {
+            Logger::Log(std::string(message));
+        } catch (...) {
+            OutputDebugStringA(message);
+            std::fputs(message, stderr);
+            std::fflush(stderr);
+        }
         if (result.gpuState == DirectFrameGpuState::Unconfirmed) {
             // Loggerは書き込みをflush済み。GPU利用中の可能性がある資源の破棄を避ける。
             std::_Exit(EXIT_FAILURE);
@@ -602,6 +616,39 @@ struct Game::TextureUploadState {
 	}
 };
 
+// 1編集セッションのCamera/描画先/発生元を所有し、制作中の素材は保持しない。
+struct Game::ParticleEditPreview {
+	Camera camera;
+	std::unique_ptr<DebugRenderer> guides;
+	std::unique_ptr<SceneRenderTarget> target;
+	std::unique_ptr<ParticleManager> particles;
+	ParticleEmitter emitter;
+	std::uint64_t sessionId = 0;
+	std::optional<std::uint64_t> revision;
+	std::uint64_t resetSerial = 0;
+	std::uint64_t emitSerial = 0;
+};
+
+// モデルInspectorと同時に開けるよう、骨編集用のパレットと描画先は個別に所有する。
+struct Game::BodyAnimationPreview {
+	Camera camera;
+	SceneRenderTarget target;
+	Object3d object;
+	const Model* model = nullptr;
+	std::string path;
+	float fitDistance = 5.0f;
+};
+
+// 制作中の破片は通常Sceneから隔離し、既存モデル試写のカメラと描画先だけを使う。
+struct Game::ModelFracturePreview {
+	SceneObjectSystem objects;
+	std::shared_ptr<const ModelFracture::Asset> asset;
+	float time = 0.0f;
+	float initialSpeedScale = 1.0f;
+	bool prepared = false;
+	bool spawned = false;
+};
+
 // 所有するprivate状態を含め、完全型がある場所で破棄を定義する。
 Game::Game() = default;
 Game::~Game() = default;
@@ -665,6 +712,7 @@ bool Game::TryTakeTextureDirectReceipt(uint64_t expectedGeneration,
 	auto& state = *textureDirect_;
 	const auto& result = state.frameResult;
 	constexpr auto invalidFence = (std::numeric_limits<uint64_t>::max)();
+	// 別ジョブや別の提出の完了通知で資源を引き渡さないよう、キー・世代・記録番号とフェンスの完了を照合する。
 	if (state.phase != TextureDirectState::Phase::ReceiptReady || state.cancelled ||
 		!state.texture.resource || state.texture.jobGeneration != expectedGeneration ||
 		state.texture.textureKey != expectedKey || state.texture.recordingSerial == 0 ||
@@ -783,7 +831,8 @@ void Game::PumpScenePreparationBridge() {
 				linked->timing.Report("progress", linked->request, linked->token.instanceId);
 		}
 		const bool canPrepare = !IsEndRequest() && !textureUploadStopping_ && !startupErrorScreen_ &&
-			(!executionContext_ || (!executionContext_->IsEditing() && !executionContext_->IsPaused()));
+			(!executionContext_ || (!executionContext_->IsEditing() && !executionContext_->IsPaused()) ||
+				sceneManager_->IsProgressiveEditScene());
 		const auto deadline = bridgeStart + std::chrono::microseconds{activeBudget.softCpuMicroseconds};
 		constexpr unsigned maxPreparationPumps = 64;
 		activeBudget.runtime.deadline = deadline;
@@ -1110,7 +1159,7 @@ void Game::DrainTextureUploadForShutdown() {
 }
 
 void Game::Initialize() {
-	// 基底クラスの初期化処理
+	// 後続のミップ生成器と描画ターゲットは、ここで初期化する DirectX 基盤を使う。
 	Framework::Initialize();
 	// optional GPU経路はタイトル前に準備し、ロード中のshader compileを避ける。
 	const auto gpuInitStart = std::chrono::steady_clock::now();
@@ -1128,6 +1177,9 @@ void Game::Initialize() {
 
 	const std::string sceneCatalogFilePath =
 		ResolveProjectResourcePath("resources/scenes/scenes.json");
+	Logger::Log(std::format("[Startup] pid={} debugger={} project_resources={} catalog={}\n",
+		GetCurrentProcessId(), IsDebuggerPresent() != FALSE,
+		EditableResourcePath::UsesProjectResources(), sceneCatalogFilePath));
 	auto showSceneStartupError = [this, &sceneCatalogFilePath](
 		SceneStartupErrorKind errorKind,
 		const std::string& detail
@@ -1177,10 +1229,16 @@ void Game::Initialize() {
 		);
 		return;
 	}
-	sceneFactory_ = new SceneFactory();
+	cameraPreferences_.Load();
+	sceneFactory_ = new SceneFactory(cameraPreferences_);
 	std::string bootstrapError;
-	const SceneStartupMode startupMode =
-		sceneCatalog_->GetStartupMode(GetCurrentBuildConfiguration());
+	const auto configuration = GetCurrentBuildConfiguration();
+	const auto configuredMode = sceneCatalog_->GetStartupMode(configuration);
+	const auto startupMode = (configuration == SceneBuildConfiguration::Development ||
+		EditableResourcePath::UsesProjectResources()) ? configuredMode : SceneStartupMode::Runtime;
+	Logger::Log(std::format("[Startup] configured={} selected={} start_scene={} file={}\n",
+		SceneCatalog::StartupModeToString(configuredMode),
+		SceneCatalog::StartupModeToString(startupMode), startScene->id, startScene->filePath));
 	if (startupMode == SceneStartupMode::Editor) {
 		editorBootstrap_ = new EditorBootstrap();
 		if (!editorBootstrap_->Initialize(
@@ -1217,6 +1275,12 @@ void Game::Initialize() {
 		}
 		sceneManager_ = runtimeBootstrap_->GetSceneManager();
 		executionContext_ = sceneManager_->GetExecutionContext();
+	}
+	// Sessionが実際に開いた文書を記録し、Catalog検証と初期シーン読込を区別する。
+	if (executionContext_) {
+		Logger::Log(std::format("[Startup] editor_session={} active_scene={} entities={}\n",
+			editorSession_ != nullptr, executionContext_->GetActiveSceneId(),
+			executionContext_->GetActiveDocument().GetEntities().size()));
 	}
 
 #if defined(_DEBUG) || defined(DEVELOPMENT)
@@ -1346,6 +1410,15 @@ void Game::Initialize() {
 	fullscreenCopy_ = new FullscreenCopy();
 	fullscreenCopy_->Initialize(dxCommon_);
 	bloomRenderer_ = new BloomRenderer();
+	// Previewとライブの動的バッファを共有しない。ライブはGameのDIRECT通番で所有する。
+	auto weaponTrailRenderer = std::make_unique<WeaponTrailRenderer>();
+	std::string weaponTrailDiagnostic;
+	if (weaponTrailRenderer->Initialize(*dxCommon_, weaponTrailDiagnostic))
+		weaponTrailRenderer_ = std::move(weaponTrailRenderer);
+	else Logger::Log("[WeaponTrail] " + weaponTrailDiagnostic + "\n");
+	auto raymarchVolumeRenderer = std::make_unique<RaymarchVolumeRenderer>();
+	if (raymarchVolumeRenderer->Initialize(*dxCommon_)) raymarchVolumeRenderer_ = std::move(raymarchVolumeRenderer);
+	else Logger::Log("[RaymarchVolume] Live renderer initialization failed.\n");
 	if (!bloomRenderer_->Initialize(dxCommon_, srvManager_)) {
 		delete bloomRenderer_;
 		bloomRenderer_ = nullptr;
@@ -1438,7 +1511,7 @@ void Game::Update() {
 		if (input->TriggerKey(DIK_F1)) {
 			if (editorSession_->IsEditing()) {
 				editorSession_->Play();
-				if (imguiManager_) imguiManager_->RequestGameInputFocus();
+				if (imguiManager_ && editorSession_->IsPlaying()) imguiManager_->RequestGameInputFocus();
 			} else {
 				CancelPresentedTransition();
 				editorSession_->Stop();
@@ -1571,7 +1644,12 @@ void Game::Update() {
 			discardUnsavedChanges
 		)
 	) {
-		CancelPresentedTransition();
+#if defined(DEVELOPMENT)
+		if (editorSession_->HasDeferredPlayRequest()) {
+			editorSession_->CancelDeferredPlayRequest();
+			sceneManager_->SuspendProgressiveEditPreparation(false);
+		}
+#endif
 		const SceneDescriptor* requestedScene = sceneCatalog_
 			? sceneCatalog_->Find(requestedSceneId)
 			: nullptr;
@@ -1580,24 +1658,50 @@ void Game::Update() {
 				"Requested Edit Scene is not registered: " +
 				requestedSceneId + "\n"
 			);
-		} else if (!editorSession_->OpenEditScene(
-			requestedScene->id,
-			requestedScene->displayName,
-			requestedScene->filePath,
-			discardUnsavedChanges
-		)) {
-			Logger::Log(
-				"Edit Scene could not be opened: " +
-				requestedScene->filePath + "\n"
-			);
 		} else {
-			imguiManager_->NotifyEditSceneOpened();
+			bool progressive = false;
+#if defined(DEVELOPMENT)
+			progressive = editorSession_->IsEditing() && requestedScene->id != editorSession_->GetEditSceneId() &&
+				requestedScene->runtimeProfile == "RUNTIME";
+#endif
+			bool opened = false;
+			if (progressive) {
+				opened = sceneManager_->SetScenePreparationProjectEpoch(PresentedTransitionState::preparedProjectEpoch) &&
+					sceneManager_->OpenProgressiveEditScene(*editorSession_, *requestedScene, discardUnsavedChanges);
+				if (opened) CancelPresentedTransition();
+			} else {
+				CancelPresentedTransition();
+				opened = editorSession_->OpenEditScene(requestedScene->id, requestedScene->displayName,
+					requestedScene->filePath, discardUnsavedChanges);
+			}
+			if (opened) {
+				imguiManager_->NotifyEditSceneOpened();
+			} else {
+				Logger::Log("Edit Scene could not be opened: " + requestedScene->filePath + "\n");
+				const auto& diagnostic = editorSession_->GetLastLoadError();
+				if (!diagnostic.empty()) {
+					const auto* guidance = SelectEditorText(imguiManager_->GetEditorLanguage(),
+						"シーンを開けませんでした。シーンと参照素材を確認して開き直してください。\n",
+						"Could not open the scene. Check the scene and its referenced assets, then reopen it.\n");
+					imguiManager_->NotifySceneAssetOperationResult(false, guidance + diagnostic);
+				} else if (progressive) imguiManager_->NotifyProgressiveEditOpenFailure();
+			}
 		}
 	}
 #endif
 
+	if (editorSession_ && editorSession_->HasDeferredPlayRequest() && sceneManager_->IsProgressiveEditScene()) {
+		sceneManager_->SuspendProgressiveEditPreparation(true);
+		if (sceneManager_->IsProgressiveEditTransferDrained()) {
+			editorSession_->StartDeferredPlay();
+			if (editorSession_->IsEditing()) sceneManager_->SuspendProgressiveEditPreparation(false);
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+			if (imguiManager_ && editorSession_->IsPlaying()) imguiManager_->RequestGameInputFocus();
+#endif
+		}
+	}
 	const bool reloadRequested =
-		editorSession_ && editorSession_->ConsumeReloadRequest();
+		editorSession_ && editorSession_->ConsumeReloadRequest() && !sceneManager_->IsProgressiveEditScene();
 	const bool switchingEditScene =
 		editorSession_ && editorSession_->IsEditing() &&
 		sceneManager_->GetCurrentSceneId() != editorSession_->GetEditSceneId();
@@ -1660,6 +1764,7 @@ void Game::Update() {
 			imguiManager_->GetSceneViewMaxY() - clientOrigin.y};
 	}
 #endif
+	// Scene View の画面座標をクライアント座標にそろえてから、ビュー内の位置を正規化する。
 	const float pointerWidth = pointerRect.z - pointerRect.x, pointerHeight = pointerRect.w - pointerRect.y;
 	menuPointer.allowed = menuInputAllowed && pointerViewValid && pointerWidth > 0 && pointerHeight > 0 &&
 		!paused && !sceneManager_->IsTransitionHeld();
@@ -1690,10 +1795,36 @@ void Game::Update() {
 	} else {
 		sceneManager_->UpdatePaused();
 	}
+	// 初期化直後や時刻0の更新で見つかった失敗は、空のタイトルを操作させる前に提示する。
+	std::string titleError;
+	const auto* opening = sceneManager_->GetActiveSceneInstance();
+	if (opening && opening->GetId() != reportedOpeningError_ && !opening->GetOpeningError().empty()) {
+		titleError = opening->GetOpeningError();
+		reportedOpeningError_ = opening->GetId();
+	}
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+	if (editorSession_ && imguiManager_) {
+		if (titleError.empty()) editorSession_->ConsumeVisualReferencePlayError(titleError);
+		if (!titleError.empty()) {
+			if (!editorSession_->IsEditing()) { CancelPresentedTransition(); editorSession_->Stop(); }
+			const auto* guidance = SelectEditorText(imguiManager_->GetEditorLanguage(),
+				"タイトルの準備に失敗しました。参照先シーン、建物と地面の素材、演出Prefabを確認してから再度Playしてください。\n",
+				"Could not prepare the title. Check the source scene, scenery materials and shot prefab, then try Play again.\n");
+			imguiManager_->NotifySceneAssetOperationResult(false, guidance + titleError);
+		}
+	} else
+#endif
+	if (!titleError.empty()) {
+		startupErrorScreen_ = new SceneStartupErrorScreen();
+		startupErrorScreen_->Show(winApp_->GetHwnd(), SceneStartupErrorKind::RenderResource, titleError,
+			ResolveProjectResourcePath("resources/scenes/scenes.json"));
+		return;
+	}
 	if (audio_) audio_->SetGamePause(sceneManager_->IsGamePaused(), sceneManager_->ShouldPauseBgm());
 	if (noiseAnimate_ && !sceneManager_->IsGamePaused()) noiseTime_ += deltaTime * noiseSpeed_;
 	UpdateViewEffectClock();
 	ApplyRuntimePostProcessSettings();
+	UpdateWeaponSwapNoiseClock(deltaTime);
     sceneManager_->AdvanceReplayPresentation(deltaTime,!paused && IsPresentedTransitionDrawable() && IsWindowVisible(winApp_->GetHwnd()) &&
         !sceneManager_->IsTransitionHeld() && !sceneManager_->IsGamePaused() &&
         !(presentedTransition_ && presentedTransition_->controller.IsActive()));
@@ -1989,6 +2120,7 @@ void Game::UpdateProjectLauncher() {
 	if (!projectLauncherInitialized_ || !projectRegistry_ || !projectCreationService_ || !projectSolutionGenerationService_ || !visualStudioLocator_) {
 		return;
 	}
+	// 非同期の探索・作成を進める前の表示値を控え、操作結果も含めて変化したフレームで一覧を再構築する。
 	const std::string statusBefore = projectLauncherStatusMessage_;
 	const std::string creationBefore = MakeProjectCreationSnapshotIdentity(projectCreationService_->GetSnapshot());
 	const std::string visualStudioBefore = MakeVisualStudioSnapshotIdentity(visualStudioLocator_->GetInstances());
@@ -2451,10 +2583,12 @@ bool Game::LaunchProjectEditor(
 	WindowsProcess process;
 	WindowsProcessRequest request{};
 	request.applicationPath = executable;
+	request.arguments = { L"--project-resources" };
 	request.workingDirectory = descriptor.GetProjectRoot() / L"project";
 	if (!process.Start(request, errorMessage)) {
 		return false;
 	}
+	// 切替先プロセスの起動に成功してから現在の Editor を閉じる。起動失敗ならこの画面で続行できる。
 	if (switchCurrentEditor) {
 		CancelPresentedTransition();
 		endRequest_ = true;
@@ -2808,6 +2942,7 @@ void Game::UpdateLoadLinkedTransitionAfterScene() {
 		view->stage == Controller::LoadLinkedStage::FinishPresented);
 	if (bound) {
 		linked.committed = linked.committed || status.commitSucceeded;
+		// コミット前の描画対象は準備中の候補。成功後はアクティブな実体を参照し、切り替え後も同じ遷移を追跡する。
 		const auto destination = linked.committed ? sceneManager_->GetActiveSceneInstanceId() :
 			sceneManager_->GetPreparedDestinationRenderInstance();
 		const auto state = failed ? DestinationState::Failed : cancelled ? DestinationState::Cancelled :
@@ -2837,7 +2972,11 @@ void Game::UpdateLoadLinkedTransitionAfterScene() {
 void Game::UpdatePresentedTransitionBeforeScene(float delta, bool paused) {
 	if (!presentedTransition_ || !sceneManager_ || !audio_) return;
 	auto& t = *presentedTransition_;
-	if (executionContext_ && executionContext_->IsEditing()) { CancelPresentedTransition(); return; }
+	if (executionContext_ && executionContext_->IsEditing()) {
+		// アイドル中のEdit用搬送は、提示遷移ではなくSceneのticketが取消を管理する。
+		if (t.linked || t.controller.IsActive() || t.uiSource.requestSerial) CancelPresentedTransition();
+		return;
+	}
 	if (t.linked) { UpdateLoadLinkedTransitionBeforeScene(delta, paused); return; }
 	if (!t.controller.IsActive()) return;
 	const bool drawable = IsPresentedTransitionDrawable();
@@ -2940,6 +3079,10 @@ void Game::UpdatePresentedTransitionAfterScene() {
 						auto& timing = t.linked->timing;
 						timing.start = timing.last = timing.lastReport = requestReceived;
 						timing.previousUpdate = requestReceived;
+#if defined(DEVELOPMENT)
+						if (request.destinationSceneId == "gameplay")
+							sceneManager_->MarkTitleGameStart(t.linked->token.instanceId, requestReceived);
+#endif
 						timing.Report("start", request, t.linked->token.instanceId);
 						timing.Milestone("request_received",t.linked->token.instanceId);
 					}
@@ -3106,6 +3249,7 @@ void Game::ResolveLoadLinkedFrame(uint64_t adoptedSrv, const DirectFrameResult& 
 }
 
 void Game::Draw() {
+	if (IsEndRequest()) return;
 	if (startupErrorScreen_) {
 		dxCommon_->PreDraw();
 #if defined(_DEBUG) || defined(DEVELOPMENT)
@@ -3116,16 +3260,20 @@ void Game::Draw() {
 		return;
 	}
 
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+	// 初回テクスチャ読込はDIRECT listを提出・Resetするため、Sceneの描画記録より前に行う。
+	const bool drawsParticleEditPreview = DrawParticleEditPreview();
+#endif
 	const float gameViewTime = GetGameViewEffectTime();
 	if (sceneManager_) {
 		const uint64_t serial = ++replayDrawSerial_;
 		sceneManager_->BeginRenderFrame(serial);
 		sceneManager_->CaptureReplayBeforeDraw({serial, gameViewTime});
 	}
-
-	// 影描画でもスキニングパレットSRVを使うので先に必要
-	srvManager_->PreDraw();
-
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+	// 攻撃プレビュー初回の素材転送を、主ワールドのDIRECT記録より先に済ませる。
+	DrawPrefabPreview();
+#endif
 
 	uint32_t renderWidth = dxCommon_->GetClientWidth();
 	uint32_t renderHeight = dxCommon_->GetClientHeight();
@@ -3154,6 +3302,7 @@ void Game::Draw() {
     SceneReplayGameFrame replayFrame;
     bool replayActive = !linkedPresentation && renderWidth && renderHeight && sceneManager_->PrepareReplayGameFrame(replayDrawSerial_,
         static_cast<float>(renderWidth)/renderHeight,replayFrame);
+    // リプレイの開始・終了やカットの切り替わりでは、別の構図の画面をブラーの前フレームに使わない。
     if (replayActive != replayWasActive_ || (replayActive && replayFrame.finishedHold != replayWasFinished_) || (replayActive &&
         (replayFrame.token.instance != lastReplayToken_.instance || replayFrame.token.generation != lastReplayToken_.generation ||
          replayFrame.token.deathSerial != lastReplayToken_.deathSerial || replayFrame.token.cut != lastReplayToken_.cut)))
@@ -3166,6 +3315,17 @@ void Game::Draw() {
     }
     if (!replayActive) replayWaterStates_.clear();
     replayWasActive_=replayActive; replayWasFinished_=replayActive && replayFrame.finishedHold; lastReplayToken_=replayFrame.token;
+	ParticleManager* const particles = ParticleManager::GetInstance();
+	const auto* particleDocument = sceneManager_->GetActiveSceneDocument();
+	const auto* particleContext = sceneManager_->GetExecutionContext();
+	const bool componentGpuVisible = particleDocument && (!particleContext || particleContext->IsPlaying() || particleContext->IsPaused());
+	const bool componentGpuMainView = componentGpuVisible && !replayFramingPreview;
+	particles->PrepareComponentGpuFrame(replayDrawSerial_, componentGpuVisible ? sceneManager_->GetActiveSceneInstanceId() : 0,
+		particleDocument ? particleDocument->GetContentGeneration() : 0,
+		componentGpuMainView && !replayActive && !sceneManager_->IsTransitionHeld() && !sceneManager_->IsGamePaused() &&
+		!(particleContext && particleContext->IsPaused()));
+	// 粒子テクスチャの初回転送はDIRECTリストをResetするため、影のスキニング用ヒープは準備後に設定する。
+	srvManager_->PreDraw();
     sceneManager_->DrawShadow();
     sceneManager_->DrawOffscreenViews();
     if (replayActive) replayActive=sceneManager_->DrawReplayGameShadow(replayFrame.token);
@@ -3186,15 +3346,62 @@ void Game::Draw() {
 		renderHeight
 	);
 
-	const bool deferForegroundEffects = waterRefractionEnabled_;
-	sceneManager_->SetDeferForegroundEffects(deferForegroundEffects);
+	const auto liveSettings = CapturePostProcessSettings();
+	auto mainBase = liveSettings;
+	Camera* mainCamera = normalEditorCamera;
+	const auto preparedInstance = sceneManager_->GetPreparedDestinationRenderInstance();
+	if (linkedPresentation && preparedInstance != kInvalidSceneInstanceId) {
+		SceneInstanceId settingsInstance = kInvalidSceneInstanceId;
+		uint64_t settingsGeneration = 0;
+		if (!sceneManager_->TryGetRenderRuntimePostProcessSettings(mainBase, settingsGeneration, settingsInstance) ||
+			settingsInstance != preparedInstance) {
+			presentedTransition_->issue = "Candidate scene post-process settings are unavailable.";
+			presentedTransition_->drawFailed = true;
+		}
+		// 準備先の水域に旧SceneのCameraを借用しない。
+		mainCamera = nullptr;
+	}
+	const bool normalMainView = !replayFramingPreview && !linkedPresentation &&
+		preparedInstance == kInvalidSceneInstanceId;
 	sceneRenderTarget_->Begin();
 	srvManager_->PreDraw();
 	Object3dCommon::GetInstance()->SetCommonRenderState();
-    if (replayActive && !sceneManager_->DrawReplayGameWorld(replayFrame.token)) {
-        replayActive=false; InvalidateMotionBlurHistory();
+    if (replayActive) {
+        std::optional<SceneReplayParticleWaterPass> particleWater;
+        if (replayFrame.postProcess.waterRefractionEnabled) {
+            const auto water = ResolveWaterPostEffectState(&replayFrame.camera, &replayWaterStates_);
+            if (water.hasVolume && !water.cameraInside)
+                particleWater = SceneReplayParticleWaterPass{water.center, water.halfSize};
+        }
+        if (!sceneManager_->DrawReplayGameWorld(replayFrame.token, replayFrame.postProcess.waterRefractionEnabled, particleWater)) {
+            replayActive=false; InvalidateMotionBlurHistory();
+        }
     }
-    if (!replayActive) sceneManager_->Draw(replayFramingPreview ? &replayEditorCamera_ : nullptr);
+	// リプレイ描画が失敗した場合も、通常ワールドの前に同じ値で前景分離を決める。
+	const auto mainView = ComposeMainViewPostProcess(mainBase, gameViewTime, !replayActive && normalMainView);
+	const SceneLiveWeaponTrailDraw trailDraw{weaponTrailRenderer_.get(), replayDrawSerial_, weaponFxCompletedSerial_};
+    SceneInstanceId drawnOpening = kInvalidSceneInstanceId;
+    if (!replayActive) {
+		sceneManager_->SetDeferForegroundEffects(mainView.settings.waterRefractionEnabled);
+        particles->SetComponentGpuMainView(componentGpuMainView);
+        sceneManager_->Draw(replayFramingPreview ? &replayEditorCamera_ : nullptr,
+            linkedPresentation ? nullptr : sceneRenderTarget_, mainView.drawAfterimages ? replayDrawSerial_ : 0,
+            normalMainView, normalMainView && trailDraw.renderer ? &trailDraw : nullptr);
+		if (normalMainView) {
+			// 別View向けに既定Cameraを戻す前に、主ワールドが選んだCameraを水の合成にも使う。
+			if (auto* renderedCamera = Object3dCommon::GetInstance()->GetDefaultCamera()) mainCamera = renderedCamera;
+		}
+        const auto* opening = sceneManager_->GetActiveSceneInstance();
+        bool observeOpening = opening && opening->IsOpeningFramePending();
+#if defined(DEVELOPMENT)
+        if (opening) observeOpening |= sceneManager_->NeedsTitlePresentationTiming(opening->GetId());
+#endif
+        if (observeOpening && !replayFramingPreview && renderWidth && renderHeight && !sceneManager_->IsTransitionHeld() &&
+            !(presentedTransition_ && presentedTransition_->controller.IsActive()) &&
+            opening->GetOpeningError().empty())
+            drawnOpening = opening->GetId();
+        particles->SetComponentGpuMainView(false);
+    }
 #if defined(_DEBUG) || defined(DEVELOPMENT)
     if (!replayActive) {
 	DrawSceneSpatialPreview();
@@ -3223,6 +3430,7 @@ void Game::Draw() {
 		if (const auto* view = sceneManager_->GetEditorUIView()) uiView = *view;
 		drawUIEditor = uiView.generation && imguiManager_->IsUIEditorViewRenderable();
 		if (drawUIEditor) {
+			sceneManager_->SetDeferForegroundEffects(liveSettings.waterRefractionEnabled);
 			uiWidth = imguiManager_->GetUIEditorViewWidth(); uiHeight = imguiManager_->GetUIEditorViewHeight();
 			uiEditorSceneTarget_->Resize(uiWidth, uiHeight);
 			uiEditorForegroundTarget_->Resize(uiWidth, uiHeight);
@@ -3237,18 +3445,24 @@ void Game::Draw() {
 		}
 	}
 	DrawModelPreview();
-	DrawPrefabPreview();
+	DrawBodyAnimationPreview();
 #endif
 
     // 各Viewの設定/Camera/定数bufferを明示入力にする。Gameメンバーを書換えて戻さない。
     auto processView = [&](SceneRenderTarget* sceneRenderTarget_, SceneRenderTarget** postProcessRenderTargets_,
         SceneRenderTarget* foregroundComposeRenderTarget_, FullscreenCopy* fullscreenCopy_, BloomRenderer* bloomRenderer_,
-        const ScenePostProcessSettings& settings, Camera* renderCamera, float gameViewTime, bool ui, bool replay,
+        const ScenePostProcessSettings& settings, Camera* renderCamera, float gameViewTime, float noiseTime,
+        float grayscaleMix, bool overrideExposure, bool ui, bool replay,
         int& outputPass) {
         const bool deferForegroundEffects = settings.waterRefractionEnabled;
         auto drawForeground = [&] {
             if (ui) sceneManager_->DrawEditorUIView("Foreground",uiWidth,uiHeight);
-            else if (!replay) sceneManager_->DrawForegroundEffects(replayFramingPreview ? &replayEditorCamera_ : nullptr);
+            else if (replay) sceneManager_->DrawReplayGameForeground(replayFrame.token);
+            else {
+                particles->SetComponentGpuMainView(componentGpuMainView);
+                sceneManager_->DrawForegroundEffects(replayFramingPreview ? &replayEditorCamera_ : nullptr);
+                particles->SetComponentGpuMainView(false);
+            }
         };
         const float radialBlurCenter_[] = {settings.radialBlurCenter.x, settings.radialBlurCenter.y};
         const float chromaticAberrationCenter_[] = {settings.chromaticAberrationCenter.x, settings.chromaticAberrationCenter.y};
@@ -3265,7 +3479,7 @@ void Game::Draw() {
         bloomParameters_.blurIterations = settings.bloomBlurIterations;
         bloomParameters_.downsampleScale = settings.bloomDownsampleScale;
         bloomParameters_.blurRadius = settings.bloomBlurRadius;
-        if (replay) bloomParameters_.exposure = settings.baseExposure;
+        if (replay || overrideExposure) bloomParameters_.exposure = settings.baseExposure;
 	fullscreenCopy_->BeginFrame();
 	const D3D12_GPU_DESCRIPTOR_HANDLE depthHandle =
 		sceneRenderTarget_->GetDepthSrvGpuHandle();
@@ -3454,11 +3668,32 @@ void Game::Draw() {
 		);
 	}
 
+	// 水・前景を反映したHDRを別色ターゲットにコピーし、同じ主深度でレイマーチを切る。
+	auto bloomSource = sceneRenderTarget_->GetSrvGpuHandle();
+	if (!ui && !replay && normalMainView && renderCamera && raymarchVolumeRenderer_) {
+		const auto* volumes = sceneManager_->GetLiveRaymarchVolumes();
+		RaymarchTrailVolumeView trails{};
+		const bool hasTrails = sceneManager_->TryGetLiveWeaponTrailVolumes(trails) && trails.count != 0;
+		const auto volumeItems = volumes ? std::span<const RaymarchVolumeDrawItem>(*volumes)
+			: std::span<const RaymarchVolumeDrawItem>{};
+		if (!volumeItems.empty() || hasTrails) {
+			auto* destination = foregroundComposeRenderTarget_;
+			destination->Begin();
+			srvManager_->PreDraw();
+			fullscreenCopy_->SetParameters({});
+			fullscreenCopy_->Draw(bloomSource, depthHandle, maskHandle,
+				FullscreenCopy::Effect::kCopy, FullscreenCopy::OutputFormat::kSceneHdr);
+			const auto submitted = raymarchVolumeRenderer_->Draw(*renderCamera, *destination, *sceneRenderTarget_,
+				volumeItems, hasTrails ? &trails : nullptr, replayDrawSerial_, weaponFxCompletedSerial_);
+			destination->End();
+			if (submitted) bloomSource = destination->GetSrvGpuHandle();
+		}
+	}
 	if (bloomRenderer_) {
 		bloomRenderer_->BeginFrame();
 		bloomRenderer_->SetParameters(bloomParameters_);
 		bloomRenderer_->Apply(
-			sceneRenderTarget_->GetSrvGpuHandle(),
+			bloomSource,
 			postProcessRenderTargets_[0]
 		);
 	} else {
@@ -3466,7 +3701,7 @@ void Game::Draw() {
 		srvManager_->PreDraw();
 		fullscreenCopy_->SetParameters({});
 		fullscreenCopy_->Draw(
-			sceneRenderTarget_->GetSrvGpuHandle(),
+			bloomSource,
 			depthHandle,
 			maskHandle,
 			FullscreenCopy::Effect::kCopy
@@ -3475,6 +3710,7 @@ void Game::Draw() {
 	}
 	D3D12_GPU_DESCRIPTOR_HANDLE sourceHandle =
 		postProcessRenderTargets_[0]->GetSrvGpuHandle();
+	// 最初の結果はターゲット0にある。以後は直前の出力を読み、もう一方へ書く。
 	int passIndex = 1;
 	auto applyEffect = [&](
 		FullscreenCopy::Effect effect,
@@ -3498,10 +3734,9 @@ void Game::Draw() {
 	};
 
 	if (settings.grayscaleEnabled) {
-		applyEffect(
-			FullscreenCopy::Effect::kGrayscale,
-			FullscreenCopy::Parameters{}
-		);
+		FullscreenCopy::Parameters parameters{};
+		parameters.grayscaleMix = grayscaleMix;
+		applyEffect(FullscreenCopy::Effect::kGrayscale, parameters);
 	}
 	if (settings.vignetteEnabled) {
 		FullscreenCopy::Parameters parameters{};
@@ -3634,7 +3869,7 @@ void Game::Draw() {
 	}
 	if (settings.noiseEnabled) {
 		FullscreenCopy::Parameters parameters{};
-		parameters.noiseTime = gameViewTime;
+		parameters.noiseTime = noiseTime;
 		parameters.noiseAmount = settings.noiseAmount;
 		parameters.noiseScale = settings.noiseScale;
 		parameters.noiseSeed = settings.noiseSeed;
@@ -3705,47 +3940,149 @@ void Game::Draw() {
         outputPass = passIndex;
         return sourceHandle;
     };
-    auto liveSettings = CapturePostProcessSettings();
-    Camera* liveCamera = normalEditorCamera;
-    const auto preparedInstance = sceneManager_->GetPreparedDestinationRenderInstance();
-    if (linkedPresentation && preparedInstance != kInvalidSceneInstanceId) {
-        SceneInstanceId settingsInstance = kInvalidSceneInstanceId;
-        uint64_t settingsGeneration = 0;
-        if (!sceneManager_->TryGetRenderRuntimePostProcessSettings(liveSettings, settingsGeneration, settingsInstance) ||
-            settingsInstance != preparedInstance) {
-            presentedTransition_->issue = "Candidate scene post-process settings are unavailable.";
-            presentedTransition_->drawFailed = true;
-        }
-        // 候補のworld描画はSceneManagerが候補cameraで行う。旧Scene cameraを画面効果に借用しない。
-        liveCamera = nullptr;
-    }
+	if (drawUIEditor && !replayActive) sceneManager_->SetDeferForegroundEffects(mainView.settings.waterRefractionEnabled);
     int passIndex = 1;
     auto sourceHandle = processView(sceneRenderTarget_,postProcessRenderTargets_,foregroundComposeRenderTarget_,fullscreenCopy_,bloomRenderer_,
-        replayActive ? replayFrame.postProcess : liveSettings, replayActive ? &replayFrame.camera : (replayFramingPreview ? &replayEditorCamera_ : liveCamera),
-        replayActive ? replayFrame.effectTime : gameViewTime,false,replayActive,passIndex);
+        replayActive ? replayFrame.postProcess : mainView.settings, replayActive ? &replayFrame.camera : (replayFramingPreview ? &replayEditorCamera_ : mainCamera),
+        replayActive ? replayFrame.effectTime : gameViewTime, replayActive ? replayFrame.effectTime : mainView.noiseTime,
+        mainView.grayscaleMix, mainView.overrideExposure, false, replayActive, passIndex);
+    // 屈折ありでは前景Passまでが主画面。別Viewを記録する前に、同じDIRECT listで採取を閉じる。
+    SceneReplayGpuSample gpuCapture;
+    if (componentGpuMainView && !replayActive && !linkedPresentation &&
+        sceneManager_->QueryGpuReplayCapture(replayDrawSerial_, gpuCapture)) {
+        std::array<SceneReplayGpuRowView, 4> rows{};
+        const size_t rowCount = particles->GetComponentGpuReplayRows(replayDrawSerial_, rows);
+        for (size_t i = 0; i < rowCount; ++i) sceneManager_->RecordGpuReplayRow(gpuCapture, rows[i]);
+        sceneManager_->CloseGpuReplayCapture(gpuCapture);
+    }
     D3D12_GPU_DESCRIPTOR_HANDLE uiSourceHandle{};
     if (drawUIEditor) {
+		sceneManager_->SetDeferForegroundEffects(liveSettings.waterRefractionEnabled);
         int unusedPass = 1;
         uiSourceHandle = processView(uiEditorSceneTarget_,uiEditorPostTargets_,uiEditorForegroundTarget_,uiEditorCopy_,uiEditorBloom_,
-            liveSettings,liveCamera,noiseTime_,true,false,unusedPass);
+            liveSettings,normalEditorCamera,noiseTime_,noiseTime_,1.0f,false,true,false,unusedPass);
     }
     sceneManager_->SetDeferForegroundEffects(false);
     const auto depthHandle = sceneRenderTarget_->GetDepthSrvGpuHandle();
     const auto maskHandle = TextureManager::GetInstance()->GetSrvHandleGPU("resources/noise0.png");
     SceneMenuSource replayMenuDrawn{};
-	if (sceneManager_ && ((!replayActive && sceneManager_->HasScreenOverlay()) || (replayActive && replayFrame.finishedHold))) {
-		textOverlayRenderTarget_->Begin(false, false);
+	const bool drawWeaponSelectionAura = !replayActive && normalMainView && sceneManager_->HasWeaponSelectionAura();
+	Vector2 shake{};
+	const float width = static_cast<float>(renderWidth);
+	const float height = static_cast<float>(renderHeight);
+	float worldScale = 1.0f;
+	Vector2 worldClipOffset{};
+	D3D12_VIEWPORT shakeViewport{0.0f, 0.0f, width, height, 0.0f, 1.0f};
+	if (!replayActive && normalMainView && width > 0.0f && height > 0.0f &&
+		sceneManager_->TryGetAttackShakeOffset(shake) && std::isfinite(shake.x) && std::isfinite(shake.y)) {
+		const float shortSide = (std::min)(width, height);
+		const Vector2 pixels{shake.x * shortSide, shake.y * shortSide};
+		const float expansion = (std::max)(std::abs(pixels.x) / width, std::abs(pixels.y) / height);
+		const float scale = 1.0f + 2.0f * expansion;
+		const float left = pixels.x - expansion * width;
+		const float top = pixels.y - expansion * height;
+		if (scale > 1.0f && left >= D3D12_VIEWPORT_BOUNDS_MIN && top >= D3D12_VIEWPORT_BOUNDS_MIN &&
+			left + width * scale <= D3D12_VIEWPORT_BOUNDS_MAX && top + height * scale <= D3D12_VIEWPORT_BOUNDS_MAX) {
+			worldScale = scale;
+			worldClipOffset = {2.0f * pixels.x / width, -2.0f * pixels.y / height};
+			shakeViewport = {left, top, width * scale, height * scale, 0.0f, 1.0f};
+		}
+	}
+	const auto copyDisplay = [&](D3D12_GPU_DESCRIPTOR_HANDLE color) {
 		srvManager_->PreDraw();
 		fullscreenCopy_->SetParameters(FullscreenCopy::Parameters{});
-		fullscreenCopy_->Draw(
-			sourceHandle,
-			depthHandle,
-			maskHandle,
-			FullscreenCopy::Effect::kCopy
-		);
-        if (replayActive) sceneManager_->DrawReplayMenu(replayFrame.token,replayMenuDrawn);
-        else sceneManager_->DrawScreenOverlay(renderWidth, renderHeight);
+		fullscreenCopy_->Draw(color, depthHandle, maskHandle, FullscreenCopy::Effect::kCopy);
+	};
+	const auto drawAura = [&](SceneRenderTarget& target) {
+		if (target.TryBeginReadOnlyDepthOverlay(*sceneRenderTarget_)) {
+			sceneManager_->DrawWeaponSelectionAura();
+			target.EndReadOnlyDepthOverlay();
+		}
+	};
+	bool auraComposited = false;
+	if (worldScale > 1.0f && drawWeaponSelectionAura) {
+		if (!attackShakeCompositeRenderTarget_) {
+			attackShakeCompositeRenderTarget_ = std::make_unique<SceneRenderTarget>();
+			SceneRenderTarget::Desc desc{};
+			desc.width = renderWidth;
+			desc.height = renderHeight;
+			desc.format = RenderFormats::kDisplayFormat;
+			desc.createDepth = false;
+			attackShakeCompositeRenderTarget_->Initialize(dxCommon_, srvManager_, desc);
+		}
+		auto& composite = *attackShakeCompositeRenderTarget_;
+		composite.Resize(renderWidth, renderHeight);
+		if (const auto handle = composite.GetSrvGpuHandle(); handle.ptr) {
+			// オーラは移動前の表示色と主深度で合成し、それから一緒に揺らす。
+			composite.Begin(false, false);
+			copyDisplay(sourceHandle);
+			drawAura(composite);
+			composite.End();
+			sourceHandle = handle;
+			auraComposited = true;
+		} else {
+			worldScale = 1.0f;
+			worldClipOffset = {};
+		}
+	}
+	D3D12_GPU_DESCRIPTOR_HANDLE flightLayer{};
+	SceneUpgradeToken flightToken{};
+	float flightProgress = 0.0f;
+	bool cardSelection = false;
+	if (!replayActive && normalMainView && mainCamera && sourceHandle.ptr && renderWidth && renderHeight &&
+		!sceneManager_->IsTransitionHeld()) {
+		const bool hasFlight = sceneManager_->TryGetMilestoneUpgradeFlightToken(flightToken, flightProgress, cardSelection);
+		if (hasFlight && fullscreenCopy_->HasPremultipliedOverlay()) {
+			if (!milestoneFlightRenderTarget_) {
+				auto fresh = std::make_unique<SceneRenderTarget>();
+				SceneRenderTarget::Desc desc{};
+				desc.width = renderWidth;
+				desc.height = renderHeight;
+				desc.format = RenderFormats::kSceneHdrFormat;
+				desc.createDepth = true;
+				for (float& component : desc.clearColor) component = 0.0f;
+				if (fresh->Initialize(dxCommon_, srvManager_, desc)) milestoneFlightRenderTarget_ = std::move(fresh);
+			}
+			if (milestoneFlightRenderTarget_) {
+				auto& flightTarget = *milestoneFlightRenderTarget_;
+				flightTarget.Resize(renderWidth, renderHeight);
+				if (flightTarget.GetWidth() == renderWidth && flightTarget.GetHeight() == renderHeight) {
+					// 背景を含めず、三粒の相互遮蔽と自己遮蔽だけを専用深度で解く。
+					flightTarget.Begin();
+					srvManager_->PreDraw();
+					Object3dCommon::GetInstance()->SetCommonRenderState();
+					const bool piecesDrawn = sceneManager_->DrawMilestoneUpgradeFlight(flightToken, *mainCamera, worldScale, worldClipOffset);
+					flightTarget.End();
+					if (piecesDrawn) flightLayer = flightTarget.GetSrvGpuHandle();
+				}
+			}
+		}
+		if (hasFlight && !cardSelection && !flightLayer.ptr) sceneManager_->RejectMilestoneUpgradeFlight(flightToken);
+	}
+	if (flightLayer.ptr || worldScale > 1.0f || drawWeaponSelectionAura || (!replayActive && sceneManager_->HasScreenOverlay()) ||
+		(replayActive && replayFrame.finishedHold)) {
+		textOverlayRenderTarget_->Begin(false, false);
+		if (worldScale > 1.0f) dxCommon_->GetCommandList()->RSSetViewports(1, &shakeViewport);
+		copyDisplay(sourceHandle);
+		if (worldScale > 1.0f) {
+			const D3D12_VIEWPORT viewport{0.0f, 0.0f, width, height, 0.0f, 1.0f};
+			dxCommon_->GetCommandList()->RSSetViewports(1, &viewport);
+		}
+		if (drawWeaponSelectionAura && !auraComposited) drawAura(*textOverlayRenderTarget_);
+		const auto compositeUpgrade = [&] {
+			srvManager_->PreDraw();
+			fullscreenCopy_->SetParameters({});
+			fullscreenCopy_->Draw(flightLayer, depthHandle, maskHandle, FullscreenCopy::Effect::kPremultipliedOverlay);
+		};
+		const bool compositeFlying = flightLayer.ptr && !cardSelection;
+		if (compositeFlying) compositeUpgrade();
+		if (replayActive) sceneManager_->DrawReplayMenu(replayFrame.token, replayMenuDrawn);
+		else if (flightLayer.ptr && cardSelection) sceneManager_->DrawScreenOverlay(renderWidth, renderHeight,
+			worldScale, worldClipOffset, &flightToken, compositeUpgrade);
+		else sceneManager_->DrawScreenOverlay(renderWidth, renderHeight, worldScale, worldClipOffset);
 		textOverlayRenderTarget_->End();
+		// 途中の受領は時計を進めるためにも使う。終点だったかは同じtokenのRuntimeが照合する。
+		if (compositeFlying) sceneManager_->AcceptMilestoneUpgradeFlightReceipt(flightToken);
 		sourceHandle = textOverlayRenderTarget_->GetSrvGpuHandle();
 	}
 	if (drawUIEditor) {
@@ -3785,12 +4122,15 @@ void Game::Draw() {
 	srvManager_->PreDraw();
 	fullscreenCopy_->Draw(sourceHandle, depthHandle, maskHandle);
 #if defined(_DEBUG) || defined(DEVELOPMENT)
-	imguiManager_->EndFrame(replayActive || drawUIEditor || (presentedTransition_ && presentedTransition_->renderedTextureUsed));
+	imguiManager_->EndFrame(replayActive || drawUIEditor || drawsParticleEditPreview ||
+		(presentedTransition_ && presentedTransition_->renderedTextureUsed));
 #endif
 
 	uint64_t textureRecordingSerial = 0;
 	int64_t textureRecordObservedUs = 0; // TEMP: barrier→PostDraw間は値だけ採取し、診断確保/ログを挟まない。
-	if (textureDirect_ && textureDirect_->phase == TextureDirectState::Phase::AwaitRecord) {
+	// 搬送記録が失敗しても、すでに記録した主描画は同じPostDrawで解決する。
+	[&] {
+		if (!textureDirect_ || textureDirect_->phase != TextureDirectState::Phase::AwaitRecord) return;
 		auto& state = *textureDirect_;
 		constexpr auto invalidSerial = (std::numeric_limits<uint64_t>::max)();
 		if (!state.texture.resource || state.serialCounter >= invalidSerial-1) {
@@ -3829,9 +4169,22 @@ void Game::Draw() {
 			state.phase = TextureDirectState::Phase::Recorded;
 			textureRecordObservedUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 		}
-	}
+	}();
 	// バリアからここまで別提出/割当/取消を挟まない。同じPostDrawの証跡だけを関連付ける。
 	const DirectFrameResult directFrame = dxCommon_->PostDraw();
+	if (directFrame.CanContinue() && directFrame.signaledFence != 0 &&
+		directFrame.completedFence >= directFrame.signaledFence &&
+		directFrame.completedFence != (std::numeric_limits<uint64_t>::max)()) {
+		weaponFxCompletedSerial_ = replayDrawSerial_;
+	}
+	if (directFrame.gpuState == DirectFrameGpuState::Unconfirmed) HandleDirectFrameResult(directFrame);
+	if (!particles->ResolveComponentGpuFrame(replayDrawSerial_, directFrame)) {
+		DirectFrameResult unconfirmed = directFrame;
+		unconfirmed.gpuState = DirectFrameGpuState::Unconfirmed;
+		unconfirmed.failedOperation = "Component GPU frame ownership verification";
+		HandleDirectFrameResult(unconfirmed);
+	}
+	sceneManager_->ResolveGpuReplayCapture(replayDrawSerial_, directFrame);
 	const auto textureFenceObservedUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	if (textureRecordingSerial != 0 && textureDirect_ &&
 		textureDirect_->phase == TextureDirectState::Phase::Recorded &&
@@ -3870,12 +4223,31 @@ void Game::Draw() {
 		endRequest_ = true;
 		return;
 	}
+	if (IsEndRequest()) return;
 	ResolveLoadLinkedFrame(sourceHandle.ptr, directFrame);
 #if defined(_DEBUG) || defined(DEVELOPMENT)
 	// UI編集/演出のRTをmain送信後にplatformへ渡し、最後の利用まで既存Fenceで待つ。
 	if (imguiManager_->RenderDeferredPlatformWindows()) dxCommon_->ExecuteCommandListAndWait();
 #endif
-	if (sceneManager_) sceneManager_->NotifyReplayGpuCompleted();
+	if (drawnOpening != kInvalidSceneInstanceId && directFrame.presentResult == S_OK && winApp_ &&
+		IsWindowVisible(winApp_->GetHwnd()) && !IsIconic(winApp_->GetHwnd())) {
+		bool sceneImagePresented = true;
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+		if (editorSession_) sceneImagePresented = !editorSession_->IsPaused() &&
+			imguiManager_ && imguiManager_->WasSceneImageSubmitted(sourceHandle.ptr);
+#endif
+		if (sceneImagePresented) sceneManager_->NotifyOpeningFramePresented(drawnOpening);
+	}
+	if (sceneManager_) {
+		sceneManager_->NotifyReplayGpuCompleted();
+#if defined(DEVELOPMENT)
+		// Scene Viewの有無・寸法ではなく、Hierarchyを含むEditor全体の表示を証跡にする。
+		const auto editWindow = winApp_ ? winApp_->GetHwnd() : nullptr;
+		if (imguiManager_ && editWindow && directFrame.presentResult == S_OK &&
+			IsWindowVisible(editWindow) && !IsIconic(editWindow))
+			sceneManager_->NotifyProgressiveEditFramePresented();
+#endif
+	}
     if (replayActive && IsPresentedTransitionDrawable() && IsWindowVisible(winApp_->GetHwnd()) && !sceneManager_->IsTransitionHeld() &&
         !(presentedTransition_ && presentedTransition_->controller.IsActive())) {
         sceneManager_->AcceptReplayPresentationReceipt(replayFrame.token);
@@ -4037,6 +4409,7 @@ Game::WaterPostEffectState Game::ResolveWaterPostEffectState(const Camera* camer
     if (!camera) return {};
     const auto live = frozen ? std::vector<WaterPostEffectState>{} : CaptureWaterPostEffectStates(false);
     const auto& volumes = frozen ? *frozen : live;
+    // カメラを含む水域を優先する。すべての水域の外にいる場合は、最初の水域を水面効果の候補として返す。
     WaterPostEffectState first{};
     for (auto candidate : volumes) {
         candidate.cameraInside=IsPointInsideAabb(camera->GetTranslate(),candidate.center,candidate.halfSize);
@@ -4044,6 +4417,124 @@ Game::WaterPostEffectState Game::ResolveWaterPostEffectState(const Camera* camer
         if (candidate.cameraInside) return candidate;
     }
     return first;
+}
+
+Game::MainViewPostProcess Game::ComposeMainViewPostProcess(
+	const ScenePostProcessSettings& base, float normalNoiseTime, bool allowWeaponSwap
+) {
+	using Group = SceneWeaponSwapEffectGroup;
+	MainViewPostProcess result{base, 1.0f, normalNoiseTime};
+	SceneWeaponSwapPostEffectSettings swap{};
+	WeaponSwapPostEffectHistory current{};
+	float progress = 1.0f;
+	if (allowWeaponSwap && sceneManager_ &&
+		sceneManager_->TryGetWeaponSwapPostEffect(swap, current.runSerial, result.drawAfterimages, progress)) {
+		current.instance = sceneManager_->GetActiveSceneInstanceId();
+		current.drawAfterimages = result.drawAfterimages;
+		swap.ApplyTo(result.settings);
+		result.overrideExposure = swap.Overrides(Group::Bloom);
+		const float p = std::isfinite(progress) ? std::clamp(progress, 0.0f, 1.0f) : 0.0f;
+		struct Fade { bool enabled; float strength; float parameterMix; };
+		const auto fade = [p](bool fromEnabled, float fromStrength, bool toEnabled, float toStrength,
+			bool switchParameters = false) -> Fade {
+			if (p == 0.0f) return {fromEnabled, fromStrength, 0.0f};
+			if (p == 1.0f) return {toEnabled, toStrength, 1.0f};
+			// 離散値は強度が0になる中間点で切り替え、同じパスを継続する。
+			if (switchParameters) return p < 0.5f ? Fade{true, fromStrength * (1.0f - 2.0f * p), 0.0f}
+				: Fade{true, toStrength * (2.0f * p - 1.0f), 1.0f};
+			const float strength = std::lerp(fromEnabled ? fromStrength : 0.0f, toEnabled ? toStrength : 0.0f, p);
+			const float parameterMix = fromEnabled == toEnabled ? p : (toEnabled ? 1.0f : 0.0f);
+			return {fromEnabled || toEnabled, strength, parameterMix};
+		};
+		auto& live = result.settings;
+		if (swap.Overrides(Group::Grayscale)) {
+			const auto f = fade(base.grayscaleEnabled, 1.0f, live.grayscaleEnabled, swap.grayscaleMix);
+			live.grayscaleEnabled = f.enabled;
+			result.grayscaleMix = f.strength;
+		}
+		if (swap.Overrides(Group::GaussianBlur)) {
+			const bool switchKernel = base.gaussianBlurEnabled && live.gaussianBlurEnabled &&
+				base.gaussianBlurKernelSize != live.gaussianBlurKernelSize;
+			const auto f = fade(base.gaussianBlurEnabled, base.gaussianBlurStrength,
+				live.gaussianBlurEnabled, live.gaussianBlurStrength, switchKernel);
+			live.gaussianBlurEnabled = f.enabled;
+			live.gaussianBlurStrength = f.strength;
+			live.gaussianBlurSigma = std::lerp(base.gaussianBlurSigma, live.gaussianBlurSigma, f.parameterMix);
+			if (f.parameterMix == 0.0f) live.gaussianBlurKernelSize = base.gaussianBlurKernelSize;
+			if (switchKernel) current.switchedGaussianKernel = live.gaussianBlurKernelSize;
+		}
+		if (swap.Overrides(Group::MotionBlur)) {
+			const bool switchSamples = base.motionBlurEnabled && live.motionBlurEnabled && base.motionBlurSamples != live.motionBlurSamples;
+			const auto f = fade(base.motionBlurEnabled, base.motionBlurStrength,
+				live.motionBlurEnabled, live.motionBlurStrength, switchSamples);
+			live.motionBlurEnabled = f.enabled;
+			live.motionBlurStrength = f.strength;
+			live.motionBlurMaxRadius = std::lerp(base.motionBlurMaxRadius, live.motionBlurMaxRadius, f.parameterMix);
+			if (f.parameterMix == 0.0f) live.motionBlurSamples = base.motionBlurSamples;
+			if (switchSamples) current.switchedMotionSamples = live.motionBlurSamples;
+		}
+		if (swap.Overrides(Group::ChromaticAberration)) {
+			const auto f = fade(base.chromaticAberrationEnabled, base.chromaticAberrationIntensity,
+				live.chromaticAberrationEnabled, live.chromaticAberrationIntensity);
+			live.chromaticAberrationEnabled = f.enabled;
+			live.chromaticAberrationIntensity = f.strength;
+			live.chromaticAberrationCenter.x = std::lerp(base.chromaticAberrationCenter.x, live.chromaticAberrationCenter.x, f.parameterMix);
+			live.chromaticAberrationCenter.y = std::lerp(base.chromaticAberrationCenter.y, live.chromaticAberrationCenter.y, f.parameterMix);
+			live.chromaticAberrationFalloff = std::lerp(base.chromaticAberrationFalloff, live.chromaticAberrationFalloff, f.parameterMix);
+		}
+		if (swap.Overrides(Group::Noise) && current.instance == swapNoiseInstance_ &&
+			current.runSerial == swapNoiseRunSerial_) result.noiseTime = swapNoiseTime_;
+
+		current.overrides.overrideGroups = swap.overrideGroups;
+		if (swap.Overrides(Group::Grayscale)) current.overrides.grayscaleMix = swap.grayscaleMix;
+		if (result.drawAfterimages) current.overrides.afterimage = swap.afterimage;
+		// 履歴にはMotion Blur直前の色を保存する。後段の値や継承中のAutomationを比較に入れない。
+		for (Group group : { Group::RadialBlur, Group::Noise, Group::Dissolve,
+			Group::Outline, Group::Underwater, Group::Pixelation, Group::ChromaticAberration }) {
+			swap.SetOverride(group, false);
+		}
+		swap.ApplyTo(current.overrides.values);
+	}
+
+	const auto& previous = weaponSwapPostEffectHistory_;
+	if (previous.instance != current.instance || previous.runSerial != current.runSerial ||
+		previous.drawAfterimages != current.drawAfterimages ||
+		previous.switchedGaussianKernel != current.switchedGaussianKernel ||
+		previous.switchedMotionSamples != current.switchedMotionSamples ||
+		previous.overrides.overrideGroups != current.overrides.overrideGroups ||
+		previous.overrides.grayscaleMix != current.overrides.grayscaleMix ||
+		previous.overrides.afterimage != current.overrides.afterimage ||
+		!EqualPostProcessSettings(previous.overrides.values, current.overrides.values)) {
+		InvalidateMotionBlurHistory();
+	}
+	weaponSwapPostEffectHistory_ = current;
+	return result;
+}
+
+void Game::UpdateWeaponSwapNoiseClock(float deltaTime) {
+	SceneWeaponSwapPostEffectSettings swap{};
+	uint64_t run = 0;
+	bool drawAfterimages = false;
+	if (!sceneManager_ || (presentedTransition_ && presentedTransition_->controller.IsActive()) ||
+		!sceneManager_->TryGetWeaponSwapPostEffect(swap, run, drawAfterimages) ||
+		!swap.Overrides(SceneWeaponSwapEffectGroup::Noise)) {
+		swapNoiseRunSerial_ = 0;
+		swapNoiseInstance_ = kInvalidSceneInstanceId;
+		return;
+	}
+	const auto instance = sceneManager_->GetActiveSceneInstanceId();
+	if (instance != swapNoiseInstance_ || run != swapNoiseRunSerial_) {
+		// 切替の更新で既に進んだ通常位相を引き継ぎ、その更新分の二重加算を避ける。
+		swapNoiseTime_ = GetGameViewEffectTime();
+		swapNoiseInstance_ = instance;
+		swapNoiseRunSerial_ = run;
+		return;
+	}
+	const auto& settings = swap.values;
+	if (!settings.noiseAnimate || sceneManager_->IsGamePaused() ||
+		(executionContext_ && executionContext_->IsPaused()) || !std::isfinite(deltaTime) || deltaTime <= 0.0f) return;
+	const float next = swapNoiseTime_ + deltaTime * settings.noiseSpeed;
+	if (std::isfinite(next)) swapNoiseTime_ = next;
 }
 
 ScenePostProcessSettings Game::CapturePostProcessSettings() const {
@@ -4321,6 +4812,7 @@ void Game::StorePostProcessSettingsToDocument() {
 
 	SceneDocument& document = editorSession_->GetEditDocument();
 	const std::string sourceKey = GetActivePostProcessSourceKey();
+	// 編集対象を切り替えたフレームは新しい文書から設定を読む。前の画面の値を新しい文書へ保存しない。
 	if (sourceKey != appliedPostProcessSourceKey_) {
 		ApplyPostProcessSettings(document.GetPostProcessSettings());
 		appliedPostProcessRevision_ = document.GetRevision();
@@ -4366,8 +4858,14 @@ void Game::DrawModelPreview() {
 		return;
 	}
 	if (editorSession_ && !editorSession_->IsEditing()) {
+		modelFracturePreview_.reset();
 		return;
 	}
+	float fractureTime = -1.0f;
+	float fractureInitialSpeedScale = 1.0f;
+	const auto fracture = imguiManager_->GetModelFracturePreview(fractureTime, fractureInitialSpeedScale);
+	if (!fracture) modelFracturePreview_.reset();
+	imguiManager_->SetModelFracturePreviewFailed(false);
 
 	std::string modelPath;
 	float yaw = 0.0f;
@@ -4429,19 +4927,116 @@ void Game::DrawModelPreview() {
 	);
 	modelPreviewCamera_->UpdatePreviewMatrices();
 	modelPreviewObject_->Update();
+	bool drawFracture = false;
+	if (fracture && fractureTime >= 0.0f) {
+		constexpr const char* previewKey = "EditorModelFractureDraft";
+		if (!modelFracturePreview_ || modelFracturePreview_->asset != fracture) {
+			// PostDrawは前フレームの完了を待つ。提出済み描画を跨いで破片を破棄しない。
+			auto preview = std::make_unique<ModelFracturePreview>();
+			preview->asset = fracture;
+			std::string diagnostic;
+			preview->prepared = preview->objects.PrepareModelFracture(previewKey, *fracture, modelPath, *modelPreviewCamera_, diagnostic);
+			modelFracturePreview_ = std::move(preview);
+		}
+		auto& preview = *modelFracturePreview_;
+		const bool speedChanged = preview.initialSpeedScale != fractureInitialSpeedScale;
+		if (preview.prepared && (!preview.spawned || fractureTime < preview.time || speedChanged)) {
+			// 速度だけの編集では準備済み形状を保持し、発生時刻から現在のシーク位置まで評価し直す。
+			preview.objects.ClearModelFractures();
+			preview.time = 0.0f;
+			preview.initialSpeedScale = fractureInitialSpeedScale;
+			preview.spawned = preview.objects.SpawnModelFracture(previewKey, *modelPreviewObject_, 1, {}, {0.0f, 1.0f, 0.0f},
+				nullptr, preview.initialSpeedScale);
+			if (!preview.spawned) preview.prepared = false;
+		}
+		if (preview.spawned) {
+			// 飛散の姿勢は発生からの経過秒で決まる。前方シークでも同じ時計を一度だけ進める。
+			preview.objects.AdvanceModelFractures(fractureTime - preview.time);
+			preview.time = fractureTime;
+			drawFracture = true;
+		} else imguiManager_->SetModelFracturePreviewFailed(true);
+	}
 
 	modelPreviewRenderTarget_->Begin();
 	srvManager_->PreDraw();
 	Object3dCommon::GetInstance()->SetCommonRenderState();
-	modelPreviewObject_->Draw();
+	if (drawFracture) modelFracturePreview_->objects.DrawModelFractures(*modelPreviewCamera_);
+	else modelPreviewObject_->Draw();
 	modelPreviewRenderTarget_->End();
 
 	imguiManager_->SetModelPreviewTexture(
-		modelPath,
+		drawFracture ? modelPath + "#fracture" : modelPath,
 		modelPreviewRenderTarget_->GetSrvGpuHandle(),
 		modelPreviewRenderTarget_->GetWidth(),
 		modelPreviewRenderTarget_->GetHeight()
 	);
+}
+
+void Game::DrawBodyAnimationPreview() {
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+	if (!imguiManager_) return;
+	imguiManager_->SetBodyPreviewTexture({}, {});
+	if (!editorSession_ || !editorSession_->IsEditing()) return;
+	const auto& editor = imguiManager_->GetBodyAnimationEditor();
+	const Skeleton* pose = editor.PreviewSkeleton();
+	if (!pose) return;
+	const auto& path = editor.PreviewModelPath();
+	Model* model = ModelManager::GetInstance()->FindModel(path);
+	if (!model || !model->HasSkinning()) return;
+	if (!bodyAnimationPreview_) {
+		auto view = std::make_unique<BodyAnimationPreview>();
+		SceneRenderTarget::Desc desc{};
+		desc.width = 512;
+		desc.height = 512;
+		desc.format = RenderFormats::kSceneHdrFormat;
+		desc.createDepth = true;
+		desc.clearColor[0] = 0.035f;
+		desc.clearColor[1] = 0.04f;
+		desc.clearColor[2] = 0.05f;
+		desc.clearColor[3] = 1.0f;
+		if (!view->target.Initialize(dxCommon_, srvManager_, desc)) return;
+		view->camera.SetOrbitMode(true);
+		view->camera.SetAspectRatio(1.0f);
+		view->camera.SetNearClip(0.01f);
+		view->camera.SetFarClip(10000.0f);
+		view->camera.SetFovY(0.7f);
+		view->object.Initialize(Object3dCommon::GetInstance());
+		view->object.SetCamera(&view->camera);
+		bodyAnimationPreview_ = std::move(view);
+	}
+	auto& view = *bodyAnimationPreview_;
+	if (view.model != model || view.path != path) {
+		view.object.SetModel(model);
+		view.object.SetEnableLighting(false);
+		Vector3 boundsMin{}, boundsMax{}, center{};
+		float distance = 5.0f;
+		if (model->GetLocalBounds(boundsMin, boundsMax)) {
+			const float radius = Math::Length(Math::Subtract(boundsMax, boundsMin)) * 0.5f;
+			if (std::isfinite(radius)) {
+				center = Math::Add(boundsMin, Math::Multiply(Math::Subtract(boundsMax, boundsMin), 0.5f));
+				distance = (std::max)(radius, 0.01f) * 1.25f / std::tan(view.camera.GetFovY() * 0.5f);
+			}
+		}
+		view.camera.SetOrbitTarget(center);
+		view.fitDistance = distance;
+		view.model = model;
+		view.path = path;
+	}
+	float yaw, pitch, zoom;
+	editor.GetPreviewOrbit(yaw, pitch, zoom);
+	// 骨格図はモデルを回す座標系で投影するため、カメラは逆方向へ公転する。
+	view.camera.SetOrbitAngle(-yaw, -pitch);
+	view.camera.SetOrbitDistance(view.fitDistance / zoom);
+	view.camera.UpdatePreviewMatrices();
+	view.object.Update();
+	if (!view.object.ApplyEditorSkinPose(*model, *pose)) return;
+	view.target.Begin();
+	srvManager_->PreDraw();
+	Object3dCommon::GetInstance()->SetCommonRenderState();
+	view.object.Draw();
+	view.target.End();
+	imguiManager_->SetBodyPreviewTexture(path, view.target.GetSrvGpuHandle());
+#endif
 }
 
 void Game::DrawPrefabPreview() {
@@ -4470,6 +5065,30 @@ void Game::DrawPrefabPreview() {
 	overlayOptions.showCombatVolumes = request.showCombatVolumes;
 	overlayOptions.isolateSelectedCollider = request.isolateSelectedCollider;
 	overlayOptions.showGrid = request.showGrid; overlayOptions.editVolume=request.attackView.volume;
+	overlayOptions.weaponTrailSource = request.weaponTrailSource;
+	overlayOptions.weaponTrailSubject = request.weaponTrailSubject;
+	overlayOptions.weaponTrailRows = request.weaponTrailRows;
+	overlayOptions.showWeaponTrailVolume = request.showWeaponTrailVolume;
+	overlayOptions.weaponTrailDraftPath = request.weaponTrailDraftPath;
+	overlayOptions.weaponTrailDraft = request.weaponTrailDraft ? &*request.weaponTrailDraft : nullptr;
+	overlayOptions.recordingSerial = replayDrawSerial_;
+	overlayOptions.completedSerial = weaponFxCompletedSerial_;
+	if (!request.weaponTrailRows.empty()) {
+		std::unordered_set<std::string> paths;
+		for (const auto& rule : request.weaponTrailRows) {
+			if (rule.particleTrigger != "OnEquippedAttackInterval" ||
+				!paths.insert(rule.particleEffectPath).second) continue;
+			if (request.weaponTrailDraft && rule.particleEffectPath == request.weaponTrailDraftPath) {
+				const auto& draft = *request.weaponTrailDraft;
+				if (ParticleEffectResource::ValidateWeaponTrailEffect(draft))
+					TextureManager::GetInstance()->LoadTexture(draft.textureFilePath);
+			} else {
+				WeaponTrailEffectDesc material;
+				if (ParticleEffectResource::LoadWeaponTrailEffect(rule.particleEffectPath, material))
+					TextureManager::GetInstance()->LoadTexture(material.textureFilePath);
+			}
+		}
+	}
     SceneReplayFramingRequest framing;
     const bool hasFraming=imguiManager_->GetReplayFramingRequest(true,framing);
     // Animation Previewは同じEntity IDを保つ別世代の表示用Document。元Prefabとの対応を先に照合する。
@@ -4505,6 +5124,160 @@ void Game::DrawPrefabPreview() {
 		prefabPreviewRenderer_->GetProjectionMatrix(),
 		prefabPreviewRenderer_->GetAnimationGhostResult()
 	);
+}
+
+bool Game::DrawParticleEditPreview() {
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+	ExtendedParticleEditPreviewRequest extended{};
+	if (imguiManager_ && imguiManager_->GetExtendedParticleEditPreviewRequest(extended)) {
+		particleEditPreview_.reset();
+		ParticleEditPreviewResult result{};
+		result.sessionId = extended.sessionId;
+		result.revision = extended.revision;
+		if (prefabPreviewRenderer_) {
+			// このPreviewは主画面より先に記録する。同じ提出番号でも定数枠は主画面と共有しない。
+			if (!weaponFxPreviewCopy_) {
+				weaponFxPreviewCopy_ = std::make_unique<FullscreenCopy>();
+				weaponFxPreviewCopy_->Initialize(dxCommon_);
+			}
+			weaponFxPreviewCopy_->BeginFrame();
+			result = prefabPreviewRenderer_->RenderEffectDraft(extended, *weaponFxPreviewCopy_, GetDeltaTime(),
+				replayDrawSerial_ + 1, weaponFxCompletedSerial_);
+		} else {
+			result.failed = true;
+		}
+		imguiManager_->SetParticleEditPreviewResult(result);
+		return result.texture.ptr != 0;
+	}
+	ParticleEditPreviewRequest request{};
+	if (!imguiManager_ || !imguiManager_->GetParticleEditPreviewRequest(request)) {
+		// 前回のmain/platform提出は同じDrawの終わりで待機済み。
+		if (imguiManager_) imguiManager_->SetParticleEditPreviewResult({});
+		particleEditPreview_.reset();
+		return false;
+	}
+
+	if (particleEditPreview_ && particleEditPreview_->sessionId != request.sessionId) {
+		particleEditPreview_.reset();
+	}
+	ParticleEditPreviewResult result{};
+	result.sessionId = request.sessionId;
+	result.revision = request.revision;
+	const auto fail = [&] {
+		result.failed = true;
+		imguiManager_->SetParticleEditPreviewResult(result);
+		return false;
+	};
+	if (!request.effect || request.sessionId == 0) return fail();
+	if (!editorSession_ || !editorSession_->IsEditing() || request.width == 0 || request.height == 0) {
+		imguiManager_->SetParticleEditPreviewResult(result);
+		return false;
+	}
+	if (!std::isfinite(request.yaw) || !std::isfinite(request.pitch) ||
+		!std::isfinite(request.zoom) || request.zoom <= 0.0f) {
+		return fail();
+	}
+
+	const auto width = (std::min)(request.width, 4096u);
+	const auto height = (std::min)(request.height, 4096u);
+	if (!particleEditPreview_) {
+		auto preview = std::make_unique<ParticleEditPreview>();
+		preview->particles = ParticleManager::CreateEditorPreview(particleCommon_, srvManager_);
+		if (!preview->particles) return fail();
+		// 1単位間隔・片側50マスの床 (404頂点) と立方体の辺を専用領域に収める。
+		preview->guides = DebugRenderer::GetInstance()->CreatePreviewRenderer(512);
+		if (!preview->guides) return fail();
+		preview->sessionId = request.sessionId;
+		preview->camera.SetOrbitMode(true);
+		preview->camera.SetFovY(0.7f);
+		preview->camera.SetNearClip(0.01f);
+		preview->particles->SetCamera(&preview->camera);
+		particleEditPreview_ = std::move(preview);
+	}
+
+	auto& preview = *particleEditPreview_;
+	auto& particles = *preview.particles;
+	if (!preview.target) {
+		SceneRenderTarget::Desc desc{};
+		desc.width = width;
+		desc.height = height;
+		desc.format = RenderFormats::kSceneHdrFormat;
+		desc.clearColor[0] = 0.035f;
+		desc.clearColor[1] = 0.04f;
+		desc.clearColor[2] = 0.05f;
+		auto target = std::make_unique<SceneRenderTarget>();
+		if (!target->Initialize(dxCommon_, srvManager_, desc)) return fail();
+		preview.target = std::move(target);
+	} else {
+		preview.target->Resize(width, height);
+	}
+	const auto texture = preview.target->GetSrvGpuHandle();
+	if (!texture.ptr) {
+		preview.target.reset();
+		return fail();
+	}
+
+	const auto& effect = *request.effect;
+	const auto& center = effect.emitter.translate;
+	if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z)) return fail();
+	if (preview.revision != request.revision) {
+		// 旧設定の粒子を先に除去し、CPU/GPU切替でも同じ境界で再生状態を作り直す。
+		particles.ClearActiveParticles();
+		preview.emitter.ResetEmissionState();
+		preview.revision.reset();
+		if (!particles.ApplyEditorPreviewEffect(effect, preview.emitter)) return fail();
+		preview.revision = request.revision;
+	}
+	// 同じ要求が複数フレーム表示されても、リセットと単発発生は各番号につき一度だけ反映する。
+	if (request.resetSerial > preview.resetSerial) {
+		particles.ClearActiveParticles();
+		preview.emitter.ResetEmissionState();
+		preview.resetSerial = request.resetSerial;
+	}
+	const bool gpu = effect.simulationType == ParticleSimulationType::kGPU;
+	if (request.emitSerial > preview.emitSerial) {
+		if (gpu) particles.EmitGpuParticleOnce();
+		else preview.emitter.Emit();
+		preview.emitSerial = request.emitSerial;
+	}
+
+	preview.camera.SetAspectRatio(static_cast<float>(width) / static_cast<float>(height));
+	preview.camera.SetOrbitTarget(center);
+	preview.camera.SetOrbitAngle(request.yaw, request.pitch);
+	preview.camera.SetOrbitDistance(10.0f * std::clamp(request.zoom, 0.05f, 30.0f));
+	preview.camera.UpdatePreviewMatrices();
+
+	if (!gpu) preview.emitter.Update();
+	particles.Update();
+	preview.target->Begin();
+	if (request.showGrid || request.showReferenceCube) {
+		auto& guides = *preview.guides;
+		guides.Clear();
+		if (request.showGrid) {
+			EditorGridSettings grid{};
+			grid.origin = {center.x, 0.0f, center.z};
+			grid.spacing = 1.0f;
+			grid.extent = 50.0f;
+			EditorGridRenderer::AddGrid(guides, grid);
+		}
+		if (request.showReferenceCube) {
+			const std::array<Vector3, 3> axes = {Vector3{1, 0, 0}, Vector3{0, 1, 0}, Vector3{0, 0, 1}};
+			guides.AddOBB({center.x + 1.5f, 0.5f, center.z + 0.5f}, axes,
+				{0.5f, 0.5f, 0.5f}, {0.86f, 0.78f, 0.56f, 1.0f});
+		}
+		guides.Draw(&preview.camera);
+	}
+	srvManager_->PreDraw();
+	particles.Draw();
+	preview.target->End();
+	result.texture = texture;
+	result.width = width;
+	result.height = height;
+	imguiManager_->SetParticleEditPreviewResult(result);
+	return true;
+#else
+	return false;
+#endif
 }
 
 void Game::ClearSceneSpatialPreview() {
@@ -4665,6 +5438,12 @@ void Game::DrawSceneSpatialPreview() {
 }
 
 void Game::Finalize() {
+	if (!ParticleManager::GetInstance()->FinalizeComponentGpu()) {
+		DirectFrameResult unconfirmed;
+		unconfirmed.gpuState = DirectFrameGpuState::Unconfirmed;
+		unconfirmed.failedOperation = "Component GPU shutdown ownership verification";
+		HandleDirectFrameResult(unconfirmed);
+	}
 	if (sceneManager_ && presentedTransition_ && presentedTransition_->linked) {
 		const auto& linked = *presentedTransition_->linked;
 		if (linked.token.instanceId != kInvalidSceneInstanceId && !linked.committed)
@@ -4675,6 +5454,7 @@ void Game::Finalize() {
 	}
 	if (sceneManager_ && materialCopyLookaheadTicket_)
 		sceneManager_->CancelScenePreparation(materialCopyLookaheadTicket_->key.token);
+	// 準備の取り消しを先に伝え、転送の終了処理を済ませてから Scene 側のチケットを返す。
 	DrainTextureUploadForShutdown();
 	if (sceneManager_ && sceneTextureUploadTicket_) {
 		sceneManager_->RetireSceneTextureUploadForShutdown(*sceneTextureUploadTicket_);
@@ -4715,16 +5495,22 @@ void Game::Finalize() {
 	projectLauncherInitialized_ = false;
 	pendingCreateOpenSolution_ = false;
 	pendingCreateVisualStudioInstanceId_.clear();
+	bodyAnimationPreview_.reset();
+	modelFracturePreview_.reset();
 	delete modelPreviewObject_;
 	modelPreviewObject_ = nullptr;
 	delete prefabPreviewRenderer_;
 	prefabPreviewRenderer_ = nullptr;
+	particleEditPreview_.reset();
 	delete modelPreviewCamera_;
 	modelPreviewCamera_ = nullptr;
 	delete modelPreviewRenderTarget_;
 	modelPreviewRenderTarget_ = nullptr;
 
 	// 既存Frame/Platform WindowのFence待機後、Game所有のView資源を破棄する。
+	weaponFxPreviewCopy_.reset();
+	weaponTrailRenderer_.reset();
+	raymarchVolumeRenderer_.reset();
 	delete uiEditorBloom_; uiEditorBloom_ = nullptr;
 	delete uiEditorCopy_; uiEditorCopy_ = nullptr;
 	delete uiEditorSceneTarget_; uiEditorSceneTarget_ = nullptr;
@@ -4747,6 +5533,8 @@ void Game::Finalize() {
 		delete renderTarget;
 		renderTarget = nullptr;
 	}
+	attackShakeCompositeRenderTarget_.reset();
+	milestoneFlightRenderTarget_.reset();
 	delete textOverlayRenderTarget_;
 	textOverlayRenderTarget_ = nullptr;
 	delete foregroundComposeRenderTarget_;
@@ -4764,7 +5552,7 @@ void Game::Finalize() {
 	delete sceneCatalog_;
 	sceneCatalog_ = nullptr;
 
-	// 基底クラスの終了処理
+	// Game が所有する描画資源とシーンの破棄を終えてから、共通の描画基盤を終了する。
 	Framework::Finalize();
 }
 

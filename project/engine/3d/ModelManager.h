@@ -50,6 +50,9 @@ public:
 	Model* FindModel(const std::string& filePath);
 
 private:
+	friend class SceneManager;
+	// 段階ロードの依存重複排除にも、実行時キャッシュと同じキーを使う。
+	static std::string NormalizeModelKey(const std::string& filePath);
 	//モデルデータ
 	std::map < std::string, std::unique_ptr<Model> > models;
 	// 未対応形式や破損ファイルの毎フレーム再読み込みを防ぐ

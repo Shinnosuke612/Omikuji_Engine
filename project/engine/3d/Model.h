@@ -5,6 +5,9 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <utility>
 #include <wrl.h>
 #include "../math/Vector2.h"
 #include "../math/Vector3.h"
@@ -17,6 +20,8 @@ class ModelCommon;
 class aiNode;
 class ModelManager;
 class ModelBuild;
+struct Skeleton;
+struct SkinInfluenceData;
 enum class PreparedBuildStep { Pending, Ready, Failed };
 struct ModelBuildBudget {
 	uint64_t maxCopyBytes = 0;
@@ -64,6 +69,11 @@ public:
 		uint32_t materialIndex = 0;
 	};
 
+	struct LocalBounds {
+		Vector3 minimum;
+		Vector3 maximum;
+	};
+
 	struct ModelData{
 		std::vector<VertexData> vertices;
 		std::vector<uint32_t> indices;
@@ -72,6 +82,13 @@ public:
 		Node rootNode;
 		SkinClusterData skinClusterData;
 		bool hasSkinning = false;
+		// CPU準備からキャッシュ公開まで、実際に使われる自販機ガラスの材質番号を保持する。
+		std::optional<uint32_t> vendingGlassMaterialIndex;
+		// CPU準備で確定し、同じジオメトリを使う全Object3dで共有する。
+		std::optional<LocalBounds> localBounds;
+		std::optional<LocalBounds> vendingGlassLocalBounds;
+		// 指定された画像を代替画像に置いたModelは、厳密な表示準備の完了判定で区別する。
+		bool materialLoadFailure = false;
 	};
 
 	struct EmbeddedTextureSource {
@@ -148,10 +165,14 @@ public://公開メンバ関数
 		D3D12_GPU_DESCRIPTOR_HANDLE textureOverride,
 		const D3D12_VERTEX_BUFFER_VIEW* influenceBufferView = nullptr
 	);
+	enum class MaterialSubset { All, WithoutVendingGlass, VendingGlassOnly };
+	bool HasVendingGlass() const { return modelData.vendingGlassMaterialIndex.has_value(); }
+	// PSOは呼出側が所有する。指定した材質範囲だけを元のSubMesh順で提出する。
 	void DrawWithMaterialSlots(
 		const std::vector<ID3D12Resource*>& materialOverrides,
 		const std::vector<D3D12_GPU_DESCRIPTOR_HANDLE>& textureOverrides,
-		const D3D12_VERTEX_BUFFER_VIEW* influenceBufferView = nullptr
+		const D3D12_VERTEX_BUFFER_VIEW* influenceBufferView = nullptr,
+		MaterialSubset subset = MaterialSubset::All
 	);
 	void DrawWithVertexBufferAndMaterial(
 		const D3D12_VERTEX_BUFFER_VIEW& vertexBufferView,
@@ -166,6 +187,8 @@ public://公開メンバ関数
 	void DrawForShadowWithVertexBuffer(const D3D12_VERTEX_BUFFER_VIEW& vertexBufferView);
 
 	// getter
+	// 派生素材検証用。Modelの寿命中だけ借用し、実行時キャッシュを書き換えない。
+	const ModelData& GetModelData() const { return modelData; }
 	const Matrix4x4& GetRootNodeLocalMatrix() const { return modelData.rootNode.localMatrix; }
 	const Node& GetRootNode() const { return modelData.rootNode; }
 	const std::vector<Animation>& GetAnimations() const { return animations_; }
@@ -177,11 +200,15 @@ public://公開メンバ関数
 	}
 	bool HasAnimation() const { return !animations_.empty(); }
 	bool HasSkinning() const { return modelData.hasSkinning; }
+	bool HasMaterialLoadFailure() const { return modelData.materialLoadFailure; }
+	// バインド姿勢のSkeletonを受け取り、骨番号が一致する不変データを返す。
+	std::shared_ptr<const SkinInfluenceData> GetSkinInfluences(const Skeleton& bindSkeleton) const;
 	uint32_t GetVertexCount() const {
 		return static_cast<uint32_t>(modelData.vertices.size());
 	}
 	const std::vector<VertexData>& GetVertices() const { return modelData.vertices; }
 	bool GetLocalBounds(Vector3& boundsMin, Vector3& boundsMax) const;
+	bool GetVendingGlassLocalBounds(Vector3& boundsMin, Vector3& boundsMax) const;
 	const SkinClusterData& GetSkinClusterData() const {
 		return modelData.skinClusterData;
 	}
@@ -194,6 +221,10 @@ private:
 	ModelCommon* modelCommon;
 	//objファイルのデータ
 	ModelData modelData;
+	// 逆バインド配列の長さと、ウェイトが参照する骨名→番号の両方を照合する。
+	using SkinLayout = std::pair<size_t, std::map<std::string, int32_t>>;
+	mutable std::mutex skinInfluencesMutex_;
+	mutable std::map<SkinLayout, std::shared_ptr<const SkinInfluenceData>> skinInfluences_;
 	//バッファリソース
 	ID3D12Resource* vertexResource;
 	//バッファリソース内のデータを指すポインタ

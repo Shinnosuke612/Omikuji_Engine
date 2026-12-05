@@ -332,7 +332,10 @@ float PhysicsWorld::EffectiveStepDelta(float deltaTime) {
 	return std::isfinite(deltaTime) ? std::clamp(deltaTime, 0.0f, 1.0f / 15.0f) : 0.0f;
 }
 
-void PhysicsWorld::Step(float deltaTime) {
+void PhysicsWorld::Step(float deltaTime, std::unordered_map<const PhysicsBody*, Vector3>* acceptedPlanarDeltas) {
+	if (acceptedPlanarDeltas) {
+		for (auto& entry : *acceptedPlanarDeltas) entry.second = {};
+	}
 	deltaTime = EffectiveStepDelta(deltaTime);
 	if (deltaTime <= 0.0f) {
 		return;
@@ -385,7 +388,14 @@ void PhysicsWorld::Step(float deltaTime) {
 			body->velocity.z = 0.0f;
 		}
 
+		Vector3* accepted = nullptr;
+		if (acceptedPlanarDeltas) {
+			const auto found = acceptedPlanarDeltas->find(body);
+			if (found != acceptedPlanarDeltas->end()) accepted = &found->second;
+		}
+		const float beforeX = body->transform->translate.x;
 		IntegrateAxis(*body, delta.x, 0);
+		if (accepted) accepted->x = body->transform->translate.x - beforeX;
 		const bool collidedY = IntegrateAxis(*body, delta.y, 1);
 		if (collidedY && delta.y < 0.0f) {
 			body->isGrounded = true;
@@ -397,7 +407,9 @@ void PhysicsWorld::Step(float deltaTime) {
 			body->velocity.x *= frictionFactor;
 			body->velocity.z *= frictionFactor;
 		}
+		const float beforeZ = body->transform->translate.z;
 		IntegrateAxis(*body, delta.z, 2);
+		if (accepted) accepted->z = body->transform->translate.z - beforeZ;
 		if (
 			!body->isGrounded &&
 			body->velocity.y <= 0.0f &&

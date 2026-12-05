@@ -23,7 +23,8 @@ public:
 		const std::vector<SceneRuntimeObjectBinding>& bindings,
 		float deltaTime,
 		const std::vector<SceneEnemyPositioningRequest>& positioningRequests = {},
-		const SceneMovementProbeSnapshot* snapshot = nullptr // 同Frameだけ借用。仮候補は値形状へ適用。
+		const SceneMovementProbeSnapshot* snapshot = nullptr, // 同Frameだけ借用。仮候補は値形状へ適用。
+		SceneParticleMovementObservation* movement = nullptr
 	);
 	// 同Frameの結果だけを返す。要求元Enemyが個体状態を所有する。
 	const std::vector<SceneEnemyPositioningResult>& PositioningResults() const { return positioningResults_; }

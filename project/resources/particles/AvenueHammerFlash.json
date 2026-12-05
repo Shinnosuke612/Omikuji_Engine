@@ -1,0 +1,25 @@
+{
+  "effectKind": "RaymarchVolume",
+  "version": 1,
+  "raymarchVolume": {
+    "shape": "Sphere",
+    "radius": 0.36,
+    "capsuleHalfLength": 0,
+    "color": [
+      1,
+      0.47,
+      0.09
+    ],
+    "emissionIntensity": 1.9,
+    "density": 0.95,
+    "edgeThickness": 0.075,
+    "noiseAmount": 0.32,
+    "noiseFrequency": 3,
+    "flowVelocity": [
+      0,
+      0.5,
+      0
+    ],
+    "lifetimeSeconds": 0.22
+  }
+}

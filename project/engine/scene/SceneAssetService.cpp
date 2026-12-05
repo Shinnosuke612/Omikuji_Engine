@@ -440,12 +440,16 @@ bool SceneAssetService::ResolveAssetPath(
 		errorMessage = "Scene asset path cannot be empty";
 		return false;
 	}
-	resolvedPath = EditableResourcePath::Resolve(
+	resolvedPath = EditableResourcePath::ResolveForSave(
 		StringUtility::ToPath(requestedPath)
 	).lexically_normal();
-	const std::filesystem::path sceneRoot = EditableResourcePath::Resolve(
+	const std::filesystem::path sceneRoot = EditableResourcePath::ResolveForSave(
 		"resources/scenes"
 	).lexically_normal();
+	if (resolvedPath.empty() || sceneRoot.empty()) {
+		errorMessage = "Project resource save location is unavailable.";
+		return false;
+	}
 	std::error_code relativeError;
 	const std::filesystem::path relativeToSceneRoot = std::filesystem::relative(
 		resolvedPath,
@@ -465,7 +469,7 @@ bool SceneAssetService::ResolveAssetPath(
 	}
 
 	assetPath = StringUtility::ToUtf8(
-		EditableResourcePath::ToProjectRelative(resolvedPath)
+		std::filesystem::path(L"resources/scenes") / relativeToSceneRoot
 	);
 	std::replace(assetPath.begin(), assetPath.end(), '\\', '/');
 	errorMessage.clear();

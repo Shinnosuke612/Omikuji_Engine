@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <utility>
 #include <string>
 #include <unordered_map>
@@ -14,9 +15,27 @@
 #include "../../../../../engine/math/Vector3.h"
 #include "../../../../../engine/scene/BaseScene.h"
 #include "../../../../../engine/scene/SceneRunUpgradeRuntime.h"
+#include "../../../../../engine/scene/SceneDocument.h"
 
 class SceneDocument;
+class ScenePhysicsSystem;
+struct ColliderSweepShape;
 class SceneStatSystem;
+
+// 同期照合用の値。受理前に予約・内容世代・敵の出現世代を呼出側で再確認する。
+struct SceneWeaponFlightContact {
+	uint64_t generation, weaponId, enemyId, hurtBoxId, activationSerial;
+	float progress;
+	Vector3 position;
+};
+
+// 一回のCombatで借用。開いている受付は全候補処理後に一度だけ消費する。
+struct SceneGuardContactFrame {
+	uint64_t playerId = 0;
+	float reduction = 0;
+	bool windowOpen = false, succeeded = false;
+};
+struct SceneEntity;
 
 // Healthの受付状態だけを所有する。HPはStatSystem、死亡確定は後続DeathResponseの責務。
 // RuntimeSceneが1Frameに一度Advanceし、Combat/Eventは同じインスタンスへ同期要求する。
@@ -27,9 +46,9 @@ public:
 		const std::unordered_set<uint64_t>& blockedEntityIds);
 	// HP参照を持つHealthを検索。曖昧/無効な設定もlegacyへ落とさず、ApplyDamageで拒否する。
 	uint64_t FindReceiver(const SceneDocument& document, uint64_t statsEntityId, const std::string& statId) const;
-	// 正の有限量かつHPが実際に減少した場合だけ成功。失敗はHP/通知/無敵を変更しない。
+	// checkOnlyでは同じHP・無敵条件を副作用なく照会し、成功しても命中通知を発行しない。
 	bool ApplyDamage(const SceneDocument& document, SceneStatSystem& stats, uint64_t receiverId,
-		float amount, const std::unordered_set<uint64_t>& blockedEntityIds);
+		float amount, const std::unordered_set<uint64_t>& blockedEntityIds, bool checkOnly = false);
 	// 0は未被弾。Eventは評価間のrevision差を一回の通知へ集約する。
 	uint64_t DamageRevision(uint64_t receiverId) const;
 	// Pool復元では所有Entity/参照先の両方を破棄。Scene終了では全状態とserialを破棄する。
@@ -159,6 +178,11 @@ struct SceneCombatHitEvent {
 	std::string poiseStatId;
 	float poiseBefore = 0.0f, poiseAfter = 0.0f, poiseMinimum = 0.0f;
 	bool poiseValid = false, controlledAttack = false;
+	// HP参照を所有するHealthのEntity。targetEntityIdはStatSet/反応先のまま。
+	uint64_t healthReceiverEntityId = 0;
+	// この命中でHealthのHPが下限へ遷移した事実。非Poolは世代0、世代未解決はnullopt。
+	bool lethalHealthTransition = false;
+	std::optional<uint64_t> targetActivationSerial;
 
 };
 
@@ -175,8 +199,43 @@ struct SceneHitReactionDecision {
 	bool managePoiseRecovery = false;
 };
 
+// 形状評価済みの補足候補。Boxのactiveや通常Componentを書き換えずに受理する。
+struct SceneSampledAttackContact {
+	uint64_t ownerId, hitBoxId, hurtBoxId;
+	float fraction;
+	Vector3 position, normal;
+	SceneComponent hitBox;
+	bool spear = false; // 同じ槍実行の複数HurtBoxをHP受理先で集約する。
+};
+
+// 耐久1で開始した実行の値。通常、スイープ、補足の各候補が同じ照合を使う。
+struct SceneWeaponBreakDamage {
+	uint64_t generation = 0, player = 0, weapon = 0, execution = 0;
+	float multiplier = 1.0f;
+};
+
+// 装飾の接触はHP受理・命中履歴から独立し、同じUpdateの所有者へ値で渡す。
+struct SceneFractureContact {
+	uint64_t entityId = 0;
+	Vector3 position{}, direction{};
+};
+
 class SceneCombatSystem {
 public:
+	// 破片を割り当てた表示Entityの同一ルートにあるSolid形状だけを装飾対象とする。
+	static bool IsFractureTarget(const SceneEntity& entity);
+	// 物理用レイヤーを変更せず、装飾接触専用の一時形状を作る。
+	static void SetFractureContactLayers(ColliderSweepShape& attack, ColliderSweepShape& target);
+	// Physics後のHurtBoxを固定し、折れ点で分けた単一区間を表示と同じ姿勢で照会する。
+	// 装飾接触はfractureContactsに追加する。引数は呼出中のみ借用し、HPや通常の命中履歴には書き込まない。
+	static std::vector<SceneWeaponFlightContact> CollectWeaponFlightContacts(SceneDocument& document,
+		uint64_t playerId, uint64_t weaponId, const std::vector<SceneRuntimeObjectBinding>& bindings,
+		const SceneStatSystem& stats, const ScenePhysicsSystem& physics, const std::unordered_set<uint64_t>& blocked,
+		float begin, float end, const std::function<bool(float, ColliderSweepShape&)>& samplePose,
+		const std::function<std::optional<uint64_t>(uint64_t)>& activation,
+		std::vector<SceneFractureContact>& fractureContacts);
+	// 防御候補と成功範囲の双方で、敵の所属と発動元を同じ規則で照合する。
+	static bool IsGuardOpponent(const SceneDocument& document, const SceneEntity& player, const SceneEntity& source);
 	// bindings外のowner/Stats参照もblockedならDamage/命中通知を生成しない。
 	// observerは受付後に同期呼出しし、保持しない。Entity/Component配列変更・再帰Combat・HP変更は禁止。
 	// swept候補は時刻順、従来候補は時刻1の安定順。引数省略時は従来の受付経路を使用する。
@@ -192,12 +251,17 @@ public:
 		const std::vector<SceneEnemyContactRequest>& contacts = {},
 		const std::unordered_set<uint64_t>& controlledHitBoxes = {},
 		const std::function<void(const SceneCombatHitEvent&)>& onAcceptedHit = {},
-		const SceneRunUpgradeModifiers& upgrades = {}
+		const SceneRunUpgradeModifiers& upgrades = {}, SceneGuardContactFrame* guard = nullptr,
+		const std::vector<SceneSampledAttackContact>& sampled = {},
+		const SceneWeaponBreakDamage* weaponBreak = nullptr,
+		// 致死命中時だけHealth所有者を渡す。呼出中にSpawnerの世代を値で取得し、参照は保持しない。
+		const std::function<std::optional<uint64_t>(uint64_t)>& resolveTargetActivation = {}
 	);
 	// Poolで復元したEntityの受付/有効化世代を破棄する。旧攻撃を新しい出現へ持ち越さない。
 	void ResetEntity(uint64_t entityId);
 	void FlushRemovals(SceneDocument& document);
 	std::vector<SceneCombatHitEvent> ConsumeHitEvents();
+	std::vector<SceneFractureContact> ConsumeFractureContacts();
 	void Clear();
 
 private:
@@ -208,11 +272,16 @@ private:
 	std::unordered_map<uint64_t, uint64_t> consumedActivationContacts_;
 	std::unordered_map<uint64_t, TargetCooldownContact> targetCooldownContacts_;
 	std::unordered_set<uint64_t> activeHitBoxWindows_;
+	struct SpearRecipients { uint64_t execution = 0; std::unordered_set<uint64_t> receivers; };
+	std::unordered_map<uint64_t, SpearRecipients> spearRecipients_;
 	std::unordered_set<uint64_t> pendingRemovals_;
 	std::vector<SceneCombatHitEvent> hitEvents_;
+	std::vector<SceneFractureContact> fractureContacts_;
 	float elapsedTime_ = 0.0f;
 	uint64_t acceptedSerial_ = 0, activationSerial_ = 0, contentGeneration_ = 0;
 	std::map<std::pair<uint64_t, uint64_t>, uint64_t> activations_;
+	struct GuardedContact { uint64_t attacker, receiver; };
+	std::map<std::pair<uint64_t, uint64_t>, GuardedContact> guardedWindows_;
 	std::unordered_map<uint64_t, uint64_t> controlledConsumed_;
 	std::unordered_map<uint64_t, uint64_t> spawnGenerations_;
 	// 不正な拡大形状のログを同じHitBoxで毎Frame繰り返さない。

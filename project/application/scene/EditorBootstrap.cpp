@@ -26,7 +26,8 @@ bool EditorBootstrap::Initialize(
 	if (!editorSession_->Initialize(
 		startScene.id,
 		startScene.displayName,
-		startScene.filePath
+		startScene.filePath,
+		sceneCatalog
 	)) {
 		const std::filesystem::path scenePath =
 			StringUtility::ToPath(startScene.filePath);

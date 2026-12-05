@@ -1,0 +1,50 @@
+{
+  "name": "HeavyEnemyChargeGather",
+  "simulationType": "CPU",
+  "textureFilePath": "resources/circleEntity.png",
+  "blendMode": "Add",
+  "emitter": {
+    "count": 7,
+    "frequency": 0.09,
+    "isActive": false,
+    "spawnShape": "DiskXZ",
+    "spawnRadius": 3.6,
+    "translate": [0.0, 0.0, 0.0]
+  },
+  "behavior": {
+    "life": {
+      "lifeTimeMin": 0.36,
+      "lifeTimeMax": 0.48,
+      "enableLifeFade": true,
+      "fadeOutStartRatio": 0.72
+    },
+    "motion": {
+      "mode": "VortexInward",
+      "vortex": {
+        "axis": "Y",
+        "useEmitterOffset": true,
+        "center": [0.0, 0.0, 0.0],
+        "angularSpeedMin": 1.8,
+        "angularSpeedMax": 2.6,
+        "inwardSpeedMin": 6.5,
+        "inwardSpeedMax": 8.0,
+        "verticalSpeedMin": 0.0,
+        "verticalSpeedMax": 0.0
+      }
+    },
+    "scale": {
+      "startScaleMin": [0.12, 0.12, 1.0],
+      "startScaleMax": [0.20, 0.20, 1.0],
+      "enableScaleOverLife": true,
+      "endScaleMin": [0.05, 0.05, 1.0],
+      "endScaleMax": [0.08, 0.08, 1.0]
+    },
+    "color": {
+      "mode": "OverLife",
+      "startColorMin": [1.0, 0.22, 0.035, 0.85],
+      "startColorMax": [1.0, 0.50, 0.07, 1.0],
+      "endColorMin": [1.0, 0.70, 0.18, 1.0],
+      "endColorMax": [1.0, 0.90, 0.42, 1.0]
+    }
+  }
+}

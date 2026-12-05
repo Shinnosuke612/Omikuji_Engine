@@ -69,6 +69,49 @@ void Object3dCommon::SetCommonRenderState(CullMode cullMode) {
 	dxCommon_->GetCommandList()->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 }
 
+bool Object3dCommon::HasVendingGlassPipeline(CullMode cullMode) const {
+	return vendingGlassPipelineStates_[ToCullIndex(cullMode)].Get() != nullptr;
+}
+
+void Object3dCommon::SetVendingGlassPipeline(CullMode cullMode) {
+	dxCommon_->GetCommandList()->SetPipelineState(vendingGlassPipelineStates_[ToCullIndex(cullMode)].Get());
+}
+
+bool Object3dCommon::HasAfterimagePipeline(CullMode cullMode) const {
+	return afterimagePipelineStates_[ToCullIndex(cullMode)].Get() != nullptr;
+}
+
+void Object3dCommon::SetAfterimageRenderState(CullMode cullMode, float opacity) {
+	auto* list = dxCommon_->GetCommandList();
+	list->SetGraphicsRootSignature(rootSignature_.Get());
+	list->SetGraphicsRoot32BitConstant(kVisibilityRootSlot, std::bit_cast<uint32_t>(opacity), 0);
+	list->SetPipelineState(afterimagePipelineStates_[ToCullIndex(cullMode)].Get());
+	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+}
+
+void Object3dCommon::SetOcclusionRenderState(CullMode cullMode, OcclusionPass pass, bool tag) {
+	auto* list = dxCommon_->GetCommandList();
+	list->SetGraphicsRootSignature(rootSignature_.Get());
+	// タグ描画だけb4のfloatを0/1として解釈する。
+	const float value = pass == OcclusionPass::ObjectDepthTag && !tag ? 0.0f : 1.0f;
+	list->SetGraphicsRoot32BitConstant(kVisibilityRootSlot, std::bit_cast<uint32_t>(value), 0);
+	list->SetPipelineState(occlusionPipelineStates_[static_cast<size_t>(pass)][ToCullIndex(cullMode)].Get());
+	if (pass == OcclusionPass::MainColor) list->OMSetStencilRef(tag ? 1u : 0u);
+	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+}
+
+void Object3dCommon::DrawOcclusionComposite(const D3D12_GPU_DESCRIPTOR_HANDLE (&inputs)[4], OcclusionCompositePass pass) {
+	auto* list = dxCommon_->GetCommandList();
+	list->SetGraphicsRootSignature(occlusionCompositeRoot_.Get());
+	list->SetPipelineState(pass == OcclusionCompositePass::FadeLayer ? fadeCompositePipeline_.Get() :
+		pass == OcclusionCompositePass::ContinuousOutline ? continuousOutlinePipeline_.Get() : occlusionCompositePipeline_.Get());
+	for (UINT i = 0; i < _countof(inputs); ++i) list->SetGraphicsRootDescriptorTable(i, inputs[i]);
+	if (pass == OcclusionCompositePass::LegacyOutline) list->OMSetStencilRef(1);
+	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	list->DrawInstanced(3, 1, 0, 0);
+	list->OMSetStencilRef(0);
+}
+
 void Object3dCommon::SetEditorGhostRenderState(CullMode cullMode) {
 #if defined(_DEBUG) || defined(DEVELOPMENT)
 	dxCommon_->GetCommandList()->SetGraphicsRootSignature(rootSignature_.Get());
@@ -366,6 +409,14 @@ void Object3dCommon::GenerateGraphicsPipeline(){
 	graphicsPipelineStateDesc.DepthStencilState = depthStencilDesc;
 	graphicsPipelineStateDesc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
 
+	// 材質clip後のalpha倍率は棟の一時層と同じ。残像は専用PSOで主深度を読んで合成する。
+	Microsoft::WRL::ComPtr<IDxcBlob> afterimagePixel;
+	std::string afterimageDiagnostic;
+	if (!dxCommon_->TryCompileShader(L"resources/shaders/Object3D.PS.hlsl", L"ps_6_0",
+		afterimagePixel, afterimageDiagnostic, L"FadeBuildingLayer")) {
+		Logger::Log("[WeaponSwapAfterimage] " + afterimageDiagnostic);
+	}
+
 	for (
 		uint32_t cullIndex = 0;
 		cullIndex < static_cast<uint32_t>(CullMode::kCount);
@@ -379,6 +430,29 @@ void Object3dCommon::GenerateGraphicsPipeline(){
 			IID_PPV_ARGS(&graphicsPipelineStates_[cullIndex])
 		);
 		assert(SUCCEEDED(hr));
+		// 色・深度テストは通常PSOと同じ。ガラスは奥の面の深度とStencilを残す。
+		auto glassDesc = graphicsPipelineStateDesc;
+		glassDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+		glassDesc.DepthStencilState.StencilEnable = FALSE;
+		if (FAILED(dxCommon_->GetDevice()->CreateGraphicsPipelineState(&glassDesc,
+			IID_PPV_ARGS(vendingGlassPipelineStates_[cullIndex].ReleaseAndGetAddressOf())))) {
+			Logger::Log("[VendingGlass] Failed to create model pipeline. Using the original model draw order.\n");
+		}
+		if (afterimagePixel) {
+			auto afterimageDesc = glassDesc;
+			afterimageDesc.PS = { afterimagePixel->GetBufferPointer(), afterimagePixel->GetBufferSize() };
+			afterimageDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+			auto& target = afterimageDesc.BlendState.RenderTarget[0];
+			target.BlendEnable = TRUE;
+			target.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+			target.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+			target.BlendOp = D3D12_BLEND_OP_ADD;
+			target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
+			if (FAILED(dxCommon_->GetDevice()->CreateGraphicsPipelineState(&afterimageDesc,
+				IID_PPV_ARGS(afterimagePipelineStates_[cullIndex].ReleaseAndGetAddressOf())))) {
+				Logger::Log("[WeaponSwapAfterimage] Failed to create the character afterimage pipeline.\n");
+			}
+		}
 #if defined(_DEBUG) || defined(DEVELOPMENT)
 		// descriptorのcopyだけを変え、通常モデル/影のDepth契約を維持する。
 		auto ghostDesc = graphicsPipelineStateDesc;
@@ -392,7 +466,138 @@ void Object3dCommon::GenerateGraphicsPipeline(){
 		assert(SUCCEEDED(hr));
 #endif
 	}
+	GenerateOcclusionPipelines(graphicsPipelineStateDesc);
+}
 
+void Object3dCommon::GenerateOcclusionPipelines(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& modelDesc) {
+	occlusionReady_ = false;
+	fadeReady_ = false;
+	continuousOutlinePipeline_.Reset();
+	Microsoft::WRL::ComPtr<IDxcBlob> tag, depth, composite, fullscreen;
+	std::string diagnostic;
+	const auto compile = [&](const wchar_t* entry, auto& shader) {
+		return dxCommon_->TryCompileShader(L"resources/shaders/Object3D.PS.hlsl", L"ps_6_0", shader, diagnostic, entry);
+	};
+	if (!compile(L"OcclusionTag", tag) || !compile(L"OcclusionDepth", depth) ||
+		!compile(L"OcclusionComposite", composite) ||
+		!dxCommon_->TryCompileShader(L"resources/shaders/Fullscreen.VS.hlsl", L"vs_6_0", fullscreen, diagnostic)) {
+		Logger::Log("[Occlusion] " + diagnostic);
+		return;
+	}
+
+	const D3D12_DEPTH_STENCILOP_DESC replaceOnDepthPass{
+		D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS};
+	auto colorDesc = modelDesc;
+	colorDesc.DepthStencilState.StencilEnable = TRUE;
+	colorDesc.DepthStencilState.StencilReadMask = 1;
+	colorDesc.DepthStencilState.StencilWriteMask = 1;
+	colorDesc.DepthStencilState.FrontFace = colorDesc.DepthStencilState.BackFace = replaceOnDepthPass;
+
+	auto tagDesc = modelDesc;
+	tagDesc.PS = {tag->GetBufferPointer(), tag->GetBufferSize()};
+	tagDesc.RTVFormats[0] = DXGI_FORMAT_R8_UNORM;
+	tagDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
+	tagDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+	auto depthDesc = tagDesc;
+	depthDesc.PS = {depth->GetBufferPointer(), depth->GetBufferSize()};
+	depthDesc.NumRenderTargets = 0;
+	depthDesc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+
+	auto* device = dxCommon_->GetDevice();
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC passes[] = {colorDesc, tagDesc, depthDesc};
+	for (size_t pass = 0; pass < _countof(passes); ++pass) {
+		for (UINT cull = 0; cull < static_cast<UINT>(CullMode::kCount); ++cull) {
+			passes[pass].RasterizerState.CullMode = ToD3D12CullMode(static_cast<CullMode>(cull));
+			if (FAILED(device->CreateGraphicsPipelineState(&passes[pass],
+				IID_PPV_ARGS(occlusionPipelineStates_[pass][cull].ReleaseAndGetAddressOf())))) {
+				Logger::Log("[Occlusion] Failed to create model pipeline.\n");
+				return;
+			}
+		}
+	}
+
+	// 輪郭時は通常物タグ・深度と建物深度を受け取り、棟の色合成時は一時HDR色・深度を借りる。
+	D3D12_DESCRIPTOR_RANGE ranges[4]{};
+	D3D12_ROOT_PARAMETER parameters[4]{};
+	for (UINT i = 0; i < _countof(parameters); ++i) {
+		ranges[i] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3 + i, 0, 0};
+		parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		parameters[i].DescriptorTable = {1, &ranges[i]};
+	}
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+	rootDesc.NumParameters = _countof(parameters);
+	rootDesc.pParameters = parameters;
+	Microsoft::WRL::ComPtr<ID3DBlob> signature;
+	if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr)) ||
+		FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+			IID_PPV_ARGS(occlusionCompositeRoot_.ReleaseAndGetAddressOf())))) {
+		Logger::Log("[Occlusion] Failed to create composite root signature.\n");
+		return;
+	}
+
+	auto compositeDesc = modelDesc;
+	compositeDesc.pRootSignature = occlusionCompositeRoot_.Get();
+	compositeDesc.InputLayout = {};
+	compositeDesc.VS = {fullscreen->GetBufferPointer(), fullscreen->GetBufferSize()};
+	compositeDesc.PS = {composite->GetBufferPointer(), composite->GetBufferSize()};
+	compositeDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	compositeDesc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+		D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
+	auto& stencil = compositeDesc.DepthStencilState;
+	stencil.DepthEnable = FALSE;
+	stencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+	stencil.StencilEnable = TRUE;
+	stencil.StencilReadMask = 1;
+	stencil.StencilWriteMask = 0;
+	stencil.FrontFace = stencil.BackFace = {
+		D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL};
+	occlusionReady_ = SUCCEEDED(device->CreateGraphicsPipelineState(&compositeDesc,
+		IID_PPV_ARGS(occlusionCompositePipeline_.ReleaseAndGetAddressOf())));
+	if (!occlusionReady_) Logger::Log("[Occlusion] Failed to create composite pipeline.\n");
+
+	// 新しい層一式の失敗時も、上で準備した既存Bayer経路を使える。
+	Microsoft::WRL::ComPtr<IDxcBlob> surface, blend, outline;
+	if (!compile(L"FadeBuildingLayer", surface) || !compile(L"FadeBuildingComposite", blend)) {
+		Logger::Log("[BuildingFade] " + diagnostic);
+		return;
+	}
+	auto layerDesc = modelDesc;
+	layerDesc.PS = {surface->GetBufferPointer(), surface->GetBufferSize()};
+	// 等深度では最初に受理されたSubMeshの色を残す。
+	layerDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+	layerDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+	layerDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
+	for (UINT cull = 0; cull < static_cast<UINT>(CullMode::kCount); ++cull) {
+		layerDesc.RasterizerState.CullMode = ToD3D12CullMode(static_cast<CullMode>(cull));
+		if (FAILED(device->CreateGraphicsPipelineState(&layerDesc,
+			IID_PPV_ARGS(occlusionPipelineStates_[static_cast<size_t>(OcclusionPass::FadeLayer)][cull].ReleaseAndGetAddressOf())))) {
+			Logger::Log("[BuildingFade] Failed to create layer pipeline.\n");
+			return;
+		}
+	}
+
+	// 深度はSRVで読む。連続合成はいずれもDSVを結合せず、主HDRのRGBだけ更新する。
+	stencil.StencilEnable = FALSE;
+	compositeDesc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+	auto& target = compositeDesc.BlendState.RenderTarget[0];
+	target.BlendEnable = TRUE;
+	target.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+	target.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+	target.BlendOp = D3D12_BLEND_OP_ADD;
+	compositeDesc.PS = {blend->GetBufferPointer(), blend->GetBufferSize()};
+	fadeReady_ = SUCCEEDED(device->CreateGraphicsPipelineState(&compositeDesc,
+		IID_PPV_ARGS(fadeCompositePipeline_.ReleaseAndGetAddressOf())));
+	if (!fadeReady_) {
+		Logger::Log("[BuildingFade] Failed to create blend pipeline.\n");
+		return;
+	}
+	if (compile(L"FadeBuildingOutline", outline)) {
+		compositeDesc.PS = {outline->GetBufferPointer(), outline->GetBufferSize()};
+		if (SUCCEEDED(device->CreateGraphicsPipelineState(&compositeDesc,
+			IID_PPV_ARGS(continuousOutlinePipeline_.ReleaseAndGetAddressOf())))) return;
+	}
+	Logger::Log("[BuildingFade] Could not prepare continuous outline pipeline.\n");
 }
 
 void Object3dCommon::GenerateSkinningGraphicsPipeline() {

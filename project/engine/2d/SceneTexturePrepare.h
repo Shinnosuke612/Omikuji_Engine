@@ -24,7 +24,7 @@ struct SceneTextureCpuSource {
 struct SceneTextureCpuResult {
 	TextureManager::DecodedTexture texture;
 	bool mipFallbackUsed = false;
-	// GPU要求時もtextureは実CPU payloadのmip1。下位段の完成はDIRECT receiptが保証する。
+	// GPU 生成を要求した場合、texture に含まれるのは mip0 のみ。下位 mip の完成は DIRECT の完了通知で確認する。
 	SceneTextureMipPolicy mipPolicy = SceneTextureMipPolicy::CpuComplete;
 };
 
@@ -44,8 +44,9 @@ struct SceneTextureCpuTiming {
 	const char* gpuDecision = "not_evaluated";
 };
 
-// Job完了まで借用。decodedBytes=0は検査なし。finalBytes=0ならdecodedBytesを最終上限にも使う。
-// finalBytes指定時は見積もり済みPNG/JPEGのwidth/height/配列/mip数と生成先上界をmip確保前にも照合する。
+// limits と取消フラグは Job が終わるまで有効にする。finalBytes が 0 のときは decodedBytes を最終上限にも使う。
+// 両方が 0 の場合は容量検査を省略する。HDR 環境は一体処理の完了後に最終容量を確認する。
+// HDR 以外で finalBytes を指定する場合は予約時の width、height、decodedBytes も渡す。単一画像・単一 mip の前提と生成先の容量を追加確保の前に照合する。
 // 取消はCPU段階間で観測し、実行中のdecoder自体を中断しない。worker内で予算を待たない。
 struct SceneTextureCpuLimits {
 	uint64_t width = 0, height = 0, decodedBytes = 0, finalBytes = 0;
@@ -61,9 +62,10 @@ struct SceneTextureCpuLimits {
 // 灰色は選別済みbase color用。formatHintを無視し、必要なら元PNGを再decodeする。
 // HDR環境は変換済みmipを保持し、失敗を元画像で代用しない（fallbackフラグfalse）。
 // 未知enum/無効入力はFailed。UnsupportedRecipe値は既存API互換のため保持する。
-// diagnosticは今回結果に更新（内部診断用）。確保例外は伝播し、outは維持する。
+// diagnostic は内部診断用。成功するとクリアする。取消・予約超過の判定では診断を設定しない。
+// 確保例外は伝播し、out は維持する。
 // PreparedはCPU準備成功だけを示し、COPY対応formatやScene完了を保証しない。
-// timingは任意の借用出力で、失敗/例外時も試行済みの区間だけ更新する。outの成功時置換は不変。
+// timing は任意の出力。呼び出し開始時に初期化し、失敗や例外までに開始した計測区間も記録する。
 // 時間はsteady_clockのmicroseconds。HDR合算はdecode/mipの各時間へ重複計上しない。
 // limitsの予約超過はReservationExceeded、段階間の取消はCancelled。どちらもoutを保持する。
 SceneTextureCpuStatus TryPrepareSceneTexture(

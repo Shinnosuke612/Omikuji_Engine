@@ -2,11 +2,15 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+#if defined(DEVELOPMENT)
+#include <chrono>
+#endif
 
 #include "SceneInstance.h"
 #include "SceneMenuRuntime.h"
@@ -15,19 +19,29 @@
 #include "ScenePreparationDiagnostic.h"
 #include "SceneReplayHistory.h"
 #include "SceneReplayPresentation.h"
+#include "../math/Vector2.h"
 
 class AbstractSceneFactory;
 class BaseScene;
+class EditorSession;
 class SceneCatalog;
 class SceneDocument;
+class SceneRenderTarget;
+struct SceneLiveWeaponTrailDraw;
+struct RaymarchVolumeDrawItem;
+struct RaymarchTrailVolumeView;
+struct SceneDescriptor;
 struct SceneEntity;
 struct ScenePostProcessSettings;
+struct SceneWeaponSwapPostEffectSettings;
 struct SceneViewEffectClock;
 struct SceneDeathReplayStatus;
 struct SceneEnemyPositioningStatus;
 struct SceneRunUpgradeModifiers;
+struct SceneUpgradeToken;
 struct SceneAttackDefinition;
 struct SceneAttackRecoveryTiming;
+struct DirectFrameResult;
 class SceneExecutionContext;
 struct ScenePrepareToken;
 struct ScenePrepareRequest;
@@ -56,6 +70,18 @@ public:
 	void Update(float deltaTime);
 	// Gameはこの準備後、Audio停止理由を反映してからUpdateする。Update単独でも準備する。
 	void PrepareGameUpdate(float deltaTime);
+	// 描画したActive Instanceと同じフレームのPresentが成功した時だけ先頭姿勢を解放する。
+	void NotifyOpeningFramePresented(SceneInstanceId id) noexcept;
+#if defined(DEVELOPMENT)
+	// すべてmain限定。Editorを人が開いていた時間をPlayの待ち時間に加えない。
+	static void BeginTitleProcessTiming() noexcept;
+	static void MarkTitleEditorPlay() noexcept;
+	void ObserveTitleBackground(const SceneDocument& visuals, bool ready) noexcept;
+	void CancelTitleBackgroundTiming() noexcept;
+	void MarkTitleGameStart(SceneInstanceId destination, std::chrono::steady_clock::time_point received) noexcept;
+	void NotifyGameplayControlsAvailable(SceneInstanceId id) noexcept;
+	bool NeedsTitlePresentationTiming(SceneInstanceId id) const noexcept;
+#endif
 	// 全Instanceが表示専用Pause更新に対応する場合だけ許可。部分停止は行わない。
 	bool CanPauseGame() const;
 	bool IsGamePaused() const { return gamePaused_; }
@@ -79,6 +105,15 @@ public:
 
 	// main限定。準備中は現Sceneを保持し、表示証跡に対応する候補だけをCommitする。
 	bool SetScenePreparationProjectEpoch(uint64_t epoch);
+	// Development Editの別Scene明示Open。成功時だけSessionとActive Instanceを同時に採用。
+	bool OpenProgressiveEditScene(EditorSession&, const SceneDescriptor&, bool discardUnsavedChanges);
+	bool IsProgressiveEditScene() const noexcept;
+	const std::string* GetProgressiveEditAssetFailure() const noexcept;
+	// Play待機中は、既存のGPU搬送を回収する間だけ新規受付を止める。
+	void SuspendProgressiveEditPreparation(bool suspended) noexcept;
+	bool IsProgressiveEditTransferDrained() const noexcept;
+	void NotifyProgressiveEditFramePresented() noexcept;
+	bool IsProgressiveEditDrawable(uint64_t entity, bool ui) const;
 	bool BeginScenePreparation(const ScenePrepareRequest&, ScenePrepareToken& out);
 	bool PollScenePreparation(ScenePrepareToken, ScenePrepareStatus& out) const;
 	bool BeginPresentDestination(ScenePrepareToken);
@@ -125,10 +160,22 @@ public:
 	// Editor構図確認のCameraはこのDraw中だけ借用。通常呼出しの選択Cameraは維持。
 	// Scene描画を記録する前に、同フレームのserialを全描画対象へ渡す。
 	void BeginRenderFrame(uint64_t serial);
-	void Draw(Camera* editorCamera = nullptr);
+	void Draw(Camera* editorCamera = nullptr, SceneRenderTarget* mainTarget = nullptr,
+		uint64_t afterimageRenderSerial = 0, bool captureWeaponSelection = false,
+		const SceneLiveWeaponTrailDraw* weaponTrails = nullptr);
+	const std::vector<RaymarchVolumeDrawItem>* GetLiveRaymarchVolumes() const;
+	// ライブ主画面の帯履歴。戻り値に含むspanは同じDraw内に限って借用する。
+	bool TryGetLiveWeaponTrailVolumes(RaymarchTrailVolumeView& out) const;
 	void DrawForegroundEffects(Camera* editorCamera = nullptr);
 	bool HasScreenOverlay() const;
-	void DrawScreenOverlay(uint32_t width, uint32_t height);
+	// 現行の主Sceneだけを対象にし、表示色に主深度を借りた間だけ提出する。
+	bool HasWeaponSelectionAura() const;
+	void DrawWeaponSelectionAura();
+	void DrawScreenOverlay(uint32_t width, uint32_t height, float worldScale = 1.0f,
+		const Vector2& worldClipOffset = {}, const SceneUpgradeToken* presentedUpgrade = nullptr,
+		const std::function<void()>& compositeUpgrade = {});
+	// ライブ主画面に限る。変位単位は画面短辺に対する比率。
+	bool TryGetAttackShakeOffset(Vector2& offset) const;
 	void DrawShadow();
 	void DrawOffscreenViews();
 	void SetDeferForegroundEffects(bool defer);
@@ -207,14 +254,27 @@ public:
     void AdvanceReplayPresentation(float delta, bool allowed);
     bool PrepareReplayGameFrame(uint64_t drawSerial, float aspect, SceneReplayGameFrame& out);
     bool DrawReplayGameShadow(const SceneReplayPresentationToken& token);
-    bool DrawReplayGameWorld(const SceneReplayPresentationToken& token);
+    bool DrawReplayGameWorld(const SceneReplayPresentationToken& token, bool deferForeground,
+        const std::optional<SceneReplayParticleWaterPass>& water);
+    void DrawReplayGameForeground(const SceneReplayPresentationToken& token);
     void RejectReplayGameFrame(const SceneReplayPresentationToken& token);
     void AcceptReplayPresentationReceipt(const SceneReplayPresentationToken& token);
     // Active Sceneの完了画面だけを合成し、その表示完了を中継する。
     bool DrawReplayMenu(const SceneReplayPresentationToken&, SceneMenuSource&);
     void AcceptReplayMenuReceipt(const SceneReplayPresentationToken&, const SceneMenuSource&);
+	// 飛来／三択中の進行度とtokenを同じ現行Sceneから借りる。成功時だけoutを更新。
+	// 受領通知は飛来中、3粒を主画面へ合成した後に同じtokenで返す。
+	bool TryGetMilestoneUpgradeFlightToken(SceneUpgradeToken& out, float& progress, bool& selection) const;
+	bool DrawMilestoneUpgradeFlight(const SceneUpgradeToken&, const Camera&, float worldScale, const Vector2& worldClipOffset);
+	void AcceptMilestoneUpgradeFlightReceipt(const SceneUpgradeToken&);
+	void RejectMilestoneUpgradeFlight(const SceneUpgradeToken&);
 	void NotifyReplayGpuCompleted();
 	void CaptureReplayBeforeDraw(const SceneReplayCaptureRequest& request);
+	// CPU採取点と同じ主画面のserialに限り、GPUの借用値とDIRECT結果を同じSceneへ届ける。
+	bool QueryGpuReplayCapture(uint64_t drawSerial, SceneReplayGpuSample& out) const;
+	void RecordGpuReplayRow(const SceneReplayGpuSample& sample, const SceneReplayGpuRowView& row);
+	void CloseGpuReplayCapture(const SceneReplayGpuSample& sample);
+	void ResolveGpuReplayCapture(uint64_t drawSerial, const DirectFrameResult& result);
 	bool TryGetReplayHistoryStatus(const SceneDocument& document, uint64_t id, SceneReplayHistoryStatus& out) const;
 	bool TryGetDeathReplayStatus(const SceneDocument& document, uint64_t id, SceneDeathReplayStatus& out) const;
 	bool TryGetRuntimeFlag(const SceneDocument& document, uint64_t entityId,
@@ -225,6 +285,12 @@ public:
 		ScenePostProcessSettings& settings,
 		uint64_t& generation
 	) const;
+	// 遷移中を除き、公開済みの現行Sceneから値を取得する。runSerialはインスタンス内の持替開始ID。
+	bool TryGetWeaponSwapPostEffect(
+		SceneWeaponSwapPostEffectSettings& out, uint64_t& runSerial, bool& drawAfterimages) const;
+	// 成功時のfadeProgressは更新終端の平滑化済み0～1。照会で時計は進めない。
+	bool TryGetWeaponSwapPostEffect(
+		SceneWeaponSwapPostEffectSettings& out, uint64_t& runSerial, bool& drawAfterimages, float& fadeProgress) const;
 	// Active Sceneの成功時だけ値とinstanceをコピーする。失敗時は両outとも不変。
 	bool TryGetActiveViewEffectClock(SceneViewEffectClock& out, SceneInstanceId& instanceId) const;
 	SceneInstanceId GetActiveSceneInstanceId() const {
@@ -246,6 +312,9 @@ public:
 private:
 	struct PreparationTransaction;
 	std::unique_ptr<PreparationTransaction> preparation_;
+	struct ProgressiveEditWork;
+	std::unique_ptr<ProgressiveEditWork> progressiveEditWork_;
+	ScenePreparePumpResult PumpPreparationTransaction(const ScenePrepareBudget&);
 	uint64_t preparationEpoch_ = 0;
 	uint64_t nextPreparationGeneration_ = 0;
 	bool IsPreparationSourceLive() const noexcept;

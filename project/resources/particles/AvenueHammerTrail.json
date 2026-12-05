@@ -1,0 +1,15 @@
+{
+  "effectKind": "WeaponTrail",
+  "version": 1,
+  "weaponTrail": {
+    "textureFilePath": "resources/circle.png",
+    "color": [
+      1,
+      0.47,
+      0.09
+    ],
+    "opacity": 0.76,
+    "blendMode": "Add",
+    "lifetimeSeconds": 0.2
+  }
+}

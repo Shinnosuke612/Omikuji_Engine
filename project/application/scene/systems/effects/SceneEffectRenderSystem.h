@@ -38,13 +38,14 @@ public:
 		deferForegroundEffects_ = defer;
 	}
 	// 保持条件は描画する各Viewから渡す。水面前後のPassでも同じ条件をGPU粒子へ届ける。
+	// componentGpuSceneは主画面のScene識別。Gameの主画面記録区間だけ専用実体を描く。
 	void DrawScenePass(
 		SceneDocument* document,
 		Camera* camera,
 		uint64_t skipEntityId,
 		SceneEnvironmentSystem& environmentSystem,
 		SceneObjectSystem& objectSystem,
-		bool advanceGpuSimulation = true, bool drawSharedParticles = true
+		bool advanceGpuSimulation = true, bool drawSharedParticles = true, uint64_t componentGpuScene = 0
 	);
 	void DrawForegroundPass(
 		SceneDocument* document,
@@ -52,7 +53,7 @@ public:
 		uint64_t skipEntityId,
 		SceneEnvironmentSystem& environmentSystem,
 		SceneObjectSystem& objectSystem,
-		bool advanceGpuSimulation = true, bool drawSharedParticles = true
+		bool advanceGpuSimulation = true, bool drawSharedParticles = true, uint64_t componentGpuScene = 0
 	);
 	void Finalize();
 
@@ -61,7 +62,7 @@ private:
 		const SceneDocument* document,
 		Camera* camera,
 		bool foreground,
-		bool advanceGpuSimulation
+		bool advanceGpuSimulation, uint64_t componentGpuScene
 	) const;
 
 	std::unique_ptr<LightningRenderer> lightningRenderer_;

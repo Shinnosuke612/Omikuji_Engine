@@ -15,12 +15,14 @@ enum class EditorPlayState {
 	Paused
 };
 
+class SceneCatalog;
 class EditorSession final : public SceneExecutionContext {
 public:
 	bool Initialize(
 		const std::string& sceneId,
 		const std::string& sceneName,
-		const std::string& sceneFilePath
+		const std::string& sceneFilePath,
+		const SceneCatalog* catalog = nullptr
 	);
 	bool OpenEditScene(
 		const std::string& sceneId,
@@ -28,6 +30,18 @@ public:
 		const std::string& sceneFilePath,
 		bool discardUnsavedChanges = false
 	);
+	// 別SceneのOpenは、旧Documentを破棄する前に採用に必要な値をすべて作る。
+	struct PreparedEditOpen {
+		SceneDocument document;
+		SceneDocument frameStart;
+		SceneMenuLayout::EditorOrderCache menuOrder;
+		std::string sceneId;
+		std::string filePath;
+	};
+	bool PrepareEditOpen(const std::string& sceneId, const std::string& sceneName,
+		const std::string& sceneFilePath, bool discardUnsavedChanges, PreparedEditOpen& out);
+	// 同じUpdateに旧Instanceを切り離した直後に呼ぶ。通常reloadは発行しない。
+	void AdoptPreparedEditOpen(PreparedEditOpen&& prepared, bool progressive = true) noexcept;
 	bool LoadRuntimeScene(
 		const std::string& sceneId,
 		const std::string& sceneFilePath
@@ -35,6 +49,9 @@ public:
 	void ExchangePreparedRuntime(std::unique_ptr<SceneRuntimeDocumentState>& state) noexcept override;
 
 	void Play();
+	bool HasDeferredPlayRequest() const noexcept { return deferredPlayRequested_; }
+	void CancelDeferredPlayRequest() noexcept { deferredPlayRequested_ = false; }
+	void StartDeferredPlay();
 	void Pause();
 	void Resume();
 	void Stop();
@@ -62,14 +79,20 @@ public:
 	const std::string& GetActiveSceneId() const override;
 	const std::string& GetSceneFilePath() const { return editSceneFilePath_; }
 	const std::string& GetActiveSceneFilePath() const override;
-	const std::string& GetLastLoadError() const { return lastLoadError_; }
+	const std::string& GetLastLoadError() const override { return lastLoadError_; }
+	// 参照の修正が必要なPlay拒否を、起動ショートカットとEditorボタン共通の一回限りの通知へ渡す。
+	bool ConsumeVisualReferencePlayError(std::string& diagnostic);
 	void RequestSceneReload() { reloadRequested_ = true; }
 
 	bool ConsumeReloadRequest();
 
 private:
 	void PushUndoSnapshot(const SceneDocument& snapshot);
+	bool PrepareVisualReference(SceneDocument& document);
+	bool LoadSceneCandidate(SceneDocument& document, const std::string& path);
 
+	const SceneCatalog* catalog_ = nullptr; // BootstrapがSessionより長く所有する。
+	std::string visualReferencePlayError_;
 	uint64_t editSceneEpoch_ = 0;
 	SceneDocument editDocument_;
 	std::unique_ptr<SceneRuntimeDocumentState> runtime_ = std::unique_ptr<SceneRuntimeDocumentState>(
@@ -81,6 +104,8 @@ private:
 	std::string lastLoadError_;
 	EditorPlayState state_ = EditorPlayState::Edit;
 	bool reloadRequested_ = false;
+	bool deferPlayForProgressiveEdit_ = false;
+	bool deferredPlayRequested_ = false;
 	bool editFrameActive_ = false;
 	uint64_t frameStartRevision_ = 0;
 	std::vector<SceneDocument> undoStack_;

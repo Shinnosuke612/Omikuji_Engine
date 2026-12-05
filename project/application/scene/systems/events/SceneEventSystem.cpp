@@ -179,6 +179,38 @@ namespace {
 	}
 }
 
+namespace {
+std::string ReadPickupInput(const SceneEntity& player, const char* action, bool consumeInput, bool& pressed) {
+	pressed = false;
+	const auto* component = SceneEntityQuery::FindEnabledComponent(player, "EventTrigger");
+	if (!component) return {};
+	const SceneEventBinding* request = nullptr;
+	for (const auto& binding : component->eventBindings) {
+		if (binding.executionDomain != "Gameplay" || binding.triggerType != "OnKeyPressed" ||
+			binding.actions.size() != 1 || binding.actions.front().type != action) continue;
+		if (request) return {};
+		request = &binding;
+	}
+	if (!request) return {};
+	const auto keys = ResolveSceneInputKeys(request->triggerKey, request->additionalTriggerKeys);
+	if (keys.size() != 1) return {};
+	if (consumeInput) {
+		auto* input = Input::GetInstance();
+		pressed = input && input->TriggerKey(keys.front());
+	}
+	for (const auto& key : kSceneInputKeyDefinitions) if (key.code == keys.front()) return key.name;
+	return {};
+}
+}
+
+std::string SceneEventSystem::ReadWeaponPickupInput(const SceneEntity& player, bool consumeInput, bool& pressed) const {
+	return ReadPickupInput(player, "RequestWeaponPickup", consumeInput, pressed);
+}
+
+std::string SceneEventSystem::ReadMilestonePickupInput(const SceneEntity& player, bool acceptInput, bool& pressed) const {
+	return ReadPickupInput(player, "RequestMilestoneUpgradePickup", acceptInput, pressed);
+}
+
 SceneEventResult SceneEventSystem::Update(
 	SceneDocument& document,
 	SceneStatSystem& statSystem,
@@ -223,6 +255,9 @@ SceneEventResult SceneEventSystem::Update(
 			if (binding.executionDomain != "Gameplay") {
 				continue;
 			}
+			// 拾得要求は物理・Combatの確定順を保つためRuntimeで一度だけ読む。
+			if (binding.actions.size() == 1 && (binding.actions.front().type == "RequestWeaponPickup" ||
+				binding.actions.front().type == "RequestMilestoneUpgradePickup")) continue;
 			if (!evaluateGameplay && binding.triggerType != "OnGameFlowStarted") continue;
 			BindingRuntime& state = states[index];
 			state.cooldown = (std::max)(state.cooldown - (evaluateGameplay ? deltaTime : 0.0f), 0.0f);

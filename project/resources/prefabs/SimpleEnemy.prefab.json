@@ -28,7 +28,7 @@
           "debugVisible": true,
           "enabled": true,
           "isTrigger": false,
-          "layer": 4294967295,
+          "layer": 2147483647,
           "localId": 2,
           "mask": 4294967295,
           "offset": [
@@ -118,6 +118,7 @@
               0.0
             ],
             "backAngle": 15.0,
+            "bodyAnimation": "BrawlerCharge",
             "chargeOffset": [
               0.0,
               0.0,
@@ -135,7 +136,7 @@
             "movementEasing": "EaseOut",
             "pivot": [
               0.0,
-              -1.0,
+              0.0,
               0.0
             ],
             "poseEnabled": true,
@@ -538,6 +539,41 @@
           "statsEntityId": 0,
           "statsEntityName": "",
           "type": "Health"
+        },
+        {
+          "enabled": true,
+          "localId": 1,
+          "particleRules": [
+            {
+              "particleEffectPath": "resources/particles/HitParticle.json",
+              "particleKnockbackVelocityMultiplier": 2.0,
+              "particleSpawnOffset": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "particleTrigger": "OnPlayerKnockback"
+            },
+            {
+              "particleEffectPath": "resources/particles/ring_burst.json",
+              "particleSpawnOffset": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "particleTrigger": "OnDamageReceived"
+            },
+            {
+              "particleEffectPath": "resources/particles/EnemyDeath.json",
+              "particleSpawnOffset": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "particleTrigger": "OnDeath"
+            }
+          ],
+          "type": "Particle"
         }
       ],
       "folder": false,
@@ -709,13 +745,13 @@
           "type": "OBBCollider"
         },
         {
-          "damage": 10.0,
+          "damage": 4.0,
           "damageStatId": "hp",
           "enabled": true,
           "hitPolicy": "OncePerActivation",
           "hitStopDuration": 0.0,
           "ignoreSameFaction": true,
-          "knockback": 2.5,
+          "knockback": 0.0,
           "knockbackDirectionMode": "RadialFromAttacker",
           "knockbackLocalDirection": [
             0.0,
@@ -788,48 +824,65 @@
           "environmentReflectionIntensity": 0.30000001192092896,
           "environmentReflectionOverride": false,
           "localId": 1,
-          "materialOverrides": [
-            {
-              "color": [
-                0.15000000596046448,
-                0.45000001788139343,
-                0.6000000238418579,
-                1
-              ],
-              "colorOverrideEnabled": true,
-              "enabled": true,
-              "materialName": "Material.001",
-              "texturePath": ""
-            }
-          ],
-          "modelPath": "Cube.obj",
+          "modelPath": "resources/characters/brawler/Brawler.glb",
           "type": "MeshRenderer"
-        }
+        },
+        {"blendCurve":"SmoothStep","boneClips":["resources/animations/enemy/BrawlerCharge.bone.json","resources/animations/enemy/BrawlerLightIdle.bone.json","resources/animations/enemy/BrawlerLightForward.bone.json","resources/animations/enemy/BrawlerLightBackward.bone.json","resources/animations/enemy/BrawlerLightLeft.bone.json","resources/animations/enemy/BrawlerLightRight.bone.json"],"defaultClip":0,"enabled":true,"localId":2,"loop":false,"playOnStart":false,"speed":1.0,"transitionDuration":0.0,
+          "locomotion": {
+            "enabled": true,
+            "motionOwnerEntityId": 1,
+            "idleClip": "BrawlerLightIdle",
+            "walk": { "clip": "BrawlerLightForward", "referenceSpeed": 6 },
+            "run": { "clip": "", "referenceSpeed": 1 },
+            "back": { "clip": "BrawlerLightBackward", "referenceSpeed": 3.6 },
+            "strafeLeft": { "clip": "BrawlerLightLeft", "referenceSpeed": 3 },
+            "strafeRight": { "clip": "BrawlerLightRight", "referenceSpeed": 3 }
+          },
+          "type":"Animator"}
       ],
       "folder": false,
       "folderTeamEnabled": false,
       "id": 4,
       "locked": false,
-      "modelPath": "Cube.obj",
+      "modelPath": "resources/characters/brawler/Brawler.glb",
       "name": "SimpleEnemyVisual",
       "parentId": 1,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
       "team": "",
       "transform": {
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          2.082207555,
+          2.082207555,
+          2.082207555
         ],
         "translate": [
-          0,
-          0,
-          0
+          0.0,
+          -1.0,
+          0.0
         ]
       }
     }
@@ -939,5 +992,5 @@
   },
   "sceneName": "SimpleEnemy",
   "teams": [],
-  "version": 37
+  "version": 41
 }

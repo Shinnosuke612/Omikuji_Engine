@@ -1,5 +1,6 @@
 // 役割: モデルファイルの非重複読み込みとModelキャッシュを実装する。
 #include "ModelManager.h"
+#include "../utility/Logger.h"
 #include "../base/DirectXCommon.h"
 #include "ModelCommon.h"
 #include "Model.h"
@@ -8,9 +9,7 @@
 #include <filesystem>
 #include <exception>
 
-namespace {
-
-std::string NormalizeModelKey(const std::string& filePath) {
+std::string ModelManager::NormalizeModelKey(const std::string& filePath) {
 	const std::filesystem::path requestedPath = StringUtility::ToPath(filePath);
 	std::filesystem::path normalizedPath = requestedPath;
 	if (requestedPath.is_absolute()) {
@@ -26,8 +25,6 @@ std::string NormalizeModelKey(const std::string& filePath) {
 	}
 	return key;
 }
-
-} // namespace
 
 ModelManager* ModelManager::instance = nullptr;
 
@@ -49,9 +46,15 @@ void ModelManager::Finalize(){
 }
 
 void ModelManager::LoadModel(const std::string& filePath){
+#if defined(DEVELOPMENT)
+	EnemySpawnTrace::Timer load(EnemySpawnTrace::Stage::LoadModel);
+#endif
 	const std::string modelKey = NormalizeModelKey(filePath);
 //読み込み済みモデルを検索
 	if(models.contains(modelKey) || failedModels.contains(modelKey)){
+#if defined(DEVELOPMENT)
+		EnemySpawnTrace::RecordCache(models.contains(modelKey) ? "hit" : "failed-cache");
+#endif
 		//読み込み済みなら早期return
 		return;
 	}
@@ -64,12 +67,18 @@ void ModelManager::LoadModel(const std::string& filePath){
 		modelFilePath
 	)) {
 		failedModels.insert(modelKey);
+#if defined(DEVELOPMENT)
+		EnemySpawnTrace::RecordCache("miss-failed");
+#endif
 		return;
 	}
 
 	//モデルをmapコンテナに格納する
 	failedModels.erase(modelKey);
 	models.insert(std::make_pair(modelKey, std::move(model)));
+#if defined(DEVELOPMENT)
+	EnemySpawnTrace::RecordCache("miss-loaded");
+#endif
 }
 
 void ModelManager::ClearFailedModelCache() {

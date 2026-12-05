@@ -2,6 +2,8 @@
 #include "ParticleEmitter.h"
 #include "ParticleManager.h"
 
+#include <cmath>
+
 namespace {
 
 constexpr float kMinEmitterFrequency = 1.0f / 60.0f;
@@ -18,7 +20,11 @@ void ParticleEmitter::Initialize(ParticleManager* particleManager, const std::st
 }
 
 void ParticleEmitter::Update(){
-	if(!isActive_){
+	Update(deltaTime_);
+}
+
+void ParticleEmitter::Update(float step) {
+	if (!isActive_ || !std::isfinite(step) || step <= 0.0f) {
 		return;
 	}
 
@@ -31,7 +37,7 @@ void ParticleEmitter::Update(){
 	}
 
 	frequency_ = NormalizeFrequency(frequency_);
-	frequencyTime_ += deltaTime_;
+	frequencyTime_ += step;
 	while(frequencyTime_ >= frequency_){
 		Emit();
 		frequencyTime_ -= frequency_;
@@ -66,7 +72,7 @@ void ParticleEmitter::Emit(){
 		return;
 	}
 
-	particleManager_->Emit(groupName_, transform_.translate, spawnSize_, count_, behavior_);
+	particleManager_->Emit(groupName_, transform_.translate, spawnSize_, count_, behavior_, spawnRegion_);
 	if (lightning_.enabled) {
 		particleManager_->QueueLightning(lightning_, transform_.translate);
 	}

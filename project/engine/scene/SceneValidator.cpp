@@ -10,17 +10,151 @@
 #include "SceneInputKey.h"
 #include "ScenePrefabAnimationEvaluator.h"
 #include "../Audio/Audio.h"
+#include "../3d/ModelManager.h"
+#include "../3d/Model.h"
+#include "../particle/ParticleEffectResource.h"
 #include "../utility/EditableResourcePath.h"
 #include "../utility/StringUtility.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <exception>
 #include <cmath>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+
+const char* SceneValidator::GameCameraOptionsIssue(const SceneDocument& document, const SceneEntity& owner,
+	const SceneComponent& settings, uint64_t editedId) {
+	using namespace SceneEntityQuery;
+	const auto* panel = FindEnabledComponent(owner, "MenuPanel");
+	if (std::count_if(owner.components.begin(), owner.components.end(), [](const auto& c) {
+		return c.type == "GameCameraOptions";
+	}) > 1) return "MenuRuntime:CameraOptionsDuplicate";
+	const auto visibleOverlay = [&](uint64_t id) {
+		SceneUILayout::Layout layout;
+		return SceneUILayout::Resolve(document, id, layout) && layout.visible && layout.renderSpace == "ScreenOverlay";
+	};
+	if (!panel || panel->menuInitiallyOpen || panel->menuInputMode != "Standard" ||
+		panel->menuCancelMode != "Close" || !visibleOverlay(owner.id)) return "MenuRuntime:CameraOptionsPanel";
+	// メニュースタックに積むパネルは、別パネルの子として配置しない。
+	const auto* parent = document.FindEntity(owner.parentId);
+	for (size_t depth = 0; parent && depth <= document.GetEntities().size(); ++depth) {
+		if (FindComponent(*parent, "MenuPanel")) return "MenuRuntime:CameraOptionsPanel";
+		parent = document.FindEntity(parent->parentId);
+	}
+
+	const auto items = [](const SceneComponent& options) {
+		return std::array<uint64_t, 7>{options.cameraOptionsSensitivityItemId, options.cameraOptionsInvertPitchItemId,
+			options.cameraOptionsInvertYawItemId, options.cameraOptionsDefaultsItemId,
+			options.cameraOptionsApplyItemId, options.cameraOptionsBackItemId, options.cameraOptionsHpDisplayItemId};
+	};
+	const auto ids = items(settings);
+	const auto check = [editedId](uint64_t id) { return !editedId || id == editedId; };
+	// 子の項目・文字は別のMenuPanelをまたげない。閉じたパネルの保存時にも所属は変わらない。
+	const auto belongsToPanel = [&](uint64_t id) {
+		for (size_t depth = 0; id && depth <= document.GetEntities().size(); ++depth) {
+			const auto* entity = document.FindEntity(id);
+			if (!entity) return false;
+			if (id == owner.id) return true;
+			if (!entity->active || FindComponent(*entity, "MenuPanel")) return false;
+			id = entity->parentId;
+		}
+		return false;
+	};
+	const auto labelId = [&](uint64_t id) -> uint64_t {
+		const auto* entity = document.FindEntity(id);
+		const auto* item = entity ? FindEnabledComponent(*entity, "MenuItem") : nullptr;
+		return item ? (item->menuLabelEntityId ? item->menuLabelEntityId : id) : 0;
+	};
+	const auto validText = [&](uint64_t id) {
+		const auto* entity = document.FindEntity(id);
+		const auto* text = entity ? FindEnabledComponent(*entity, "TextRenderer") : nullptr;
+		if (!text || !belongsToPanel(id)) return false;
+		if (!SceneUILayout::IsUIEntity(document, *entity)) return text->textRenderSpace == "ScreenOverlay";
+		return visibleOverlay(id);
+	};
+
+	std::unordered_map<uint64_t, size_t> registrations;
+	for (const auto& entity : document.GetEntities()) {
+		const auto* menu = FindComponent(entity, "MenuPanel");
+		if (menu) for (auto id : menu->menuItemEntityIds) ++registrations[id];
+	}
+	std::unordered_set<uint64_t> checkedTexts;
+	std::vector<uint64_t> allTexts;
+	for (size_t itemIndex = 0; itemIndex < ids.size(); ++itemIndex) {
+		const auto id = ids[itemIndex];
+		if (!id) {
+			if (!editedId && itemIndex != ids.size() - 1) return "MenuRuntime:CameraOptionsMissing";
+			continue;
+		}
+		const auto* entity = document.FindEntity(id);
+		const auto* item = entity ? FindEnabledComponent(*entity, "MenuItem") : nullptr;
+		const auto label = labelId(id);
+		if (check(id)) {
+			if (std::count(ids.begin(), ids.end(), id) != 1 || settings.cameraOptionsStatusTextId == id)
+				return "MenuRuntime:CameraOptionsDuplicate";
+			if (!item || !item->menuInteractable || id == owner.id || !belongsToPanel(id) ||
+				!visibleOverlay(id) || registrations[id] != 1 ||
+				std::count(panel->menuItemEntityIds.begin(), panel->menuItemEntityIds.end(), id) != 1)
+				return "MenuRuntime:CameraOptionsItem";
+			if (!validText(label) || (label != id && !document.IsDescendantOf(label, id)))
+				return "MenuRuntime:CameraOptionsLabel";
+			checkedTexts.insert(label);
+		}
+		if (label) allTexts.push_back(label);
+	}
+	const auto status = settings.cameraOptionsStatusTextId;
+	if (check(status)) {
+		if (!status) return "MenuRuntime:CameraOptionsMissing";
+		if (!validText(status)) return "MenuRuntime:CameraOptionsStatus";
+		if (std::find(ids.begin(), ids.end(), status) != ids.end()) return "MenuRuntime:CameraOptionsDuplicate";
+		checkedTexts.insert(status);
+	}
+	if (status) allTexts.push_back(status);
+	for (auto id : checkedTexts)
+		if (std::count(allTexts.begin(), allTexts.end(), id) != 1) return "MenuRuntime:CameraOptionsLabel";
+
+	// Runtimeが受理する決定通知と、動的に書き換える文字を他の機能に兼用しない。
+	for (const auto& source : document.GetEntities()) for (const auto& component : source.components) {
+		if (!component.enabled) continue;
+		if (component.type == "GamePause" && (source.id == owner.id || component.gamePausePanelEntityId == owner.id))
+			return "MenuRuntime:CameraOptionsPause";
+		if (component.type == "EventTrigger") for (const auto& binding : component.eventBindings) {
+			if (binding.executionDomain != "UI" || binding.actions.empty()) continue;
+			if ((binding.triggerType == "OnMenuItemConfirmed" && binding.targetEntityId && check(binding.targetEntityId) &&
+				std::find(ids.begin(), ids.end(), binding.targetEntityId) != ids.end()) ||
+				(binding.triggerType == "OnMenuCancelled" && binding.targetEntityId == owner.id))
+				return "MenuRuntime:CameraOptionsEvent";
+		}
+		if (component.type == "StatTextDisplay" && checkedTexts.contains(source.id)) return "MenuRuntime:CameraOptionsWriter";
+		if (component.type == "GameFlowDirector") for (auto id : {component.gameFlowIntroTextEntityId,
+			component.gameFlowCountdownTextEntityId, component.gameFlowPhaseTextEntityId, component.gameFlowTimerTextEntityId,
+			component.gameFlowRemainingTextEntityId, component.gameFlowResultTimeTextEntityId})
+			if (checkedTexts.contains(id)) return "MenuRuntime:CameraOptionsWriter";
+		if (component.type == "WeaponHud" && (checkedTexts.contains(component.weaponHudPickupPromptEntityId) ||
+			checkedTexts.contains(component.weaponHudLastHitTextEntityId))) return "MenuRuntime:CameraOptionsWriter";
+		if (component.type == "UpgradeSelection") for (const auto& slot : component.upgradeSlots) {
+			if (checkedTexts.contains(slot.summaryTextEntityId) || checkedTexts.contains(slot.titleTextEntityId) ||
+				checkedTexts.contains(slot.descriptionTextEntityId)) return "MenuRuntime:CameraOptionsWriter";
+		}
+		if (component.type == "PostProcessProfileManager") {
+			if (checkedTexts.contains(component.postProcessStatusTextEntityId)) return "MenuRuntime:CameraOptionsWriter";
+			if (!component.postProcessStatusTextEntityId && !component.postProcessStatusTextEntityName.empty())
+				for (auto id : checkedTexts)
+					if (document.FindEntity(id)->name == component.postProcessStatusTextEntityName) return "MenuRuntime:CameraOptionsWriter";
+		}
+		if (component.type == "GameCameraOptions" && source.id != owner.id) {
+			if (checkedTexts.contains(component.cameraOptionsStatusTextId)) return "MenuRuntime:CameraOptionsWriter";
+			for (auto id : items(component))
+				if (checkedTexts.contains(labelId(id))) return "MenuRuntime:CameraOptionsWriter";
+		}
+	}
+	return "";
+}
 
 std::string SceneValidator::UpgradeSelectionIssue(const SceneDocument& document, uint64_t panelId,
 	const std::vector<SceneUpgradePoolEntry>* pool) {
@@ -41,9 +175,12 @@ std::string SceneValidator::UpgradeSelectionIssue(const SceneDocument& document,
 	const auto* definitions = component(selection->upgradePlayerEntityId, "RunUpgrade");
 	if (!player || player->id != selection->upgradePlayerEntityId || !definitions ||
 		!component(player->id, "PlayerBehavior") || !component(player->id, "Health")) return "UpgradeSelection:Player";
-	std::unordered_set<std::string> definitionIds;
-	for (const auto& entry : definitions->runUpgradeEntries)
-		if (*entry.ValidationIssue() || entry.name.empty() || !definitionIds.insert(entry.id).second) return "UpgradeSelection:Definitions";
+	std::unordered_map<std::string, bool> flightAttackById;
+	for (const auto& entry : definitions->runUpgradeEntries) {
+		const bool flightAttack = entry.effect == SceneRunUpgradeDefinition::kWeaponFlightAttackEffect;
+		if (*entry.ValidationIssue() || entry.name.empty() || !flightAttackById.emplace(entry.id, flightAttack).second)
+			return "UpgradeSelection:Definitions";
+	}
 	auto below = [&](uint64_t id, uint64_t root) { return id != root && document.IsDescendantOf(id, root); };
 	auto item = [&](uint64_t id) {
 		const auto* c = component(id, "MenuItem");
@@ -56,7 +193,10 @@ std::string SceneValidator::UpgradeSelectionIssue(const SceneDocument& document,
 		}
 		return true;
 	};
-	if (!item(selection->upgradeConfirmItemEntityId) || menu->menuItemEntityIds.size() != 4) return "UpgradeSelection:Slots";
+	const auto details = selection->upgradeDetailsItemEntityId;
+	if (!item(selection->upgradeConfirmItemEntityId)) return "UpgradeSelection:Slots";
+	if (menu->menuItemEntityIds.size() != (details ? 5u : 4u))
+		return details ? "UpgradeSelection:Details" : "UpgradeSelection:Slots";
 	SceneUILayout::Layout confirmLayout;
 	if (!component(selection->upgradeConfirmItemEntityId, "UITransform") ||
 		!SceneUILayout::Resolve(document, selection->upgradeConfirmItemEntityId, confirmLayout) ||
@@ -90,8 +230,28 @@ std::string SceneValidator::UpgradeSelectionIssue(const SceneDocument& document,
 	}
 	for (uint64_t a : menu->menuItemEntityIds) for (uint64_t b : menu->menuItemEntityIds)
 		if (a != b && below(a,b)) return "UpgradeSelection:Slots";
+	if (details) {
+		SceneUILayout::Layout layout;
+		const auto* toggle = component(details, "MenuItem");
+		const auto label = toggle && toggle->menuLabelEntityId ? toggle->menuLabelEntityId : details;
+		if (!item(details) || refs.contains(details) || refs.contains(label) || !component(details, "UITransform") ||
+			!SceneUILayout::Resolve(document, details, layout) || !layout.visible || layout.renderSpace != "ScreenOverlay" ||
+			!component(label, "TextRenderer") || (label != details && !below(label, details)))
+			return "UpgradeSelection:Details";
+		textIds.insert(label);
+		// 詳細ボタンの通知は専用処理が消費する。既存の選択・確定Actionと重ねない。
+		for (const auto& e : document.GetEntities()) {
+			const auto* events = FindEnabledComponent(e, "EventTrigger");
+			if (!events) continue;
+			for (const auto& binding : events->eventBindings) {
+				if (binding.executionDomain == "UI" && binding.triggerType == "OnMenuItemConfirmed" &&
+					binding.targetEntityId == details && !binding.actions.empty()) return "UpgradeSelection:Details";
+			}
+		}
+	}
 	// 毎フェーズ再利用できるUI通知だけを受理。未配線を操作不能な停止画面として開かない。
 	for (uint64_t itemId : menu->menuItemEntityIds) {
+		if (itemId == details) continue;
 		bool wired = false;
 		const char* actionType = itemId == selection->upgradeConfirmItemEntityId ? "ConfirmRunUpgrade" : "SelectRunUpgrade";
 		for (const auto& e : document.GetEntities()) {
@@ -118,12 +278,19 @@ std::string SceneValidator::UpgradeSelectionIssue(const SceneDocument& document,
 		}
 	}
 	if (pool) {
-		std::unordered_set<std::string> ids; size_t eligible = 0;
+		std::unordered_set<std::string> ids;
+		size_t repeatableCount = 0;
+		bool hasFlightAttack = false;
 		for (const auto& entry : *pool) {
-			if (!definitionIds.contains(entry.id) || !ids.insert(entry.id).second || !std::isfinite(entry.weight) || entry.weight < 0) return "UpgradeSelection:Pool";
-			if (entry.weight > 0) ++eligible;
+			const auto definition = flightAttackById.find(entry.id);
+			if (definition == flightAttackById.end() || !ids.insert(entry.id).second || !std::isfinite(entry.weight) || entry.weight < 0)
+				return "UpgradeSelection:Pool";
+			if (entry.weight == 0) continue;
+			if (definition->second) hasFlightAttack = true;
+			else ++repeatableCount;
 		}
-		if (eligible < 3) return "UpgradeSelection:Pool";
+		// 飛来攻撃の取得後も三択を出せるよう、再抽選に残る候補数を検証する。
+		if (repeatableCount < 3) return hasFlightAttack ? "UpgradeSelection:FlightAttackPool" : "UpgradeSelection:Pool";
 	}
 	return {};
 }
@@ -177,6 +344,108 @@ bool AttackGeometryTarget(const SceneDocument& document, const SceneEntity* enti
 			mode == "ThreeDPointDownmix" || mode == "ThreeDStereoArea";
 	}
 
+	bool IsAudioResourceReferenceAvailable(const std::string& value) {
+		if (value.find('\0') != std::string::npos) return false;
+		try {
+			const auto path = StringUtility::ToPath(value);
+			if (path.has_root_path() || path.empty() || *path.begin() != L"resources") return false;
+			for (const auto& part : path) if (part == L"..") return false;
+			std::wstring extension = path.extension().native();
+			std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t c) {
+				return c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+			});
+			if (extension != L".wav" && extension != L".mp3" && extension != L".aac" && extension != L".m4a") return false;
+			std::error_code error;
+			return std::filesystem::is_regular_file(EditableResourcePath::ResolveResource(path), error) && !error;
+		} catch (const std::exception&) {
+			return false;
+		}
+	}
+
+	const char* MilestonePickupPrefabIssue(const SceneDocument& document, const SceneEntity& root,
+		const SceneComponent& pickup) {
+		if (root.parentId || !root.active || !pickup.enabled ||
+			std::count_if(document.GetEntities().begin(), document.GetEntities().end(),
+				[](const SceneEntity& entity) { return entity.parentId == 0; }) != 1)
+			return "FlowPreparation:MilestonePickupRoot";
+		for (const auto& entity : document.GetEntities()) {
+			for (const auto& component : entity.components) {
+				if (&component != &pickup && component.type == "MilestoneUpgradePickup")
+					return "FlowPreparation:MilestonePickupRoot";
+			}
+		}
+		if (!std::isfinite(pickup.milestonePickupRadius) || pickup.milestonePickupRadius <= 0.0f)
+			return "FlowPreparation:MilestonePickupRadius";
+		// 実行側はこのPrefabローカルIDの枝だけを手元へ動かし、床のルートを保持する。
+		constexpr uint64_t visualsLocalId = 5;
+		const auto* visuals = document.FindEntity(visualsLocalId);
+		if (!visuals || visuals->parentId != root.id || !visuals->active ||
+			!std::any_of(document.GetEntities().begin(), document.GetEntities().end(), [&](const SceneEntity& child) {
+				const auto* mesh = SceneEntityQuery::FindEnabledComponent(child, "MeshRenderer");
+				return child.id != visualsLocalId && mesh && !mesh->modelPath.empty() &&
+					document.IsDescendantOf(child.id, visualsLocalId) && SceneEntityQuery::IsEntityActiveInHierarchy(document, child);
+			})) return "FlowPreparation:MilestonePickupVisuals";
+		const auto* animator = SceneEntityQuery::FindEnabledComponent(root, "PrefabAnimator");
+		if (!animator) return "FlowPreparation:MilestonePickupClips";
+		for (const std::string_view name : {"Spawn", "Idle", "Collect"}) {
+			const auto matches = [&](const ScenePrefabAnimationClip& clip) { return clip.name == name; };
+			const auto clip = std::find_if(animator->prefabAnimationClips.begin(), animator->prefabAnimationClips.end(), matches);
+			if (clip == animator->prefabAnimationClips.end() || clip->loop != (name == "Idle") ||
+				std::find_if(clip + 1, animator->prefabAnimationClips.end(), matches) != animator->prefabAnimationClips.end())
+				return "FlowPreparation:MilestonePickupClips";
+		}
+		return nullptr;
+	}
+
+	const char* CheckMilestonePickupPrefabReference(const std::string& reference) {
+		if (!reference.ends_with(".prefab.json") || reference.find('\0') != std::string::npos)
+			return "FlowPreparation:MilestonePickupPrefab";
+		try {
+			const auto path = StringUtility::ToPath(reference);
+			if (path.has_root_path() || *path.begin() != L"resources") return "FlowPreparation:MilestonePickupPrefab";
+			for (const auto& part : path) if (part == L"..") return "FlowPreparation:MilestonePickupPrefab";
+			SceneDocument prefab;
+			if (!prefab.Load(StringUtility::ToUtf8(EditableResourcePath::ResolveResource(path))))
+				return "FlowPreparation:MilestonePickupPrefab";
+			for (const auto& root : prefab.GetEntities()) {
+				if (root.parentId) continue;
+				const auto* pickup = SceneEntityQuery::FindComponent(root, "MilestoneUpgradePickup");
+				if (pickup) return MilestonePickupPrefabIssue(prefab, root, *pickup);
+				break;
+			}
+		} catch (const std::exception&) {
+			return "FlowPreparation:MilestonePickupPrefab";
+		}
+		return "FlowPreparation:MilestonePickupRoot";
+	}
+
+	// パネルが参照する実Playerの押下端を一つに絞り、他のGameplay行とのFの共有を拒む。
+	bool HasMilestonePickupBinding(const SceneDocument& document, uint64_t playerId) {
+		const auto fKey = ResolveSceneInputKey("F");
+		int validBindings = 0;
+		for (const auto& entity : document.GetEntities()) {
+			if (!SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) continue;
+			for (const auto& component : entity.components) {
+				if (!component.enabled || component.type != "EventTrigger") continue;
+				for (const auto& binding : component.eventBindings) {
+					const bool pickup = std::any_of(binding.actions.begin(), binding.actions.end(), [](const auto& action) {
+						return action.type == "RequestMilestoneUpgradePickup";
+					});
+					const auto keys = ResolveSceneInputKeys(binding.triggerKey, binding.additionalTriggerKeys);
+					const bool gameplayPress = binding.executionDomain == "Gameplay" && binding.triggerType == "OnKeyPressed";
+					if (pickup) {
+						if (entity.id != playerId || !gameplayPress || keys.size() != 1 || keys.front() != fKey ||
+							binding.actions.size() != 1) return false;
+						++validBindings;
+					} else if (gameplayPress && !binding.actions.empty() && std::find(keys.begin(), keys.end(), fKey) != keys.end()) {
+						return false;
+					}
+				}
+			}
+		}
+		return validBindings == 1;
+	}
+
 	std::string DescribeAudioChannelMismatch(
 		const std::string& spatialMode,
 		uint32_t channelCount
@@ -198,6 +467,217 @@ bool AttackGeometryTarget(const SceneDocument& document, const SceneEntity* enti
 	}
 }
 
+const char* AnimatorLocomotionClipIssue(const SceneAnimatorLocomotionSettings& settings,
+	const std::vector<std::string>* clipNames
+) {
+	if (settings.idleClip.empty() || settings.walk.clip.empty()) return "Animator:LocomotionRequired";
+	for (const auto* clip : {&settings.walk, &settings.run, &settings.back, &settings.strafeLeft, &settings.strafeRight}) {
+		if (!clip->HasValidReferenceSpeed()) return "Animator:LocomotionSpeed";
+		if (clipNames && !clip->clip.empty() && std::find(clipNames->begin(), clipNames->end(), clip->clip) == clipNames->end())
+			return "Animator:LocomotionClip";
+	}
+	if (clipNames && std::find(clipNames->begin(), clipNames->end(), settings.idleClip) == clipNames->end())
+		return "Animator:LocomotionClip";
+	return "";
+}
+
+const char* SceneValidator::SpearComboIssue(const SceneDocument& document, const SceneEntity& owner,
+	const SceneComponent& component, const SceneSpearComboSettings& spear
+) {
+	if (!spear.IsValid()) return "AttackSet:SpearComboValues";
+	if (!spear.enabled) {
+		for (const auto& attack : component.attackDefinitions) {
+			const auto& axes = attack.sphereAxisScale;
+			if (axes.x != 1.0f || axes.y != 1.0f || axes.z != 1.0f) return "AttackSet:SpearComboAxisDisable";
+		}
+		return "";
+	}
+	if (!SceneEntityQuery::FindEnabledComponent(owner, "PickupWeapon"))
+		return "AttackSet:SpearComboWeapon";
+
+	const auto withinWeapon = [&](const SceneEntity& entity) {
+		return entity.id == owner.id || document.IsDescendantOf(entity.id, owner.id);
+	};
+	const auto resolveHitBox = [&](const SceneAttackHitWindow& window) -> const SceneEntity* {
+		if (window.hitBoxEntityId) {
+			const auto* target = document.FindEntity(window.hitBoxEntityId);
+			return target && withinWeapon(*target) ? target : nullptr;
+		}
+		if (window.hitBoxEntityName.empty()) return nullptr;
+		const SceneEntity* target = nullptr;
+		for (const auto& entity : document.GetEntities()) {
+			if (entity.name != window.hitBoxEntityName || !withinWeapon(entity)) continue;
+			if (target) return nullptr;
+			target = &entity;
+		}
+		return target;
+	};
+
+	for (const char* name : {"Attack1", "Attack2", "Attack3"}) {
+		const SceneAttackDefinition* selected = nullptr;
+		for (const auto& attack : component.attackDefinitions) {
+			if (attack.name != name) continue;
+			if (selected) return "AttackSet:SpearComboStages";
+			selected = &attack;
+		}
+		if (!selected) return "AttackSet:SpearComboStages";
+		const float duration = selected->windup + selected->activeTime + selected->recovery;
+		if (!std::isfinite(duration) || duration <= 0.0f ||
+			(selected->name == "Attack1" && spear.throwReleaseSeconds > duration))
+			return "AttackSet:SpearComboTiming";
+		if (selected->hitWindows.empty()) return "AttackSet:SpearComboHitBox";
+		for (const auto& window : selected->hitWindows) {
+			const auto* box = resolveHitBox(window);
+			const auto* collider = box ? SceneEntityQuery::FindEnabledComponent(*box, "OBBCollider") : nullptr;
+			if (window.payloadSource != "HitBox" || !collider || !collider->colliderIsTrigger ||
+				!SceneEntityQuery::FindEnabledComponent(*box, "HitBox"))
+				return "AttackSet:SpearComboHitBox";
+			if (!std::isfinite(window.startTime) || !std::isfinite(window.endTime) ||
+				window.startTime < 0.0f || window.endTime < window.startTime || window.endTime > duration)
+				return "AttackSet:SpearComboTiming";
+		}
+	}
+	return "";
+}
+
+namespace {
+	const SceneAttackDefinition* FindUniqueWeaponAttack(const SceneComponent& set, std::string_view name) {
+		if (name.empty()) return nullptr;
+		const SceneAttackDefinition* attack = nullptr;
+		for (const auto& candidate : set.attackDefinitions) {
+			if (candidate.name != name) continue;
+			if (attack) return nullptr;
+			attack = &candidate;
+		}
+		return attack;
+	}
+}
+
+const SceneAttackDefinition* SceneValidator::SwordBackflipStateAttack(const SceneEntity& player,
+	const SceneComponent& set, std::string_view stateName) {
+	if (stateName.empty() || !SceneEntityQuery::FindEnabledComponent(player, "PlayerBehavior")) return nullptr;
+	const auto* machine = SceneEntityQuery::FindEnabledComponent(player, "StateMachine");
+	if (!machine) return nullptr;
+	const SceneStateDefinition* state = nullptr;
+	for (const auto& candidate : machine->stateMachineStates) {
+		if (candidate.name != stateName) continue;
+		if (state) return nullptr;
+		state = &candidate;
+	}
+	if (!state || state->actionId != "Builtin.MeleeComboAttack") return nullptr;
+	const auto parameter = [&](std::string_view name) -> const SceneStateParameter* {
+		const auto match = std::find_if(state->parameters.begin(), state->parameters.end(),
+			[&](const auto& entry) { return entry.name == name; });
+		return match == state->parameters.end() ? nullptr : &*match;
+	};
+	const auto* name = parameter("AttackName");
+	if (!name) name = parameter("Animation");
+	return name ? FindUniqueWeaponAttack(set, name->stringValue) : nullptr;
+}
+
+const char* SceneValidator::SwordBackflipIssue(const SceneComponent& set, const SceneSwordBackflipSettings& sword,
+	const SceneEntity* player) {
+	for (float value : {sword.launchTime, sword.launchUpwardSpeed, sword.inputStartTime, sword.inputEndTime, sword.diveSpeed})
+		if (!std::isfinite(value) || value < 0.0f) return "AttackSet:SwordBackflipTiming";
+	if (!sword.enabled) return "";
+	if (set.attackSetSpearCombo.enabled) return "AttackSet:SwordBackflipSpear";
+	const auto* anchor = FindUniqueWeaponAttack(set, sword.anchorAttackName);
+	const auto* launch = FindUniqueWeaponAttack(set, sword.launchAttackName);
+	const auto* dive = FindUniqueWeaponAttack(set, sword.diveAttackName);
+	if (!anchor || !launch || !dive || anchor == launch || anchor == dive || launch == dive)
+		return "AttackSet:SwordBackflipAttacks";
+	if (sword.diveStateName.empty() || (player && SwordBackflipStateAttack(*player, set, sword.diveStateName) != dive))
+		return "AttackSet:SwordBackflipState";
+	const float launchDuration = launch->windup + launch->activeTime + launch->recovery;
+	if (!std::isfinite(launchDuration) || sword.launchTime > sword.inputStartTime || sword.inputStartTime >= sword.inputEndTime ||
+		sword.inputEndTime > launchDuration || sword.launchUpwardSpeed <= 0.0f || sword.diveSpeed <= 0.0f)
+		return "AttackSet:SwordBackflipTiming";
+	if (sword.impactWindowIndex >= dive->hitWindows.size()) return "AttackSet:SwordBackflipImpact";
+	const auto& impact = dive->hitWindows[sword.impactWindowIndex];
+	const float diveDuration = dive->windup + dive->activeTime + dive->recovery;
+	if (!std::isfinite(diveDuration) || !std::isfinite(impact.startTime) || !std::isfinite(impact.endTime) ||
+		impact.startTime < 0.0f || impact.endTime <= impact.startTime || impact.endTime > diveDuration)
+		return "AttackSet:SwordBackflipImpact";
+	// 先行窓を指定した場合に、終段の床演出が実接地より先に出ないよう同期点を検査する。
+	const bool hasGroundEffect = std::any_of(dive->effectEvents.begin(), dive->effectEvents.end(), [&](const auto& effect) {
+		return (effect.groundEffectType == "ProceduralCrack" || effect.groundEffectType == "Prefab") &&
+			std::abs(effect.time - impact.startTime) <= 0.0001f;
+	});
+	return hasGroundEffect ? "" : "AttackSet:SwordBackflipImpact";
+}
+
+const char* SceneValidator::WeaponAttackEmissionIssue(const SceneEntity& weapon, const SceneComponent* attackSet,
+	const SceneParticleRule& rule) {
+	if (!attackSet || !SceneEntityQuery::FindEnabledComponent(weapon, "PickupWeapon"))
+		return "Particle:AttackEmissionWeapon";
+	const auto* attack = FindUniqueWeaponAttack(*attackSet, rule.particleAttackName);
+	if (!attack) return "Particle:InvalidAttack";
+	if (!rule.HasValidAttackInterval(attack->windup + attack->activeTime + attack->recovery))
+		return "Particle:AttackEmissionInterval";
+	if (rule.particleAttackAnchor == "WeaponModel") {
+		const auto* mesh = SceneEntityQuery::FindEnabledComponent(weapon, "MeshRenderer");
+		if (!mesh || mesh->modelPath.empty()) return "Particle:AttackEmissionModel";
+	} else if (rule.particleAttackAnchor != "SpearVortexFloor" ||
+		!attackSet->attackSetSpearCombo.enabled || attack->name != "Attack2") {
+		return "Particle:AttackEmissionAnchor";
+	}
+	const auto& offset = rule.particleSpawnOffset;
+	if (!std::isfinite(offset.x) || !std::isfinite(offset.y) || !std::isfinite(offset.z))
+		return "Particle:InvalidOffset";
+	return "";
+}
+
+bool SceneValidator::SupportsWeaponAttackEmission(const ParticleEffectDesc& effect) {
+	const auto& life = effect.behavior.life;
+	return effect.simulationType == ParticleSimulationType::kCPU && !life.isLooping && !effect.lightning.enabled &&
+		effect.emitter.count > 0 && std::isfinite(effect.emitter.frequency) && effect.emitter.frequency > 0.0f &&
+		std::isfinite(life.lifeTimeMin) && std::isfinite(life.lifeTimeMax) &&
+		life.lifeTimeMin > 0.0f && life.lifeTimeMax >= life.lifeTimeMin;
+}
+
+const char* SceneValidator::SpearSphereAxisIssue(const SceneDocument& document, const SceneEntity& owner,
+	const SceneComponent& set, const SceneAttackDefinition& attack, const Vector3& axes) {
+	if (axes.x == 1.0f && axes.y == 1.0f && axes.z == 1.0f) return "";
+	if (!set.attackSetSpearCombo.enabled || (attack.name != "Attack2" && attack.name != "Attack3") || attack.hitWindows.empty())
+		return "AttackSet:SpearComboAxisTarget";
+	const float duration = attack.windup + attack.activeTime + attack.recovery;
+	using namespace SceneAttackHitGeometryEvaluator;
+	for (const auto& window : attack.hitWindows) {
+		const auto* box = document.FindEntity(window.hitBoxEntityId);
+		if (!box && !window.hitBoxEntityName.empty()) {
+			for (const auto& entity : document.GetEntities()) {
+				if (entity.name != window.hitBoxEntityName) continue;
+				if (box) return "AttackSet:SpearComboAxisTarget";
+				box = &entity;
+			}
+		}
+		const auto* collider = box ? SceneEntityQuery::FindEnabledComponent(*box, "OBBCollider") : nullptr;
+		if (!collider || !collider->colliderIsTrigger || collider->colliderShape != "Sphere" ||
+			window.payloadSource != "HitBox" || !SceneEntityQuery::FindEnabledComponent(*box, "HitBox") ||
+			!document.IsDescendantOf(box->id, owner.id)) return "AttackSet:SpearComboAxisTarget";
+		Issue issue;
+		if (!Validate(window, duration, "Sphere", issue)) return "AttackSet:SpearComboAxisTarget";
+		const auto validRadius = [&](const Vector3& offset, float radius, float time) {
+			SpearSphere evaluated;
+			return ResolveSpearSphere(offset, {0.0f, 0.0f, 1.0f}, radius, axes, 1.0f, time, evaluated);
+		};
+		if (window.geometryTrack.keys.empty()) {
+			if (!validRadius(collider->colliderOffset, collider->colliderSphereRadius, window.startTime)) return "AttackSet:SpearComboAxisScale";
+		}
+		// Linear/Holdの半径はキー間で端点を越えないため、全キーの半軸を確認すれば区間を覆う。
+		for (const auto& key : window.geometryTrack.keys)
+			if (!validRadius(key.offset, key.radius, key.time)) return "AttackSet:SpearComboAxisScale";
+	}
+	return "";
+}
+
+bool SceneValidator::IsKillMilestoneOpeningSpawner(const SceneDocument& document, const SceneEntity& entity, bool distributed) {
+	const auto* spawner = SceneEntityQuery::FindEnabledComponent(entity, "EnemySpawner");
+	return spawner && !entity.folder && SceneEntityQuery::IsEntityActiveInHierarchy(document, entity) &&
+		!spawner->enemySpawnerAutoStart && !spawner->enemySpawnerPrefabPath.empty() &&
+		(distributed || (spawner->enemySpawnerInitialCount > 0 && spawner->enemySpawnerInitialCount <= spawner->enemySpawnerMaxAlive));
+}
+
 bool SceneValidator::ValidateDocument(
 	const SceneDocument& document,
 	const SceneCatalog* catalog,
@@ -215,6 +695,278 @@ bool SceneValidator::ValidateDocument(
 	};
 
 	std::unordered_map<uint64_t, const SceneEntity*> entitiesById;
+	// 装飾用の素材欠落や参照切れでも、制作データを保存して選び直せる。
+	struct ParticleEffectCheck {
+		float frequency;
+		bool gpu;
+		bool supportsBackwardRandomSide;
+	};
+	std::unordered_map<std::string, std::optional<ParticleEffectCheck>> particleEffects;
+	struct ExtendedEffectCheck {
+		ParticleEffectKind kind = ParticleEffectKind::Invalid;
+		bool valid = false;
+	};
+	std::unordered_map<std::string, ExtendedEffectCheck> extendedEffects;
+	std::unordered_map<std::string, bool> attackEmissionEffects;
+	std::unordered_map<std::string, bool> weaponCpuEffects, selectionAuraEffects;
+	const auto weaponEffectValid = [&](const std::string& path, bool selectionAura) {
+		auto& cache = selectionAura ? selectionAuraEffects : weaponCpuEffects;
+		auto [entry, inserted] = cache.try_emplace(path, false);
+		if (inserted) {
+			ParticleEffectDesc effect;
+			entry->second = selectionAura ? ParticleEffectResource::LoadWeaponSelectionAuraEffect(path, effect)
+				: ParticleEffectResource::LoadOneShotCpuEffect(path, effect);
+		}
+		return entry->second;
+	};
+	for (const auto& owner : document.GetEntities()) {
+		for (const auto& component : owner.components) {
+			if (component.enabled && component.type == "Animator" && component.animatorLocomotion.enabled) {
+				const auto& move = component.animatorLocomotion;
+				const auto* motionOwner = document.FindAnimatorMotionOwner(
+					owner, move.motionOwnerEntityId, filePath.ends_with(".prefab.json"));
+				const auto warn = [&](const char* issue) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, issue);
+				};
+				if (!motionOwner) warn("Animator:LocomotionOwner");
+				const auto* mesh = SceneEntityQuery::FindEnabledComponent(owner, "MeshRenderer");
+				if (!mesh || mesh->modelPath.empty()) warn("Animator:LocomotionModel");
+				// 読込・実行中の検証ではGPUモデルを取得しない。名前の解決はInspectorで同じ検証に一覧を渡す。
+				if (const auto* issue = AnimatorLocomotionClipIssue(move); *issue) warn(issue);
+				const auto* enemy = motionOwner ? SceneEntityQuery::FindEnabledComponent(*motionOwner, "EnemyBehavior") : nullptr;
+				if (enemy && enemy->enemyMovementMode == "PositioningCharge" &&
+					(move.back.clip.empty() || move.strafeLeft.clip.empty() || move.strafeRight.clip.empty()))
+					warn("Animator:LocomotionDirections");
+			}
+			if (component.type == "WeaponSwapPostEffect") {
+				if (!SceneEntityQuery::FindComponent(owner, "WeaponPickup"))
+					addIssue(SceneValidationSeverity::Error, owner.id, "WeaponSwapPostEffect:Pickup");
+				if (std::count_if(owner.components.begin(), owner.components.end(),
+					[](const auto& c) { return c.type == "WeaponSwapPostEffect"; }) > 1)
+					addIssue(SceneValidationSeverity::Error, owner.id, "WeaponSwapPostEffect:Duplicate");
+				if (!component.weaponSwapPostEffect.IsValid())
+					addIssue(SceneValidationSeverity::Error, owner.id, component.weaponSwapPostEffect.afterimage.IsValid()
+						? "WeaponSwapPostEffect:Settings" : "WeaponSwapPostEffect:Afterimage");
+			}
+			if (component.enabled && component.type == "WeaponPickup") {
+				if (!component.weaponPickupBreakSwapSlow.IsValid())
+					addIssue(SceneValidationSeverity::Error, owner.id, "WeaponPickup:BreakSwapSlow");
+				const auto* mount = document.FindEntity(component.weaponPickupMountEntityId);
+				if (!SceneEntityQuery::FindEnabledComponent(owner, "PlayerBehavior") || !mount || mount->folder ||
+					(mount->id != owner.id && !document.IsDescendantOf(mount->id, owner.id)))
+					addIssue(SceneValidationSeverity::Error, owner.id, "WeaponPickup:Mount");
+				if (component.weaponPickupInitialWeaponEntityId) {
+					const auto* weapon = document.FindEntity(component.weaponPickupInitialWeaponEntityId);
+					if (!weapon || weapon->folder || !SceneEntityQuery::FindEnabledComponent(*weapon, "PickupWeapon") ||
+						weapon->id == owner.id || document.IsDescendantOf(owner.id, weapon->id) ||
+						(mount && (mount->id == weapon->id || document.IsDescendantOf(mount->id, weapon->id))))
+						addIssue(SceneValidationSeverity::Error, owner.id, "WeaponPickup:InitialWeapon");
+				}
+			}
+			if (component.enabled && component.type == "PickupWeapon") {
+				const auto* set = SceneEntityQuery::FindEnabledComponent(owner, "AttackSet");
+				const auto* animator = SceneEntityQuery::FindEnabledComponent(owner, "PrefabAnimator");
+				if (!set || set->attackDefinitions.empty() || !animator)
+					addIssue(SceneValidationSeverity::Error, owner.id, "PickupWeapon:AttackSource");
+				const auto& breakHit = component.pickupWeaponBreakHit;
+				if (!breakHit.IsValid())
+					addIssue(SceneValidationSeverity::Error, owner.id, "PickupWeapon:InvalidBreakHit");
+				if (breakHit.enabled && !breakHit.particleEffectPath.empty() && !weaponEffectValid(breakHit.particleEffectPath, false))
+					addIssue(SceneValidationSeverity::Warning, owner.id, "PickupWeapon:BreakHitEffect");
+			}
+			if (component.enabled && component.type == "WeaponHud") {
+				SceneUILayout::Layout rootLayout;
+				bool valid = SceneUILayout::Resolve(document, owner.id, rootLayout) && rootLayout.renderSpace == "ScreenOverlay";
+				std::unordered_set<uint64_t> assigned;
+				const auto check = [&](uint64_t id, const char* renderer) {
+					if (!id) return;
+					const auto* target = document.FindEntity(id);
+					SceneUILayout::Layout layout;
+					valid &= assigned.insert(id).second && target && SceneEntityQuery::FindEnabledComponent(*target, renderer) &&
+						SceneUILayout::Resolve(document, id, layout) && layout.canvasEntityId == rootLayout.canvasEntityId;
+				};
+				check(component.weaponHudWeaponIconEntityId, "SpriteRenderer");
+				check(component.weaponHudLastHitTextEntityId, "TextRenderer");
+				check(component.weaponHudPickupPromptEntityId, "TextRenderer");
+				check(component.weaponHudCandidateMarkerEntityId, "SpriteRenderer");
+				if (!valid) addIssue(SceneValidationSeverity::Error, owner.id, "WeaponHud:References");
+				if (!component.weaponHudSelectionEffectPath.empty() && !weaponEffectValid(component.weaponHudSelectionEffectPath, true))
+					addIssue(SceneValidationSeverity::Warning, owner.id, "WeaponHud:SelectionEffect");
+			}
+			if (component.type == "PlayerBehavior" && !component.playerGuard.IsValid())
+				addIssue(SceneValidationSeverity::Error, owner.id, "PlayerBehavior:InvalidGuardSettings");
+			if (component.type == "PlayerBehavior" && component.playerBodyFacingMode != "CameraDirection" &&
+				component.playerBodyFacingMode != "MoveInputDirection")
+				addIssue(SceneValidationSeverity::Error, owner.id, "PlayerBehavior:InvalidBodyFacingMode");
+			if (component.type != "Particle" || !component.enabled) continue;
+			const auto* attackSet = SceneEntityQuery::FindEnabledComponent(owner, "AttackSet");
+			for (const auto& rule : component.particleRules) {
+				const auto& path = rule.particleEffectPath;
+				if (rule.particleTrigger == "WhileEquippedAttackEmit") {
+					if (const auto* issue = WeaponAttackEmissionIssue(owner, attackSet, rule); *issue)
+						addIssue(SceneValidationSeverity::Warning, owner.id, issue);
+					auto [entry, inserted] = attackEmissionEffects.try_emplace(path, false);
+					if (inserted && !path.empty()) {
+						ParticleEffectDesc desc;
+						entry->second = ParticleEffectResource::LoadComponentParticleEffect(path, desc) &&
+							SupportsWeaponAttackEmission(desc);
+					}
+					if (!entry->second) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:AttackEmissionEffect");
+					continue;
+				}
+				auto [extended, newPath] = extendedEffects.try_emplace(path);
+				auto& effect = extended->second;
+				if (newPath && !path.empty()) {
+					effect.kind = ParticleEffectResource::ReadEffectKind(path);
+					if (effect.kind == ParticleEffectKind::WeaponTrail) {
+						WeaponTrailEffectDesc desc;
+						effect.valid = ParticleEffectResource::LoadWeaponTrailEffect(path, desc);
+					} else if (effect.kind == ParticleEffectKind::RaymarchVolume) {
+						RaymarchVolumeEffectDesc desc;
+						effect.valid = ParticleEffectResource::LoadRaymarchVolumeEffect(path, desc);
+					}
+				}
+				if (rule.particleTrigger == "OnEquippedAttackInterval") {
+					const auto* mesh = SceneEntityQuery::FindEnabledComponent(owner, "MeshRenderer");
+					const auto* model = mesh && !mesh->modelPath.empty()
+						? ModelManager::GetInstance()->FindModel(mesh->modelPath) : nullptr;
+					if (!mesh || mesh->modelPath.empty() || (model && model->HasSkinning()))
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:TrailModel");
+					const SceneAttackDefinition* attack = nullptr;
+					if (attackSet && !rule.particleAttackName.empty()) {
+						for (const auto& candidate : attackSet->attackDefinitions) {
+							if (candidate.name != rule.particleAttackName) continue;
+							if (attack) {
+								attack = nullptr;
+								break;
+							}
+							attack = &candidate;
+						}
+					}
+					if (!attack) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidAttack");
+					else if (!rule.HasValidTrailInterval(attack->windup + attack->activeTime + attack->recovery))
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:TrailInterval");
+					if (!rule.HasValidTrailPoints())
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:TrailPoints");
+					if (!effect.valid || effect.kind != ParticleEffectKind::WeaponTrail)
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:TrailEffect");
+					continue;
+				}
+				const bool raymarch = effect.kind == ParticleEffectKind::RaymarchVolume;
+				if (effect.kind == ParticleEffectKind::WeaponTrail || (raymarch && !rule.AcceptsRaymarchVolume())) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:EffectTriggerMismatch");
+					continue;
+				}
+				const bool attackTime = rule.particleTrigger == "OnAttackTime";
+				const bool death = rule.particleTrigger == "OnDeath";
+				const bool movement = rule.particleTrigger == "OnMove";
+				const bool charge = rule.particleTrigger == "WhileEnemyChargeWindup";
+				const bool guard = rule.particleTrigger == "WhilePlayerParryWindow" || rule.particleTrigger == "OnPlayerParry";
+				const bool timed = !charge && !guard && rule.particleEmissionMode == "Timed";
+				const bool backwardRandomSide = rule.particleMoveVelocityMode == "BackwardRandomSide";
+				const bool canChooseDirection = movement && rule.particleEmissionMode == "Once";
+				if (!backwardRandomSide && rule.particleMoveVelocityMode != "Material") {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidMoveVelocityMode");
+				}
+				if (!charge && !guard && !timed && rule.particleEmissionMode != "Once") {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidEmissionMode");
+				} else if (timed && (!std::isfinite(rule.particleDurationSeconds) || rule.particleDurationSeconds <= 0.0f)) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidDuration");
+				}
+				const bool hasKnockbackMultiplier = rule.particleTrigger == "OnPlayerKnockback" && rule.particleKnockbackVelocityMultiplier.has_value();
+				const bool invalidKnockbackMultiplier = hasKnockbackMultiplier &&
+					(!std::isfinite(*rule.particleKnockbackVelocityMultiplier) || *rule.particleKnockbackVelocityMultiplier < 0.0f);
+				const bool needsHealth = rule.particleTrigger == "OnDamageReceived" ||
+					rule.particleTrigger == "OnPlayerDamageReceived" || rule.particleTrigger == "OnPlayerKnockback";
+				if (guard) {
+					if (!SceneEntityQuery::FindEnabledComponent(owner, "PlayerBehavior"))
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:MissingGuardSource");
+				} else if (charge) {
+					const auto* behavior = SceneEntityQuery::FindEnabledComponent(owner, "EnemyBehavior");
+					if (!behavior || behavior->enemyMovementMode != "PositioningCharge")
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:MissingChargeSource");
+				} else if (rule.particleTrigger != "OnPlayStart" && !needsHealth && !attackTime && !death && !movement) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidTrigger");
+				} else if (needsHealth && !SceneEntityQuery::FindEnabledComponent(owner, "Health")) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:MissingHealth");
+				}
+				if (movement) {
+					if (rule.particleMovementSource != "All" && rule.particleMovementSource != "Voluntary") {
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidMovementSource");
+					}
+					if (rule.particleMovementMode != "OnStart" && rule.particleMovementMode != "Repeat") {
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidMovementMode");
+					} else if (rule.particleMovementMode == "Repeat" &&
+						(!std::isfinite(rule.particleMovementCooldownSeconds) || rule.particleMovementCooldownSeconds <= 0.0f)) {
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidMovementCooldown");
+					}
+				}
+				if (death && !SceneEntityQuery::FindEnabledComponent(owner, "DeathResponse") &&
+					!SceneEntityQuery::FindEnabledComponent(owner, "DeathPresentation")) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:MissingDeathSource");
+				}
+				if (attackTime) {
+					if (!attackSet || rule.particleAttackName.empty() ||
+						std::count_if(attackSet->attackDefinitions.begin(), attackSet->attackDefinitions.end(),
+							[&](const auto& attack) { return attack.name == rule.particleAttackName; }) != 1) {
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidAttack");
+					}
+					if (!std::isfinite(rule.particleAttackTime) || rule.particleAttackTime < 0.0f) {
+						addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidAttackTime");
+					}
+				}
+				if (attackTime && (rule.particleSpawnEntityId || !rule.particleSpawnEntityName.empty())) {
+					const auto* spawn = rule.particleSpawnEntityId ? document.FindEntity(rule.particleSpawnEntityId) : nullptr;
+					if (!spawn && !rule.particleSpawnEntityName.empty()) spawn = document.FindEntityByName(rule.particleSpawnEntityName);
+					if (!spawn || spawn->folder) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidSpawnEntity");
+				}
+				const auto& offset = rule.particleSpawnOffset;
+				if (!std::isfinite(offset.x) || !std::isfinite(offset.y) || !std::isfinite(offset.z)) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidOffset");
+				}
+				if (raymarch) {
+					if (!effect.valid) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidEffect");
+					continue;
+				}
+				if (path.empty()) {
+					if (invalidKnockbackMultiplier) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidKnockbackMultiplier");
+					if (backwardRandomSide && !canChooseDirection) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:MoveVelocityRequiresOnce");
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:NoEffect");
+					continue;
+				}
+				auto [entry, inserted] = particleEffects.try_emplace(path);
+				if (inserted) {
+					ParticleEffectDesc effect;
+					if (ParticleEffectResource::LoadComponentParticleEffect(path, effect)) {
+						const bool gpu = effect.simulationType == ParticleSimulationType::kGPU;
+						const auto& motion = effect.behavior.motion;
+						const auto& velocity = motion.linear.baseVelocity;
+						entry->second = ParticleEffectCheck{effect.emitter.frequency, gpu,
+							!gpu && motion.mode == ParticleManager::MovementMode::kLinear &&
+							std::isfinite(velocity.x) && std::isfinite(velocity.y) && std::isfinite(velocity.z) &&
+							velocity.x != 0.0f && velocity.z != 0.0f};
+					}
+				}
+				const bool gpu = entry->second && entry->second->gpu;
+				if (gpu) {
+					if (guard) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:GuardRequiresCpu");
+					if (rule.particleFollowSourceTranslation && !death) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:GpuFollowSource");
+					if (hasKnockbackMultiplier) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:GpuKnockbackVelocity");
+					if (backwardRandomSide) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:GpuMoveVelocity");
+				} else {
+					if (invalidKnockbackMultiplier) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidKnockbackMultiplier");
+					if (backwardRandomSide && !canChooseDirection) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:MoveVelocityRequiresOnce");
+				}
+				if (!entry->second) addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidEffect");
+				else if ((timed || charge) && (!std::isfinite(entry->second->frequency) || entry->second->frequency <= 0.0f)) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidInterval");
+				} else if (!gpu && backwardRandomSide && canChooseDirection && !entry->second->supportsBackwardRandomSide) {
+					addIssue(SceneValidationSeverity::Warning, owner.id, "Particle:InvalidMoveVelocityEffect");
+				}
+			}
+		}
+	}
+
 	// 非表示でも参照構造は検証し、同じHPの二重所有は許さない。
 	std::unordered_map<uint64_t, std::unordered_set<std::string>> healthOwners;
 	auto healthTarget = [&](const SceneEntity& owner, uint64_t id, const std::string& name) -> const SceneEntity* {
@@ -360,11 +1112,23 @@ bool SceneValidator::ValidateDocument(
 					addIssue(setting.enabled ? SceneValidationSeverity::Error : SceneValidationSeverity::Warning, owner.id, issue);
 				}
 			}
+			if (setting.type == "GameCameraOptions" && setting.enabled) {
+				const auto* issue = GameCameraOptionsIssue(document, owner, setting);
+				// 制作途中や旧Sceneへの追加で元のメニューを開けなくしない。
+				if (*issue) addIssue(SceneValidationSeverity::Warning, owner.id, issue);
+			}
 			if (setting.type == "UpgradeSelection") {
 				const auto issue = UpgradeSelectionIssue(document, owner.id);
 				if (!issue.empty()) addIssue(SceneValidationSeverity::Error, owner.id, issue);
 			}
-			if (setting.type == "GameFlowDirector" && setting.gameFlowUpgradeSelectionPanelEntityId) {
+			if (setting.type == "GameFlowDirector" && setting.gameFlowUpgradeSelectionPanelEntityId &&
+				setting.gameFlowProgressionMode == "KillMilestones") {
+				const auto issue = UpgradeSelectionIssue(document, setting.gameFlowUpgradeSelectionPanelEntityId,
+					&setting.gameFlowMilestoneUpgradePool);
+				if (!issue.empty()) addIssue(SceneValidationSeverity::Error, owner.id, issue);
+			}
+			if (setting.type == "GameFlowDirector" && setting.gameFlowUpgradeSelectionPanelEntityId &&
+				setting.gameFlowProgressionMode != "KillMilestones") {
 				for (size_t i = 0; i < setting.gameFlowPhases.size(); ++i) {
 					const auto& pool = setting.gameFlowPhases[i].upgradePool;
 					if (pool.empty()) continue;
@@ -392,6 +1156,17 @@ bool SceneValidator::ValidateDocument(
 				for (const auto& binding : setting.eventBindings) for (const auto& action : binding.actions) {
 					if (action.type == "RestartScene" && binding.executionDomain != "Gameplay")
 						addIssue(SceneValidationSeverity::Error, owner.id, "SceneRestart:InvalidDomain");
+				}
+			}
+			if (setting.type == "MilestoneUpgradePickup" && filePath.ends_with(".prefab.json")) {
+				if (const char* issue = MilestonePickupPrefabIssue(document, owner, setting))
+					addIssue(SceneValidationSeverity::Warning, owner.id, issue);
+				// 音は任意なのでPrefab編集時に通知し、Directorの開始条件にはしない。
+				for (const auto* sound : {&setting.milestonePickupSpawnSoundPath, &setting.milestonePickupCollectSoundPath}) {
+					if (!sound->empty() && !IsAudioResourceReferenceAvailable(*sound)) {
+						addIssue(SceneValidationSeverity::Warning, owner.id, "FlowPreparation:MilestonePickupSound");
+						break;
+					}
 				}
 			}
 			if (setting.type == "GameFlowDirector") {
@@ -423,13 +1198,25 @@ bool SceneValidator::ValidateDocument(
 					return motion && !clipId.empty() && std::any_of(motion->textMotionClips.begin(), motion->textMotionClips.end(),
 						[&](const auto& clip) { return clip.id == clipId; });
 				};
-				const bool briefing = setting.gameFlowStartSequence == "BriefingSpawnCountdown";
-				if ((setting.gameFlowStartSequence != "CountdownFirst" && !briefing) ||
-					setting.gameFlowCountdownStart < 1 || setting.gameFlowCountdownStart > 9 ||
-					!std::isfinite(setting.gameFlowIntroSeconds) || (briefing && setting.gameFlowIntroSeconds <= 0.0f) ||
+				const bool milestones = setting.gameFlowProgressionMode == "KillMilestones";
+				if (!milestones && setting.gameFlowProgressionMode != "Phases") flowError("ProgressionMode");
+				const bool briefing = !milestones && setting.gameFlowStartSequence == "BriefingSpawnCountdown";
+				const bool invalidCountdownTiming = setting.gameFlowCountdownStart < 1 || setting.gameFlowCountdownStart > 9 ||
 					!std::isfinite(setting.gameFlowCountdownStepSeconds) || setting.gameFlowCountdownStepSeconds <= 0.0f ||
-					!std::isfinite(setting.gameFlowStartCueSeconds) || setting.gameFlowStartCueSeconds < 0.0f ||
-					!std::isfinite(setting.gameFlowInterPhaseDelaySeconds) || setting.gameFlowInterPhaseDelaySeconds < 0.0f ||
+					!std::isfinite(setting.gameFlowStartCueSeconds) || setting.gameFlowStartCueSeconds < 0.0f;
+				if (milestones) {
+					// 参照とクリップを順に修正できるよう警告に留め、Playでは同じ条件をPreflightで拒否する。
+					if (invalidCountdownTiming)
+						addIssue(SceneValidationSeverity::Warning, owner.id, "FlowPreparation:InvalidSettings OpeningCountdown");
+					const auto countdownId = setting.gameFlowCountdownTextEntityId;
+					if (!componentAt(countdownId, "TextRenderer") || !active(countdownId) ||
+						!motionAt(countdownId, setting.gameFlowCountdownMotionClipId))
+						addIssue(SceneValidationSeverity::Warning, owner.id, "FlowPreparation:InvalidReference OpeningCountdown");
+				}
+				if ((!milestones && ((setting.gameFlowStartSequence != "CountdownFirst" && !briefing) ||
+					invalidCountdownTiming ||
+					!std::isfinite(setting.gameFlowIntroSeconds) || (briefing && setting.gameFlowIntroSeconds <= 0.0f) ||
+					!std::isfinite(setting.gameFlowInterPhaseDelaySeconds) || setting.gameFlowInterPhaseDelaySeconds < 0.0f)) ||
 					!std::isfinite(setting.gameFlowResultRevealDelaySeconds) || setting.gameFlowResultRevealDelaySeconds < 0.0f ||
 					!std::isfinite(setting.gameFlowTimerDisplayStepSeconds) || setting.gameFlowTimerDisplayStepSeconds <= 0.0f)
 					flowError("InvalidSettings");
@@ -438,19 +1225,124 @@ bool SceneValidator::ValidateDocument(
 					for (const auto& entity : document.GetEntities()) if (componentAt(entity.id, "GameFlowDirector")) ++directors;
 					if (directors != 1) flowError("MultipleDirectors");
 				}
-				const uint64_t textIds[] = {setting.gameFlowCountdownTextEntityId, setting.gameFlowPhaseTextEntityId,
+				const uint64_t textIds[] = {milestones ? 0 : setting.gameFlowCountdownTextEntityId,
+					milestones ? 0 : setting.gameFlowPhaseTextEntityId,
 					setting.gameFlowTimerTextEntityId, setting.gameFlowResultTimeTextEntityId};
 				std::unordered_set<uint64_t> textTargets;
 				for (uint64_t id : textIds) {
+					if (milestones && id == 0) continue;
 					if (!componentAt(id, "TextRenderer") || !textTargets.insert(id).second) flowError("InvalidReference");
 				}
 				if (setting.gameFlowRemainingTextEntityId && (!componentAt(setting.gameFlowRemainingTextEntityId, "TextRenderer") ||
 					!textTargets.insert(setting.gameFlowRemainingTextEntityId).second)) flowError("InvalidReference");
-				if (!motionAt(setting.gameFlowCountdownTextEntityId, setting.gameFlowCountdownMotionClipId) ||
-					!motionAt(setting.gameFlowPhaseTextEntityId, setting.gameFlowPhaseMotionClipId) ||
-					!motionAt(setting.gameFlowResultTimeTextEntityId, setting.gameFlowResultMotionClipId) ||
-					!document.FindEntity(setting.gameFlowResultRootEntityId) || below(owner.id, setting.gameFlowResultRootEntityId) ||
+				if ((!milestones &&
+						(!motionAt(setting.gameFlowCountdownTextEntityId, setting.gameFlowCountdownMotionClipId) ||
+						 !motionAt(setting.gameFlowPhaseTextEntityId, setting.gameFlowPhaseMotionClipId))) ||
+					((!milestones || !setting.gameFlowResultMotionClipId.empty()) &&
+						!motionAt(setting.gameFlowResultTimeTextEntityId, setting.gameFlowResultMotionClipId)) ||
+					((!milestones || setting.gameFlowResultRootEntityId) && (!document.FindEntity(setting.gameFlowResultRootEntityId) ||
+						below(owner.id, setting.gameFlowResultRootEntityId))) ||
 					(setting.gameFlowRemainingTextEntityId && !active(setting.gameFlowRemainingTextEntityId))) flowError("InvalidReference");
+				if (milestones) {
+					if (setting.gameFlowKillsPerUpgrade <= 0) flowError("MilestoneInterval");
+					if (setting.enabled && !filePath.ends_with(".prefab.json")) {
+						// 制作中の未接続を保存できるよう、Inspector検証では警告にする。
+						const auto pickupWarning = [&](const char* issue) {
+							addIssue(SceneValidationSeverity::Warning, owner.id, issue);
+						};
+						if (setting.gameFlowMilestoneUpgradeMode == "Pickup") {
+							if (const char* issue = CheckMilestonePickupPrefabReference(setting.gameFlowMilestoneUpgradePrefabPath))
+								pickupWarning(issue);
+							const auto* panel = componentAt(setting.gameFlowUpgradeSelectionPanelEntityId, "UpgradeSelection");
+							if (!panel || !componentAt(panel->upgradePlayerEntityId, "PlayerBehavior"))
+								pickupWarning("FlowPreparation:MilestonePickupPanel");
+							else if (!HasMilestonePickupBinding(document, panel->upgradePlayerEntityId))
+								pickupWarning("FlowPreparation:MilestonePickupInput");
+						} else if (setting.gameFlowMilestoneUpgradeMode != "Immediate") {
+							pickupWarning("FlowPreparation:MilestoneUpgradeMode");
+						}
+					}
+					const bool distributed = setting.gameFlowMilestoneSpawnPolicy == "DistributedOffscreen";
+					const auto spawnWarning = [&](std::string detail) {
+						addIssue(SceneValidationSeverity::Warning, owner.id, "FlowPreparation:" + std::move(detail));
+					};
+					if (!distributed && setting.gameFlowMilestoneSpawnPolicy != "OpeningPreparation")
+						spawnWarning("MilestoneSpawnPolicy");
+					if (distributed && (!std::isfinite(setting.gameFlowMilestoneSpawnMinDistance) ||
+						!std::isfinite(setting.gameFlowMilestoneSpawnMaxDistance) || setting.gameFlowMilestoneSpawnMinDistance <= 0.0f ||
+						setting.gameFlowMilestoneSpawnMaxDistance < setting.gameFlowMilestoneSpawnMinDistance))
+						spawnWarning("MilestoneSpawnDistance");
+					std::unordered_set<uint64_t> spawnerIds;
+					const auto spawnerIssue = [&] {
+						if (distributed) spawnWarning("MilestoneSpawnSpawner");
+						else flowError("OpeningSpawner");
+					};
+					if (setting.gameFlowOpeningSpawnerEntityIds.empty()) spawnerIssue();
+					int64_t total = 0;
+					int64_t openingTotal = 0;
+					int largestGroup = 0;
+					bool validTotals = !setting.gameFlowOpeningSpawnerEntityIds.empty();
+					// 別Entityの変更途中でもファイルを開けるよう警告にする。PlayのPreflightはこの診断を拒否する。
+					const auto countIssue = [&](std::string detail) {
+						addIssue(SceneValidationSeverity::Warning, owner.id, "FlowPreparation:InvalidSettings " + std::move(detail));
+					};
+					for (const auto id : setting.gameFlowOpeningSpawnerEntityIds) {
+						const auto* entity = document.FindEntity(id);
+						if (!entity || !IsKillMilestoneOpeningSpawner(document, *entity, distributed) || !spawnerIds.insert(id).second) {
+							spawnerIssue();
+							validTotals = false;
+							continue;
+						}
+						const auto* spawner = componentAt(id, "EnemySpawner");
+						if (distributed) {
+							const int group = spawner->enemySpawnerMilestoneTotalCount;
+							const int initial = spawner->enemySpawnerInitialCount;
+							if (group < 1 || group > 6 || group > spawner->enemySpawnerMaxAlive) {
+								spawnWarning("MilestoneSpawnGroup " + std::to_string(id));
+								validTotals = false;
+								continue;
+							}
+							if (initial != 0 && initial != group)
+								spawnWarning("MilestoneSpawnOpeningCount " + std::to_string(id));
+							else openingTotal += initial;
+							largestGroup = (std::max)(largestGroup, group);
+						} else if (spawner->enemySpawnerMilestoneTotalCount < spawner->enemySpawnerInitialCount) {
+							countIssue("MilestoneTotalCount " + std::to_string(id));
+							validTotals = false;
+							continue;
+						}
+						total += spawner->enemySpawnerMilestoneTotalCount;
+					}
+					// 先置き全員と戦闘中の最大一群が、それぞれ全体上限に収まる必要がある。
+					const auto requiredLimit = (std::max)({int64_t{1}, int64_t{largestGroup}, openingTotal});
+					if (distributed && setting.gameFlowMilestoneConcurrentEnemyLimit < requiredLimit)
+						spawnWarning("MilestoneConcurrentEnemyLimit " + std::to_string(requiredLimit));
+					if (setting.gameFlowClearKillCount <= 0 || (validTotals && total != setting.gameFlowClearKillCount))
+						countIssue("ClearKillCount");
+					const auto remainingId = setting.gameFlowRemainingTextEntityId;
+					if (const auto* entity = remainingId ? document.FindEntity(remainingId) : nullptr) {
+						const auto* text = componentAt(remainingId, "TextRenderer");
+						SceneUILayout::Layout layout;
+						const bool screenOverlay = SceneUILayout::IsUIEntity(document, *entity)
+							? SceneUILayout::Resolve(document, remainingId, layout) && layout.visible && layout.renderSpace == "ScreenOverlay"
+							: text && text->textRenderSpace == "ScreenOverlay";
+						if (!screenOverlay) flowError("MilestoneText");
+						if (setting.gameFlowUpgradeSelectionPanelEntityId) {
+							bool conflict = componentAt(remainingId, "StatTextDisplay") != nullptr;
+							for (const auto& source : document.GetEntities()) for (const auto& writer : source.components) {
+								if (!writer.enabled) continue;
+								if (writer.type == "PostProcessProfileManager") {
+									conflict |= writer.postProcessStatusTextEntityId == remainingId ||
+										(!writer.postProcessStatusTextEntityId && !writer.postProcessStatusTextEntityName.empty() &&
+										 document.FindEntityByName(writer.postProcessStatusTextEntityName) == entity);
+								}
+								if (writer.type == "WeaponHud")
+									conflict |= writer.weaponHudPickupPromptEntityId == remainingId || writer.weaponHudLastHitTextEntityId == remainingId;
+							}
+							if (conflict) flowError("MilestoneTextConflict");
+						}
+					}
+				}
 				if (briefing) {
 					const uint64_t introId = setting.gameFlowIntroTextEntityId ? setting.gameFlowIntroTextEntityId : setting.gameFlowCountdownTextEntityId;
 					const auto* introEntity = document.FindEntity(introId);
@@ -476,8 +1368,8 @@ bool SceneValidator::ValidateDocument(
 					}
 				}
 				std::unordered_set<std::string> phaseIds;
-				if (setting.gameFlowPhases.empty()) flowError("InvalidPhase");
-				for (size_t phaseIndex = 0; phaseIndex < setting.gameFlowPhases.size(); ++phaseIndex) {
+				if (!milestones && setting.gameFlowPhases.empty()) flowError("InvalidPhase");
+				for (size_t phaseIndex = 0; !milestones && phaseIndex < setting.gameFlowPhases.size(); ++phaseIndex) {
 					const auto& phase = setting.gameFlowPhases[phaseIndex];
 					if (phase.id.empty() || !phaseIds.insert(phase.id).second || phase.waves.empty()) flowError("InvalidPhase");
 					std::unordered_set<uint64_t> spawnerIds;
@@ -533,6 +1425,8 @@ bool SceneValidator::ValidateDocument(
 								if (c.type == "PrefabAnimator") for (const auto& clip : c.prefabAnimationClips) for (const auto& track : clip.tracks)
 									supported &= internal(track.targetEntityId, track.targetEntityName);
 								if (c.type == "HitBox") supported &= internal(c.hitBoxOwnerEntityId, c.hitBoxOwnerEntityName);
+								if (c.type == "Particle") for (const auto& rule : c.particleRules)
+									supported &= internal(rule.particleSpawnEntityId, rule.particleSpawnEntityName);
 								if (c.type == "HurtBox") supported &= internal(c.hurtBoxStatsEntityId, c.hurtBoxStatsEntityName);
 								if (c.type == "BoneAttachment") supported &= internal(c.boneAttachmentTargetEntityId, c.boneAttachmentTargetEntityName);
 								if (c.type == "EnemyBehavior") { supported &= internal(c.enemyAttackHitBoxEntityId, c.enemyAttackHitBoxEntityName); if (c.enemyCharge.poseEnabled) supported &= internal(c.enemyCharge.poseEntityId, ""); }
@@ -1088,6 +1982,9 @@ bool SceneValidator::ValidateDocument(
 					}
 				}
 			} else if (component.type == "AudioSource") {
+				if (!std::isfinite(component.audioDopplerScale) || component.audioDopplerScale < 0.0f ||
+					component.audioDopplerScale > 1.0f)
+					addIssue(SceneValidationSeverity::Error, entity.id, "AudioSource:DopplerScale");
 				const bool validSpatialMode = IsValidAudioSpatialMode(
 					component.audioSpatialMode
 				);
@@ -1980,6 +2877,25 @@ bool SceneValidator::ValidateDocument(
 						actionIndex < binding.actions.size();
 						++actionIndex) {
 						const SceneEventAction& action = binding.actions[actionIndex];
+						if (action.type == "RequestWeaponPickup") {
+							const auto keys = ResolveSceneInputKeys(binding.triggerKey, binding.additionalTriggerKeys);
+							const auto keyConflicts = [&](const SceneEventBinding& other) {
+								if (&other == &binding || other.triggerType != "OnKeyPressed" ||
+									other.executionDomain != "Gameplay" || other.actions.empty()) return false;
+								const auto otherKeys = ResolveSceneInputKeys(other.triggerKey, other.additionalTriggerKeys);
+								return !keys.empty() && std::find(otherKeys.begin(), otherKeys.end(), keys.front()) != otherKeys.end();
+							};
+							const auto& entities = document.GetEntities();
+							const bool reservedByGameplay = std::any_of(entities.begin(), entities.end(), [&](const SceneEntity& source) {
+								const auto* events = SceneEntityQuery::FindEnabledComponent(source, "EventTrigger");
+								return events && SceneEntityQuery::IsEntityActiveInHierarchy(document, source) &&
+									std::any_of(events->eventBindings.begin(), events->eventBindings.end(), keyConflicts);
+							});
+							if (binding.triggerType != "OnKeyPressed" || binding.executionDomain != "Gameplay" ||
+								keys.size() != 1 || binding.actions.size() != 1 ||
+								!SceneEntityQuery::FindEnabledComponent(entity, "WeaponPickup") || reservedByGameplay)
+								addIssue(SceneValidationSeverity::Error, entity.id, "WeaponPickup:Input");
+						}
 						if (action.type == "ApplyDamage") {
 							const auto* target = healthTarget(entity, action.targetEntityId, action.targetEntityName);
 							if (binding.executionDomain != "Gameplay" || !target || !SceneEntityQuery::FindEnabledComponent(*target, "Health"))
@@ -2250,7 +3166,44 @@ bool SceneValidator::ValidateDocument(
 					}
 				}
 			} else if (component.type == "AttackSet") {
+				if (component.enabled) {
+					// 参照の壊れた槍をEditorで開いて修正できるよう、構成の失効は警告へ渡す。
+					const auto* issue = SpearComboIssue(document, entity, component, component.attackSetSpearCombo);
+					if (*issue) addIssue(SceneValidationSeverity::Warning, entity.id, issue);
+					const auto& backflip = component.attackSetSwordBackflip;
+					if (backflip.enabled) {
+						const SceneEntity* player = nullptr;
+						for (const auto& candidate : document.GetEntities()) {
+							if (!SceneEntityQuery::FindEnabledComponent(candidate, "PlayerBehavior") ||
+								!SceneEntityQuery::FindEnabledComponent(candidate, "StateMachine")) continue;
+							// 武器原本やPlayerが複数のSceneでは、ここでは武器内の参照だけを検査する。
+							if (player) {
+								player = nullptr;
+								break;
+							}
+							player = &candidate;
+						}
+						const auto* swordIssue = SwordBackflipIssue(component, backflip, player);
+						if (*swordIssue) addIssue(SceneValidationSeverity::Warning, entity.id, swordIssue);
+					}
+				}
 				for (const SceneAttackDefinition& attack : component.attackDefinitions) {
+					if (attack.cameraShake && !attack.cameraShake->IsValid(attack.windup + attack.activeTime + attack.recovery))
+						addIssue(SceneValidationSeverity::Warning, entity.id, "AttackCameraShake:Invalid / " + attack.name);
+					if (!attack.swingAudioClipPath.empty()) {
+						const float duration = attack.windup + attack.activeTime + attack.recovery;
+						if (!IsAudioResourceReferenceAvailable(attack.swingAudioClipPath))
+							addIssue(SceneValidationSeverity::Warning, entity.id, "AttackAudio:SwingClip / " + attack.name);
+						if (!std::isfinite(attack.swingAudioTime) || !std::isfinite(duration) ||
+							attack.swingAudioTime < 0.0f || attack.swingAudioTime > duration)
+							addIssue(SceneValidationSeverity::Warning, entity.id, "AttackAudio:SwingTime / " + attack.name);
+					}
+					if (!attack.hitAudioClipPath.empty() && !IsAudioResourceReferenceAvailable(attack.hitAudioClipPath))
+						addIssue(SceneValidationSeverity::Warning, entity.id, "AttackAudio:HitClip / " + attack.name);
+					if (const auto* issue = SpearSphereAxisIssue(document, entity, component, attack, attack.sphereAxisScale); *issue)
+						addIssue(SceneValidationSeverity::Error, entity.id, issue);
+					if (!SceneAttackDefinition::IsValidSoftLock(attack.softLockDistance, attack.softLockMaxAngleDegrees))
+						addIssue(SceneValidationSeverity::Error, entity.id, "AttackSoftLock:InvalidRange / " + attack.name);
 					for (size_t windowIndex = 0;
 						windowIndex < attack.hitWindows.size(); ++windowIndex) {
 						const SceneAttackHitWindow& window =
@@ -2352,6 +3305,11 @@ bool SceneValidator::ValidateDocument(
 				std::unordered_set<std::string> stateNames;
 				for (const SceneStateDefinition& state :
 					component.stateMachineStates) {
+					for (size_t i = 0; i < state.comboBranches.size(); ++i) {
+						const auto issue = SceneComboBranches::RowIssue(document, entity, state, i);
+						if (!issue.empty()) addIssue(SceneValidationSeverity::Error, entity.id,
+							state.name + ".comboBranches[" + std::to_string(i) + "]: " + issue);
+					}
 					if (state.name.empty()) {
 						addIssue(
 							SceneValidationSeverity::Error,

@@ -1,4 +1,4 @@
-// 役割: glTFアニメーションのキー情報と補間結果を定義する。
+// 役割: アニメーションのキー情報、素材の入出力と再生器の契約を定義する。
 #pragma once
 
 #include <filesystem>
@@ -36,6 +36,37 @@ struct Animation {
 	}
 };
 
+class Model;
+
+namespace BoneClipAsset {
+
+struct Asset {
+	std::string modelPath;
+	Animation clip; // 秒単位のキーと、エンジン座標系でのボーンのローカル変形。
+};
+
+// modelPathはmodelを読み込んだ論理パス。検証は内蔵クリップの有無に依存しない。
+bool Validate(const Asset& asset, const std::string& modelPath, const Model& model, std::string& diagnostic);
+
+// filePathはresources配下のプロジェクト相対JSON。成功時だけoutを置き換える。
+bool Load(const std::string& filePath, const std::string& modelPath, const Model& model,
+	Asset& out, std::string& diagnostic);
+
+// 検証とJSON生成を終えてから置換する。既存の他形式の素材は上書きしない。
+bool Save(const std::string& filePath, const Asset& asset, const std::string& modelPath,
+	const Model& model, std::string& diagnostic);
+
+// 共有Modelには書き込まない。回転を正規化し、未編集の曲線は空のまま渡す。
+// 成功時だけoutを置き換える。クリップ名の衝突は割当時に扱う。
+bool ToAnimation(const Asset& asset, const std::string& modelPath, const Model& model,
+	Animation& out, std::string& diagnostic);
+
+// Inspectorとランタイムの登録判定を共通化する。externalNamesは同じAnimatorの先行する有効な素材名。
+bool LoadForAnimator(const std::string& filePath, const std::string& modelPath, const Model& model,
+	const std::vector<std::string>& externalNames, Animation& out, std::string& diagnostic);
+
+} // namespace BoneClipAsset
+
 enum class AnimationBlendCurve {
 	Linear,
 	SmoothStep
@@ -43,7 +74,11 @@ enum class AnimationBlendCurve {
 
 class AnimationPlayer {
 public:
-	void SetAnimations(const std::vector<Animation>* animations);
+	// 内蔵はModelから借用し、追加分は再生器が所有する。追加素材の欠番も添字に含む。
+	void SetAnimations(const std::vector<Animation>* animations, std::vector<Animation> appended = {});
+	size_t GetClipCount() const;
+	const Animation* GetClip(size_t index) const;
+	void ClearSelection();
 	void SetEnabled(bool enabled) { enabled_ = enabled; }
 	void SetPlaying(bool playing) { playing_ = playing; }
 	void SetLooping(bool looping) { looping_ = looping; }
@@ -76,6 +111,8 @@ private:
 	void AdvanceTime(float& time, const Animation& animation, float deltaTime);
 
 	const std::vector<Animation>* animations_ = nullptr;
+	std::vector<Animation> appended_;
+	bool hasPlayableClip_ = false;
 	size_t currentClipIndex_ = kInvalidClipIndex;
 	size_t previousClipIndex_ = kInvalidClipIndex;
 	float currentTime_ = 0.0f;

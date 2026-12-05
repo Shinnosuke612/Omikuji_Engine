@@ -29,11 +29,13 @@ public:
 	~SceneMonitorSystem();
 
 	void Initialize(DirectXCommon* dxCommon, SrvManager* srvManager);
+	void SyncProgressiveEdit(const SceneDocument&, const std::vector<SceneRuntimeObjectBinding>&);
 	void DrawOffscreen(
 		const SceneDocument* document,
 		const std::vector<SceneRuntimeObjectBinding>& bindings,
 		SceneCameraSystem& cameraSystem,
-		const DrawSceneCallback& drawScene
+		const DrawSceneCallback& drawScene,
+		bool usePreparedTargetsOnly = false
 	);
 	void DrawEditor(const SceneDocument* document, Camera* sceneViewCamera);
 	void Finalize(
@@ -67,7 +69,8 @@ private:
 
 	void Sync(
 		const SceneDocument* document,
-		const std::vector<SceneRuntimeObjectBinding>& bindings
+		const std::vector<SceneRuntimeObjectBinding>& bindings,
+		bool progressiveEdit = false
 	);
 	void ClearTextureOverride(
 		uint64_t entityId,

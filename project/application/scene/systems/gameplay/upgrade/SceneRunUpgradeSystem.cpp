@@ -31,9 +31,10 @@ void SceneRunUpgradeSystem::Clear() {
 	EndSelection(); lastSelectionSerial_ = 0; random_ = {};
 	instance_ = generation_ = director_ = definitionComponent_ = playerComponent_ = 0;
 	bound_ = false; modifiers_ = {}; definitions_.clear(); acquired_.clear();
+	weaponFlightAttackScale_ = 1.0f;
 }
 void SceneRunUpgradeSystem::EndSelection() {
-	token_ = {}; menuSource_ = {}; selectionPanel_ = selectionComponent_ = confirmItem_ = 0;
+	token_ = {}; menuSource_ = {}; selectionPanel_ = selectionComponent_ = confirmItem_ = detailsItem_ = 0;
 	slots_ = {}; choices_ = {}; pool_.clear(); selected_ = -1; committed_ = false;
 }
 std::string SceneRunUpgradeSystem::BeginSelection(const SceneDocument& document, const SceneUpgradeToken& token,
@@ -48,8 +49,15 @@ std::string SceneRunUpgradeSystem::BeginSelection(const SceneDocument& document,
 	const auto* settings = SceneEntityQuery::FindEnabledComponent(*document.FindEntity(panelId), "UpgradeSelection");
 	if (settings->upgradePlayerEntityId != modifiers_.playerEntityId) return "UpgradeSelection:Player";
 	std::vector<SceneUpgradePoolEntry> remaining;
-	for (const auto& entry : pool) if (entry.weight > 0) remaining.push_back(entry);
+	for (const auto& entry : pool) if (entry.weight > 0) {
+		const auto definition = std::find_if(definitions_.begin(), definitions_.end(),
+			[&](const auto& value) { return value.id == entry.id; });
+		if (definition == definitions_.end()) return "UpgradeSelection:Changed";
+		if (weaponFlightAttackScale_ > 1.0f && definition->effect == SceneRunUpgradeDefinition::kWeaponFlightAttackEffect) continue;
+		remaining.push_back(entry);
+	}
 	std::array<SceneRunUpgradeDefinition, 3> choices;
+	if (remaining.size() < choices.size()) return "UpgradeSelection:Pool";
 	// 除外しながら抽選するため重複しない。最大重みで正規化して和のoverflowを防ぐ。
 	for (auto& choice : choices) {
 		const float largest = std::max_element(remaining.begin(), remaining.end(), [](const auto& a, const auto& b) { return a.weight < b.weight; })->weight;
@@ -60,6 +68,7 @@ std::string SceneRunUpgradeSystem::BeginSelection(const SceneDocument& document,
 		remaining.erase(remaining.begin() + index);
 	}
 	token_ = token; pool_ = pool; slots_ = settings->upgradeSlots; confirmItem_ = settings->upgradeConfirmItemEntityId;
+	detailsItem_ = settings->upgradeDetailsItemEntityId;
 	choices_ = std::move(choices); selectionPanel_ = panelId; selectionComponent_ = settings->localId;
 	lastSelectionSerial_ = token.selectionSerial; selected_ = -1; committed_ = false; return {};
 }
@@ -69,7 +78,8 @@ bool SceneRunUpgradeSystem::ValidateSelection(const SceneDocument& document, con
 	if (!bound_ || !selectionPanel_ || token != token_ || !SceneValidator::UpgradeSelectionIssue(document, selectionPanel_, &pool_).empty()) return false;
 	const auto* settings = SceneEntityQuery::FindEnabledComponent(*document.FindEntity(selectionPanel_), "UpgradeSelection");
 	return settings->localId == selectionComponent_ && settings->upgradePlayerEntityId == modifiers_.playerEntityId &&
-		settings->upgradeConfirmItemEntityId == confirmItem_ && settings->upgradeSlots == slots_;
+		settings->upgradeConfirmItemEntityId == confirmItem_ && settings->upgradeDetailsItemEntityId == detailsItem_ &&
+		settings->upgradeSlots == slots_;
 }
 bool SceneRunUpgradeSystem::BindMenuSource(const SceneMenuSource& source) {
 	if (!selectionPanel_ || source.panelId != selectionPanel_ || source.instanceId != instance_ || source.generation != generation_ || !source.openSerial) return false;
@@ -91,17 +101,35 @@ bool SceneRunUpgradeSystem::TryConfirm(const SceneDocument& document, SceneStatS
 	if (!ApplyDefinition(document, stats, choices_[selected_])) return false;
 	committed_ = true; return true;
 }
-SceneUpgradePresentation SceneRunUpgradeSystem::GetPresentation(uint64_t hoveredItemId) const {
+bool SceneRunUpgradeSystem::CanToggleDetails(const SceneDocument& document, const SceneMenuSource& source,
+	const SceneUpgradeToken& token, uint64_t itemId) {
+	return itemId && itemId == detailsItem_ && ValidateSelection(document, token) &&
+		SourceMatches(document, source) && !committed_;
+}
+
+uint64_t SceneRunUpgradeSystem::SelectedItemId() const {
+	return selectionPanel_ && selected_ >= 0 ? slots_[selected_].itemEntityId : 0;
+}
+
+SceneUpgradePresentation SceneRunUpgradeSystem::GetPresentation(uint64_t hoveredItemId, std::optional<bool> showDetails) const {
 	SceneUpgradePresentation out;
 	if (!selectionPanel_) return out;
 	for (size_t i = 0; i < slots_.size(); ++i) {
 		const auto& slot = slots_[i]; const auto& choice = choices_[i];
 		out.texts[slot.summaryTextEntityId] = choice.name; out.texts[slot.titleTextEntityId] = choice.name; out.texts[slot.descriptionTextEntityId] = choice.description;
-		out.hiddenRoots.push_back(hoveredItemId == slot.itemEntityId ? slot.summaryTextEntityId : slot.detailRootEntityId);
-		if (selected_ != static_cast<int>(i)) out.hiddenRoots.push_back(slot.selectedMarkerEntityId);
+		if (showDetails.has_value()) {
+			// 詳細側の上段タイトルを常に使い、説明だけを切り替える。
+			out.hiddenRoots.push_back(slot.summaryTextEntityId);
+			if (!*showDetails) out.hiddenRoots.push_back(slot.descriptionTextEntityId);
+		} else {
+			out.hiddenRoots.push_back(hoveredItemId == slot.itemEntityId ? slot.summaryTextEntityId : slot.detailRootEntityId);
+		}
+		// 選択は粒子だけで示し、候補に設定済みの下線は両描画経路で隠す。
+		if (slot.selectedMarkerEntityId) out.hiddenRoots.push_back(slot.selectedMarkerEntityId);
 		if (committed_) out.disabledItems.push_back(slot.itemEntityId);
 	}
 	if (selected_ < 0 || committed_) out.disabledItems.push_back(confirmItem_);
+	if (committed_ && detailsItem_) out.disabledItems.push_back(detailsItem_);
 	return out;
 }
 void SceneRunUpgradeSystem::ResetEntity(uint64_t id) {
@@ -153,6 +181,9 @@ bool SceneRunUpgradeSystem::ApplyDefinition(const SceneDocument& document, Scene
 		if (candidateTarget && candidateTarget->id == target->id) ++healthOwners;
 	}
 	if (healthOwners != 1) return false;
+	const bool flightAttack = definition.effect == SceneRunUpgradeDefinition::kWeaponFlightAttackEffect;
+	if (flightAttack && (weaponFlightAttackScale_ > 1.0f || !std::isfinite(definition.value) ||
+		!(definition.value > 1.0f && definition.value <= SceneRunUpgradeDefinition::kMaxWeaponFlightAttackScale))) return false;
 	auto next = modifiers_;
 	float* multiplier = definition.effect == "Damage" ? &next.values.damage : definition.effect == "MoveSpeed" ? &next.values.moveSpeed :
 		definition.effect == "AttackRange" ? &next.values.attackRange : definition.effect == "Knockback" ? &next.values.knockback :
@@ -173,5 +204,7 @@ bool SceneRunUpgradeSystem::ApplyDefinition(const SceneDocument& document, Scene
 		const float amount = static_cast<float>((std::min)(double(definition.value), room));
 		if (!stats.Modify(target->id, health->healthStatId, "Add", amount)) return false;
 	}
-	modifiers_ = next; acquired_.swap(history); return true;
+	modifiers_ = next; acquired_.swap(history);
+	if (flightAttack) weaponFlightAttackScale_ = definition.value;
+	return true;
 }

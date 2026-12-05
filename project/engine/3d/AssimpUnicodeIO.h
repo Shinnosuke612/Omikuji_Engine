@@ -1,4 +1,4 @@
-// 役割: AssimpへWindowsのUnicodeパスを安全に渡すI/Oアダプタを定義する。
+// 役割: AssimpがWindowsのUnicodeパスでファイルを開けるよう、パス解決とファイルI/Oを提供する。
 #pragma once
 
 #include "../utility/StringUtility.h"
@@ -11,6 +11,7 @@
 #include <fstream>
 #include <utility>
 
+// ファイルハンドルを所有し、ストリームの破棄時に閉じる。
 class AssimpUnicodeStream final : public Assimp::IOStream {
 public:
 	explicit AssimpUnicodeStream(
@@ -30,6 +31,7 @@ public:
 		writable_ = (openMode & std::ios_base::out) != std::ios_base::openmode{};
 		file_.open(path, openMode);
 
+		// FileSize が返すのはオープン直後に取得したサイズ。取得できなければ 0 とする。
 		std::error_code error;
 		fileSize_ = std::filesystem::file_size(path, error);
 		if (error) {
@@ -41,6 +43,7 @@ public:
 		return file_.is_open();
 	}
 
+	// 読み取れた完全な要素の数を返す。サイズや要素数が 0、または未オープンなら 0 を返す。
 	size_t Read(void* buffer, size_t size, size_t count) override {
 		if (size == 0 || count == 0 || !file_.is_open()) {
 			return 0;
@@ -49,6 +52,7 @@ public:
 		return static_cast<size_t>(file_.gcount()) / size;
 	}
 
+	// 書き込み後もストリームが正常なら要求した要素数を返し、失敗時は 0 を返す。
 	size_t Write(const void* buffer, size_t size, size_t count) override {
 		if (size == 0 || count == 0 || !file_.is_open()) {
 			return 0;
@@ -60,6 +64,7 @@ public:
 		return file_.good() ? count : 0;
 	}
 
+	// 読み取り位置を移動し、書き込み可能な場合は書き込み位置にも同じオフセットと起点を適用する。
 	aiReturn Seek(size_t offset, aiOrigin origin) override {
 		if (!file_.is_open()) {
 			return aiReturn_FAILURE;
@@ -78,6 +83,7 @@ public:
 			break;
 		}
 
+		// EOF や読み取り失敗の後も位置を指定し直せるよう、先に状態フラグを解除する。
 		file_.clear();
 		file_.seekg(static_cast<std::streamoff>(offset), direction);
 		if (writable_) {
@@ -86,6 +92,7 @@ public:
 		return file_.fail() ? aiReturn_FAILURE : aiReturn_SUCCESS;
 	}
 
+	// 読み取り位置をバイト単位で返す。位置を取得できない場合も 0 を返す。
 	size_t Tell() const override {
 		if (!file_.is_open()) {
 			return 0;
@@ -128,6 +135,7 @@ public:
 		return '/';
 	}
 
+	// 開けたストリームは Close で破棄する。オープンに失敗すると nullptr を返す。
 	Assimp::IOStream* Open(const char* file, const char* mode = "rb") override {
 		AssimpUnicodeStream* stream = new AssimpUnicodeStream(
 			ResolvePath(file),
@@ -145,6 +153,7 @@ public:
 	}
 
 private:
+	// 相対パスは Assimp の現在ディレクトリを優先し、未設定なら読み込み元のルートを使う。
 	std::filesystem::path ResolvePath(const char* file) const {
 		const std::filesystem::path requestedPath =
 			StringUtility::ToPath(file ? file : "");

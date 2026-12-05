@@ -53,6 +53,8 @@ public:
 	void Initialize(DirectXCommon* dxCommon);
 	void ResetState();
 	void SetCommonRenderState();
+	// Post後のsRGB表示RTVと、借用した読取専用D24S8 DSVへの加算専用。
+	[[nodiscard]] bool SetSelectionAuraDisplayRenderState(CullMode cullMode);
 
 	void SetDefaultCamera(Camera* camera){ defaultCamera_ = camera; }
 
@@ -88,6 +90,7 @@ private:
 		[static_cast<uint32_t>(CullMode::kCount)]
 		[2]
 		[2];
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> selectionAuraDisplayPipelineStates_[static_cast<uint32_t>(CullMode::kCount)];
 	BlendMode currentBlendMode_ = BlendMode::kBlendModeNormal;
 	CullMode currentCullMode_ = CullMode::kNone;
 	bool currentDepthTest_ = true;

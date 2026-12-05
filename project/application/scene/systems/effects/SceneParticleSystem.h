@@ -3,9 +3,6 @@
 
 #include <string>
 
-#include "../../../../engine/particle/ParticleEffectEditor.h"
-#include "../../../../engine/particle/ParticleEffectResource.h"
-
 class Camera;
 class ParticleEmitter;
 
@@ -20,11 +17,6 @@ public:
 	void Finalize();
 
 private:
-	ParticleEffectDesc editingEffect_{};
-	ParticleEmitter* editorPreviewEmitter_ = nullptr;
-	ParticleEffectEditor particleEffectEditor_;
-	ParticleEffectDesc primaryEffect_{};
 	ParticleEmitter* primaryEmitter_ = nullptr;
-	ParticleEffectDesc secondaryEffect_{};
 	ParticleEmitter* secondaryEmitter_ = nullptr;
 };

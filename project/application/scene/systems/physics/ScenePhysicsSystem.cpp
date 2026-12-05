@@ -425,6 +425,86 @@ SceneMovementProbeResult ScenePhysicsSystem::ProbeTargetApproach(const SceneMove
 	return result;
 }
 
+bool ScenePhysicsSystem::IsStaticSpherePathClear(const SceneDocument& document, const Vector3& from, const Vector3& to,
+	float radius, uint64_t ignoreRoot, bool allowInitialSupport) const {
+	const auto finite = [](const Vector3& value) {
+		return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+	};
+	if (!finite(from) || !finite(to) || !std::isfinite(radius) || radius <= 0.0f) return false;
+	ColliderSweepShape sphere{};
+	sphere.type = Collider::Type::Sphere;
+	sphere.center = from;
+	sphere.radius = radius;
+	sphere.attribute = sphere.mask = 0xffffffffu;
+	const auto displacement = Math::Subtract(to, from);
+	for (const auto& entry : staticColliders_) {
+		const auto* collider = entry.collider;
+		if (!collider || !collider->IsActive() || collider->IsTrigger() ||
+			(ignoreRoot && (entry.entityId == ignoreRoot || document.IsDescendantOf(entry.entityId, ignoreRoot)))) continue;
+		ColliderSweepShape other;
+		if (!CaptureColliderSweepShape(*collider, other)) return false;
+		if (!ProbeBoundsOverlap(sphere, displacement, other)) continue;
+		ColliderSweepHit hit;
+		const auto result = SweepColliderTranslation(sphere, displacement, other, {}, hit);
+		if (result == ColliderSweepResult::Invalid) return false;
+		if (result == ColliderSweepResult::Hit &&
+			!(allowInitialSupport && displacement.y > 0.0f && IsSupportingContact(hit, displacement))) return false;
+	}
+	return true;
+}
+
+bool ScenePhysicsSystem::SweepStaticShape(const ColliderSweepShape& shape, const Vector3& displacement, float& fraction) const {
+	fraction = 1.0f;
+	bool blocked = false;
+	for (const auto& entry : staticColliders_) {
+		const auto* collider = entry.collider;
+		if (!collider || !collider->IsActive() || collider->IsTrigger()) continue;
+		ColliderSweepShape obstacle;
+		if (!CaptureColliderSweepShape(*collider, obstacle)) { fraction = 0.0f; return true; }
+		if (!ProbeBoundsOverlap(shape, displacement, obstacle)) continue;
+		ColliderSweepHit hit;
+		const auto result = SweepColliderTranslation(shape, displacement, obstacle, {}, hit);
+		if (result == ColliderSweepResult::Invalid) { fraction = 0.0f; return true; }
+		if (result != ColliderSweepResult::Hit || IsSupportingContact(hit, displacement) ||
+			(hit.initialOverlap && Math::Dot(displacement, hit.normal) > 0.0f)) continue;
+		fraction = (std::min)(fraction, hit.fraction);
+		blocked = true;
+	}
+	return blocked;
+}
+
+std::vector<SceneControlledMotion> ScenePhysicsSystem::SliceControlledMotions(
+	const std::vector<SceneControlledMotion>& requests, float begin, float end) {
+	std::vector<SceneControlledMotion> slices;
+	if (end <= begin) return slices;
+	for (const auto& request : requests) {
+		const float first = (std::max)(begin, request.activeBegin);
+		const float last = (std::min)(end, request.activeEnd);
+		if (last <= first) continue;
+		auto slice = request;
+		slice.activeBegin = std::clamp((first - begin) / (end - begin), 0.0f, 1.0f);
+		slice.activeEnd = std::clamp((last - begin) / (end - begin), 0.0f, 1.0f);
+		if (slice.activeEnd <= slice.activeBegin) continue;
+		// 不正な元経路は既存Stepの無効処理へ通す。
+		if (ValidControlledSamples(request)) {
+			const auto origin = ControlledRequestOffset(request, first);
+			slice.displacement = Math::Subtract(ControlledRequestOffset(request, last), origin);
+			if (!request.samples.empty()) {
+				slice.samples.clear();
+				slice.samples.push_back({slice.activeBegin, {}});
+				for (const auto& key : request.samples) if (key.frameFraction > first && key.frameFraction < last) {
+					const float time = (key.frameFraction - begin) / (end - begin);
+					if (time > slice.samples.back().frameFraction && time < slice.activeEnd)
+						slice.samples.push_back({time, Math::Subtract(key.offset, origin)});
+				}
+				slice.samples.push_back({slice.activeEnd, slice.displacement});
+			}
+		}
+		slices.push_back(std::move(slice));
+	}
+	return slices;
+}
+
 void ScenePhysicsSystem::Step(
 	Player* player,
 	const std::vector<SceneRuntimeObjectBinding>& bindings,
@@ -432,7 +512,8 @@ void ScenePhysicsSystem::Step(
 	bool playing,
 	const SceneDocument* document,
 	const std::vector<SceneControlledMotion>& controlled,
-	std::vector<SceneControlledMotionResult>* results
+	std::vector<SceneControlledMotionResult>* results,
+	SceneParticleMovementObservation* movement
 ) {
 	if (results) results->clear();
 	if (!playing) {
@@ -443,11 +524,20 @@ void ScenePhysicsSystem::Step(
 	const auto* bounds = playerEntity && SceneEntityQuery::IsEntityActiveInHierarchy(*document, *playerEntity)
 		? SceneEntityQuery::FindEnabledComponent(*playerEntity, "PlayerMovementBounds") : nullptr;
 	const bool hasPlayer = player && player->GetObject();
+	std::unordered_map<const PhysicsBody*, Vector3> acceptedPlanarDeltas;
+	std::unordered_map<const PhysicsBody*, Vector3> requestedPlanarVelocities;
+	if (movement) {
+		for (const auto& [body, voluntary] : movement->voluntaryVelocity) {
+			if (voluntary.x == 0.0f && voluntary.z == 0.0f) continue;
+			acceptedPlanarDeltas.emplace(body, Vector3{});
+			requestedPlanarVelocities.emplace(body, body->velocity);
+		}
+	}
 
 	// BodyとColliderは非所有なので、現在のbindingsからWorld登録を毎Step再構築する。
 	physicsWorld_.Clear();
-	for (Collider* collider : staticColliders_) {
-		physicsWorld_.AddStaticCollider(collider);
+	for (const auto& entry : staticColliders_) {
+		physicsWorld_.AddStaticCollider(entry.collider);
 	}
 	if (hasPlayer && !bounds) physicsWorld_.AddBody(&player->GetPhysicsBody());
 	for (const SceneRuntimeObjectBinding& binding : bindings) {
@@ -471,9 +561,10 @@ void ScenePhysicsSystem::Step(
 		boundsIssue_ = nullptr;
 	}
 	std::optional<Transform> boundsStepStart;
+	bool restoredPlayerPose = false;
 	if (hasPlayer && bounds) {
 		const auto before = playerCollider.collider ? playerCollider.collider->GetWorldCenter() : Vector3{};
-		advancePlayer = ConstrainPlayer(*player, *document, *playerEntity, *bounds);
+		advancePlayer = ConstrainPlayer(*player, *document, *playerEntity, *bounds, &restoredPlayerPose);
 		if (playerCollider.collider) {
 			playerCollider.shapeOffset = Math::Add(playerCollider.shapeOffset,
 				Math::Subtract(playerCollider.collider->GetWorldCenter(), before));
@@ -539,12 +630,37 @@ void ScenePhysicsSystem::Step(
 			shapes.push_back(shape);
 		}
 	}
-	physicsWorld_.Step(deltaTime);
+	physicsWorld_.Step(deltaTime, acceptedPlanarDeltas.empty() ? nullptr : &acceptedPlanarDeltas);
 	// controlled contactとCombatが読む前に、同じ実ColliderとObjectを補正位置へ同期する。
-	if (boundsStepStart && !ConstrainPlayer(*player, *document, *playerEntity, *bounds)) {
+	if (boundsStepStart && !ConstrainPlayer(*player, *document, *playerEntity, *bounds, &restoredPlayerPose)) {
 		auto& body = player->GetPhysicsBody();
 		*body.transform = *boundsStepStart;
 		body.SynchronizeTransform();
+		restoredPlayerPose = true;
+	}
+	if (movement) {
+		if (restoredPlayerPose && playerEntity) movement->discontinuous.insert(playerEntity->id);
+		// 統合した要求に残っている自発成分の比率を、実際に通った軸変位に適用する。
+		const auto share = [](float accepted, float requested, float voluntary) -> float {
+			if (!std::isfinite(accepted) || !std::isfinite(requested) || !std::isfinite(voluntary) ||
+				requested == 0.0f || std::signbit(accepted) != std::signbit(requested)) return 0.0f;
+			return accepted * static_cast<float>(std::clamp(double(voluntary) / requested, 0.0, 1.0));
+		};
+		const auto record = [&](uint64_t entityId, const PhysicsBody* body) {
+			const auto accepted = acceptedPlanarDeltas.find(body);
+			if (accepted == acceptedPlanarDeltas.end()) return;
+			const auto& requested = requestedPlanarVelocities.at(body);
+			const auto& voluntary = movement->voluntaryVelocity.at(body);
+			auto& accumulated = movement->voluntaryLocalDelta[entityId];
+			accumulated.x += share(accepted->second.x, requested.x, voluntary.x);
+			accumulated.z += share(accepted->second.z, requested.z, voluntary.z);
+		};
+		if (hasPlayer && playerEntity) record(playerEntity->id, &player->GetPhysicsBody());
+		for (const auto& binding : bindings) {
+			if (binding.entity && !SceneEntityQuery::HasComponent(*binding.entity, "PlayerBehavior")) {
+				record(binding.entityId, binding.body);
+			}
+		}
 	}
 	if (document && !paths.empty()) {
 		for (auto& shape : shapes) {
@@ -694,7 +810,8 @@ bool ScenePhysicsSystem::RaycastStatic(
 	const Vector3& origin,
 	const Vector3& direction,
 	float maxDistance,
-	SceneStaticRaycastHit& outHit
+	SceneStaticRaycastHit& outHit,
+	const std::function<bool(uint64_t)>& ignoreEntity
 ) const {
 	const float safeDistance = (std::max)(maxDistance, 0.0f);
 	if (safeDistance <= 0.0f || Math::Length(direction) <= 0.000001f) {
@@ -703,8 +820,10 @@ bool ScenePhysicsSystem::RaycastStatic(
 	const Vector3 normalizedDirection = Math::Normalize(direction);
 	float closestDistance = safeDistance;
 	const Collider* closestCollider = nullptr;
+	uint64_t closestEntityId = 0;
 	bool found = false;
-	for (const Collider* collider : staticColliders_) {
+	for (const auto& entry : staticColliders_) {
+		const Collider* collider = entry.collider;
 		if (!collider || !collider->IsActive() || collider->IsTrigger()) {
 			continue;
 		}
@@ -718,13 +837,15 @@ bool ScenePhysicsSystem::RaycastStatic(
 				origin, normalizedDirection, closestDistance,
 				static_cast<const SphereCollider&>(*collider), distance
 			);
-		if (!hit) { continue; }
+		if (!hit || (ignoreEntity && ignoreEntity(entry.entityId))) continue;
 		closestDistance = distance;
 		closestCollider = collider;
+		closestEntityId = entry.entityId;
 		found = true;
 	}
 	if (found) {
 		outHit.distance = closestDistance;
+		outHit.entityId = closestEntityId;
 		outHit.position = Math::Add(
 			origin, Math::Multiply(normalizedDirection, closestDistance)
 		);
@@ -738,8 +859,84 @@ bool ScenePhysicsSystem::RaycastStatic(
 	return found;
 }
 
+bool ScenePhysicsSystem::TryGetPlayerStaticSupport(const PhysicsBody& body, SceneStaticRaycastHit& support) const {
+	Vector3 foot;
+	if (body.type != PhysicsBodyType::Dynamic || !body.isGrounded || body.freezePositionY ||
+		!TryGetBodyFootPosition(body, foot)) return false;
+	// Physicsの接地スナップ0.05相当を足元の両側に取り、床の丸め誤差だけを許す。
+	constexpr float probeTolerance = 0.05f;
+	const Vector3 origin{foot.x, foot.y + probeTolerance, foot.z};
+	return RaycastStatic(origin, {0.0f, -1.0f, 0.0f}, probeTolerance * 2.0f, support) &&
+		support.entityId && support.normal.y > 0.0f;
+}
+
+bool ScenePhysicsSystem::TryGetBodyFootPosition(const PhysicsBody& body, Vector3& foot) const {
+	ColliderSweepShape shape;
+	if (!body.collider || !body.collider->IsActive() || body.collider->IsTrigger() ||
+		!CaptureColliderSweepShape(*body.collider, shape)) return false;
+
+	const float halfHeight = shape.type == Collider::Type::Sphere ? shape.radius :
+		std::abs(shape.axis[0].y) * shape.halfSize.x +
+		std::abs(shape.axis[1].y) * shape.halfSize.y +
+		std::abs(shape.axis[2].y) * shape.halfSize.z;
+	foot = {shape.center.x, shape.center.y - halfHeight, shape.center.z};
+	return std::isfinite(foot.x) && std::isfinite(foot.y) && std::isfinite(foot.z);
+}
+
+bool ScenePhysicsSystem::TryResolveMilestonePickupFloor(const SceneDocument& document, const SceneEntity& player,
+	const PhysicsBody& body, const Vector3& deathFoot, std::span<const Vector3> occupied, Vector3& floor) const {
+	ColliderSweepShape actorShape;
+	if (!body.collider || !body.collider->IsActive() || body.collider->IsTrigger() ||
+		!CaptureColliderSweepShape(*body.collider, actorShape) ||
+		!std::isfinite(deathFoot.x) || !std::isfinite(deathFoot.y) || !std::isfinite(deathFoot.z)) return false;
+	const auto* bounds = SceneEntityQuery::FindEnabledComponent(player, "PlayerMovementBounds");
+	if (bounds && SceneMovementBounds::TargetIssue(document, player)) return false;
+	const Vector3 extent = ProbeHalfExtent(actorShape);
+	const auto supportsWalking = [&](const SceneStaticRaycastHit& hit) {
+		if (hit.distance <= 1e-5f || hit.normal.y < 0.65f) return false;
+		const auto support = std::find_if(staticColliders_.begin(), staticColliders_.end(),
+			[&](const auto& entry) { return entry.entityId == hit.entityId; });
+		return support != staticColliders_.end() && support->collider && body.collider->CanCollideWith(*support->collider);
+	};
+	const auto probe = [&](float x, float z) {
+		// 出現直前の支持の丸めだけ上側に許し、空中撃破でも同じ高さから下向きに探す。
+		const Vector3 origin{x, deathFoot.y + 0.16f, z};
+		SceneStaticRaycastHit hit;
+		if (!RaycastStatic(origin, {0.0f, -1.0f, 0.0f}, 32.0f, hit) || !supportsWalking(hit)) return false;
+		if (std::any_of(occupied.begin(), occupied.end(), [&](const Vector3& point) {
+			return std::abs(point.y - hit.position.y) < 0.4f && std::hypot(point.x - x, point.z - z) < 0.6f;
+		})) return false;
+		actorShape.center = {x, hit.position.y + extent.y + 0.055f, z};
+		if (bounds) {
+			SceneMovementBoundsPlacement placement;
+			if (!SceneMovementBounds::Solve(bounds->movementBounds, actorShape, placement) ||
+				std::abs(placement.correction.x) > 1e-5f || std::abs(placement.correction.y) > 1e-5f) return false;
+		}
+		float contact = 1.0f;
+		if (SweepStaticShape(actorShape, {}, contact)) return false;
+		// 点だけが乗る壁の天端や縁を除き、身体の水平投影の内側にも支持を要求する。
+		const Vector2 feet[] = {{extent.x * 0.6f, 0}, {-extent.x * 0.6f, 0}, {0, extent.z * 0.6f}, {0, -extent.z * 0.6f}};
+		for (const auto& offset : feet) {
+			SceneStaticRaycastHit edge;
+			if (!RaycastStatic({x + offset.x, hit.position.y + 0.25f, z + offset.y}, {0, -1, 0}, 0.5f, edge) ||
+				!supportsWalking(edge)) return false;
+		}
+		floor = hit.position;
+		return true;
+	};
+	if (probe(deathFoot.x, deathFoot.z)) return true;
+	constexpr float diagonal = 0.70710678f;
+	constexpr Vector2 directions[] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1},
+		{diagonal, diagonal}, {-diagonal, diagonal}, {-diagonal, -diagonal}, {diagonal, -diagonal}};
+	for (float radius : {0.7f, 1.4f, 2.1f}) {
+		for (const auto& direction : directions)
+			if (probe(deathFoot.x + radius * direction.x, deathFoot.z + radius * direction.y)) return true;
+	}
+	return false;
+}
+
 bool ScenePhysicsSystem::ConstrainPlayer(Player& player, const SceneDocument& document,
-	const SceneEntity& owner, const SceneComponent& component) {
+	const SceneEntity& owner, const SceneComponent& component, bool* restoredPose) {
 	boundsGeneration_ = document.GetContentGeneration();
 	boundsOwner_ = owner.id;
 	boundsFrame_ = {};
@@ -787,6 +984,7 @@ bool ScenePhysicsSystem::ConstrainPlayer(Player& player, const SceneDocument& do
 		body.SynchronizeTransform();
 		accepted = solve() && !needsCorrection() && !physicsWorld_.IsPlacementBlocked(body);
 		restored = accepted;
+		if (restored && restoredPose) *restoredPose = true;
 	}
 	if (!accepted) {
 		*body.transform = candidate;
@@ -860,7 +1058,8 @@ void ScenePhysicsSystem::ApplyPlayerBehavior(
 		behavior->playerTurnResponsiveness,
 		behavior->playerDashMultiplier,
 		behavior->playerCameraRelativeMove,
-		behavior->playerAllowJump
+		behavior->playerAllowJump,
+		behavior->playerBodyFacingMode == "MoveInputDirection"
 	);
 }
 
@@ -967,6 +1166,6 @@ void ScenePhysicsSystem::RebuildStaticColliders(
 		) {
 			continue;
 		}
-		staticColliders_.push_back(binding.collider);
+		staticColliders_.push_back({binding.entityId, binding.collider});
 	}
 }

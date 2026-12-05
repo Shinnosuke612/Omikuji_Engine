@@ -36,6 +36,7 @@
     <ClInclude Include="$(CGProjectSourceRoot)application\PrefabPreviewRenderer.h"><Filter>Application</Filter></ClInclude>
     <ClCompile Include="$(CGProjectSourceRoot)application\scene\EditorBootstrap.cpp"><Filter>Application\scene</Filter></ClCompile>
     <ClInclude Include="$(CGProjectSourceRoot)application\scene\EditorBootstrap.h"><Filter>Application\scene</Filter></ClInclude>
+    <ClInclude Include="$(CGProjectSourceRoot)application\scene\GameCameraPreferences.h"><Filter>Application\scene</Filter></ClInclude>
     <ClCompile Include="$(CGProjectSourceRoot)application\scene\RuntimeBootstrap.cpp"><Filter>Application\scene</Filter></ClCompile>
     <ClInclude Include="$(CGProjectSourceRoot)application\scene\RuntimeBootstrap.h"><Filter>Application\scene</Filter></ClInclude>
     <ClCompile Include="$(CGProjectSourceRoot)application\scene\RuntimeScene.cpp"><Filter>Application\scene</Filter></ClCompile>
@@ -116,5 +117,7 @@
     <ClInclude Include="$(CGProjectSourceRoot)application\scene\systems\text\SceneTextRenderSystem.h"><Filter>Application\scene\systems\text</Filter></ClInclude>
     <ClCompile Include="$(CGProjectSourceRoot)application\transition\SceneTransitionController.cpp"><Filter>Application\transition</Filter></ClCompile>
     <ClInclude Include="$(CGProjectSourceRoot)application\transition\SceneTransitionController.h"><Filter>Application\transition</Filter></ClInclude>
+    <ClCompile Include="$(CGProjectSourceRoot)application\WeaponFxPreview.cpp"><Filter>Application</Filter></ClCompile>
+    <ClInclude Include="$(CGProjectSourceRoot)application\WeaponFxPreview.h"><Filter>Application</Filter></ClInclude>
   </ItemGroup>
 </Project>

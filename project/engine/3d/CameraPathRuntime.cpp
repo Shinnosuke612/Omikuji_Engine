@@ -162,6 +162,7 @@ void CameraPathRuntime::Play(
 	}
 
 	startTransform_ = ResolveCameraWorldTransform(currentCamera);
+	// 経路の先頭から始める場合も、復帰先は再生前のカメラ姿勢にする。
 	returnTransform_ = startTransform_;
 	if (!pathComponent.cameraPathStartFromCurrentCamera) {
 		startTransform_ = points_.front().transform;
@@ -192,6 +193,7 @@ void CameraPathRuntime::Stop() {
 }
 
 void CameraPathRuntime::Update(float deltaTime, Camera& camera) {
+	// 前回の完了通知は、停止中の早期 return に入る前に消す。
 	finishedThisFrame_ = false;
 	if (phase_ == Phase::Finished) {
 		return;
@@ -199,6 +201,7 @@ void CameraPathRuntime::Update(float deltaTime, Camera& camera) {
 
 	deltaTime = (std::max)(deltaTime, 0.0f);
 
+	// 現在の段階を加算前の時刻で評価する。段階の切り替えは加算後に判定する。
 	Transform evaluated{};
 	if (phase_ == Phase::Enter) {
 		const float t = enterDuration_ <= 0.0f
@@ -210,6 +213,7 @@ void CameraPathRuntime::Update(float deltaTime, Camera& camera) {
 			ApplyEasing(t, enterEasing_)
 		);
 		elapsed_ += deltaTime;
+		// 経路の評価は次の更新から行う。進入時間を超えた分は持ち越さない。
 		if (enterDuration_ <= 0.0f || elapsed_ >= enterDuration_) {
 			phase_ = Phase::Path;
 			elapsed_ = 0.0f;
@@ -225,6 +229,8 @@ void CameraPathRuntime::Update(float deltaTime, Camera& camera) {
 				? Phase::Exit
 				: Phase::Finished;
 			elapsed_ = 0.0f;
+			// 復帰区間があれば次の更新で終点から復帰を始める。
+			// 復帰区間がなければ、この更新で復帰先か終点の姿勢に確定する。
 			if (phase_ == Phase::Finished) {
 				evaluated = returnToPreviousCamera_
 					? returnTransform_
@@ -242,6 +248,7 @@ void CameraPathRuntime::Update(float deltaTime, Camera& camera) {
 			ApplyEasing(t, exitEasing_)
 		);
 		elapsed_ += deltaTime;
+		// 復帰が終わる更新では補間途中の姿勢を上書きし、保存した復帰先に合わせる。
 		if (exitDuration_ <= 0.0f || elapsed_ >= exitDuration_) {
 			phase_ = Phase::Finished;
 			evaluated = returnTransform_;
@@ -258,9 +265,11 @@ void CameraPathRuntime::UpdateDeathContinuation(float worldDelta, Camera& camera
 	if (!std::isfinite(worldDelta) || worldDelta <= 0.0f || phase_ == Phase::Finished || points_.empty()) {
 		return;
 	}
+	// 継続更新を進める場合は通知を消す。経路が終わっても通常の完了通知は立てない。
 	finishedThisFrame_ = false;
 	float remaining = worldDelta;
-	// Enter/Path/Exitは各一度だけ通過する。ゼロ秒区間も無限ループにしない。
+	// 余りが 0 秒でも次の段階の開始姿勢を評価し、ゼロ秒の段階はそのまま通過する。
+	// 各段階を高々一度処理するため、反復は Enter・Path・Exit の最大 3 回。
 	for (int stage = 0; stage < 3 && phase_ != Phase::Finished; ++stage) {
 		const float duration = phase_ == Phase::Enter ? enterDuration_
 			: phase_ == Phase::Path ? GetPathDuration() : exitDuration_;
@@ -269,6 +278,7 @@ void CameraPathRuntime::UpdateDeathContinuation(float worldDelta, Camera& camera
 			return; // 最後の有効姿勢を維持し、通常経路への復帰を要求しない。
 		}
 		const float end = (std::max)(duration, 0.0f);
+		// この段階の終端までの時間だけを消費し、余りを次の反復へ渡す。
 		const float used = (std::min)(remaining, (std::max)(end - elapsed, 0.0f));
 		elapsed = (std::min)(elapsed + used, end);
 		remaining -= used;
@@ -290,6 +300,7 @@ void CameraPathRuntime::UpdateDeathContinuation(float worldDelta, Camera& camera
 				phase_ = Phase::Exit;
 				elapsed_ = 0.0f;
 			} else {
+				// 完了時に復帰先または経路の終点を確定し、この反復でカメラに適用する。
 				phase_ = Phase::Finished;
 				evaluated = returnToPreviousCamera_ ? returnTransform_ : points_.back().transform;
 			}
@@ -326,6 +337,7 @@ Transform CameraPathRuntime::EvaluatePath(float elapsed) const {
 	float cursor = 0.0f;
 	for (size_t index = 0; index + 1 < points_.size(); ++index) {
 		const float duration = (std::max)(points_[index].durationToNext, 0.0f);
+		// 時間を消費しない区間を飛ばし、補間率の計算でゼロ除算を避ける。
 		if (duration <= 0.0f) {
 			continue;
 		}

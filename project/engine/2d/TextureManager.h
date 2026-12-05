@@ -93,6 +93,10 @@ public:
 	uint32_t GetSrvIndex(const std::string& filePath);
 	// GPUハンドルの取得
 	D3D12_GPU_DESCRIPTOR_HANDLE GetSrvHandleGPU(const std::string& filePath);
+	// GPU所有thread専用。ロード済みの2D資源を参照カウントで保持し、実際に作成したSRV形式を返す。
+	// キャッシュやdescriptorは変更しない。失敗時は両方の出力を保持する。
+	bool TryRetainLoadedTexture2D(const std::string& filePath,
+		Microsoft::WRL::ComPtr<ID3D12Resource>& resource, DXGI_FORMAT& srvFormat) const;
 
 
 	/// <summary>

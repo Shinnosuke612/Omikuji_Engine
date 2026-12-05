@@ -18,7 +18,9 @@
 #include <cstring>
 #include "ScenePreparation.h"
 #include "SceneRuntimeDocumentState.h"
+#include "SceneRunUpgradeRuntime.h"
 #include "SceneEntityQuery.h"
+#include "SceneUILayout.h"
 #include "../2d/SceneTexturePrepare.h"
 #include "../3d/ModelManager.h"
 #include "../utility/EditableResourcePath.h"
@@ -30,7 +32,9 @@
 #include "SceneCatalog.h"
 #include "SceneDocument.h"
 #include "SceneExecutionContext.h"
+#include "EditorSession.h"
 #include "../particle/ParticleManager.h"
+#include "../particle/ParticleEffectResource.h"
 #include "../utility/Logger.h"
 #include "../utility/StringUtility.h"
 
@@ -79,6 +83,43 @@ struct SceneManager::DocumentReadJob {
 };
 
 namespace {
+#if defined(DEVELOPMENT)
+	using TitleClock = std::chrono::steady_clock;
+	using TitleTime = TitleClock::time_point;
+	struct TitleVisitTiming {
+		TitleTime processStart{}, pendingPlay{}, playAccepted{}, loadRequested{}, backgroundStart{}, gameStart{};
+		SceneInstanceId titleId = 0, gameId = 0;
+		const char* entry = "unknown";
+		bool menuSeen = false, frameSeen = false, gameFrameSeen = false, controlsSeen = false;
+		std::unordered_set<std::string> models, images, residentBefore;
+	} titleTiming;
+
+	int64_t TitleElapsedUs(TitleTime begin, TitleTime end) noexcept {
+		return begin == TitleTime{} ? -1 : std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count();
+	}
+	void ReportTitleMilestone(const char* event, SceneInstanceId instance) noexcept {
+		const auto now = TitleClock::now();
+		try {
+			Logger::Log(std::format("[TitleTiming] event={} instance={} entry={} since_winmain_us={} "
+				"since_editor_play_accepted_us={} since_title_load_request_us={} since_game_start_us={} steady_us={}\n",
+				event, instance, titleTiming.entry, TitleElapsedUs(titleTiming.processStart, now),
+				TitleElapsedUs(titleTiming.playAccepted, now), TitleElapsedUs(titleTiming.loadRequested, now),
+				TitleElapsedUs(titleTiming.gameStart, now),
+				std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count()));
+		} catch (...) { /* 任意の計測でScene更新を止めない。 */ }
+	}
+	void BeginTitleVisit(SceneInstanceId id, bool editing) noexcept {
+		titleTiming.entry = editing ? "editor_edit" : titleTiming.pendingPlay != TitleTime{} ? "editor_play" :
+			titleTiming.titleId ? "scene_reentry" : "runtime_start";
+		titleTiming.titleId = id;
+		titleTiming.gameId = 0;
+		titleTiming.loadRequested = TitleClock::now();
+		titleTiming.playAccepted = std::exchange(titleTiming.pendingPlay, TitleTime{});
+		titleTiming.gameStart = {};
+		titleTiming.menuSeen = titleTiming.frameSeen = titleTiming.gameFrameSeen = titleTiming.controlsSeen = false;
+		ReportTitleMilestone("title_load_requested", id);
+	}
+#endif
 bool SameToken(ScenePrepareToken a, ScenePrepareToken b) noexcept {
 	return a.instanceId == b.instanceId && a.generation == b.generation;
 }
@@ -100,6 +141,71 @@ bool SamePresentation(const SceneDestinationPresentation& a, const SceneDestinat
 }
 }
 
+namespace {
+enum class EditAssetKind { DefaultEnvironment, Skybox, Sprite, Mesh, Override, WeaponHudIcon };
+constexpr char kEditDefaultCube[] = "resources/rostock_laage_airport_4k.dds";
+
+struct EditAssetRequest {
+	EditAssetKind kind;
+	uint64_t entity;
+	std::string path;
+};
+
+std::string EditSkyboxSourcePath(const std::string& path) {
+	const auto file = StringUtility::ToPath(path);
+	return file.is_absolute() ? StringUtility::ToUtf8(EditableResourcePath::ToProjectRelative(file)) : path;
+}
+
+const SceneEntity* FindEditEnvironment(const SceneDocument& document) {
+	for (const auto& entity : document.GetEntities())
+		if (SceneEntityQuery::IsEntityActiveInHierarchy(document, entity) &&
+			SceneEntityQuery::FindEnabledComponent(entity, "Environment")) return &entity;
+	return nullptr;
+}
+
+bool EditAssetWanted(const SceneDocument& document, const EditAssetRequest& request) {
+	if (request.kind == EditAssetKind::DefaultEnvironment) return true;
+	const auto* entity = document.FindEntity(request.entity);
+	if (!entity || (!SceneEntityQuery::IsEntityActiveInHierarchy(document, *entity) &&
+		(request.kind != EditAssetKind::Sprite || !SceneUILayout::IsUIEntity(document, *entity)))) return false;
+	if (request.kind == EditAssetKind::Skybox) {
+		const auto* component = SceneEntityQuery::FindEnabledComponent(*entity, "Environment");
+		return component && FindEditEnvironment(document) == entity && component->environmentSkyboxEnabled &&
+			component->environmentSkyboxPath == request.path;
+	}
+	if (request.kind == EditAssetKind::Sprite) {
+		const auto* component = SceneEntityQuery::FindEnabledComponent(*entity, "SpriteRenderer");
+		return component && component->texturePath == request.path;
+	}
+	if (request.kind == EditAssetKind::WeaponHudIcon) {
+		const auto* weapon = SceneEntityQuery::FindEnabledComponent(*entity, "PickupWeapon");
+		return weapon && weapon->pickupWeaponIconTexturePath == request.path;
+	}
+	const auto* mesh = SceneEntityQuery::FindEnabledComponent(*entity, "MeshRenderer");
+	if (!mesh) return false;
+	if (request.kind == EditAssetKind::Mesh) return mesh->modelPath == request.path;
+	return std::any_of(mesh->meshMaterialOverrides.begin(), mesh->meshMaterialOverrides.end(),
+		[&](const auto& value) { return value.enabled && value.texturePath == request.path; });
+}
+}
+
+struct SceneManager::ProgressiveEditWork {
+	EditorSession* editor = nullptr;
+	SceneInstanceId instance = kInvalidSceneInstanceId;
+	uint64_t editEpoch = 0;
+	uint64_t projectEpoch = 0;
+	uint64_t generation = 0;
+	uint64_t revision = 0;
+	size_t scanCursor = 0;
+	bool suspended = false;
+	bool firstFramePresented = false;
+	std::optional<EditAssetRequest> pendingSkinModel;
+	std::chrono::steady_clock::time_point lastRuntimeDeadline{};
+	std::unordered_set<std::string> failedModels, failedTextures;
+	std::unordered_set<std::string> deferredSkinModels;
+	std::string lastFailure;
+};
+
 struct SceneManager::PreparationTransaction {
 	// TEMP: 512 MiB設定でも残る待ちの切り分け用。比較完了後に撤去する。
 	// worker時間はGPU搬送やmain処理と重なるため、遷移の経過時間には加算しない。
@@ -115,6 +221,9 @@ struct SceneManager::PreparationTransaction {
 	ScenePrepareStatus status;
 	SceneInstanceId sourceId = kInvalidSceneInstanceId;
 	uint64_t sourceContentGeneration = 0;
+	uint64_t sourceEditEpoch = 0;
+	std::optional<EditAssetRequest> editAsset;
+	bool editNeedsSkinFallback = false;
 	std::unique_ptr<SceneRuntimeDocumentState> nextDocument;
 	std::unique_ptr<SceneRuntimeDocumentState> previousDocument;
 	std::unique_ptr<SceneInstance> candidate;
@@ -144,8 +253,48 @@ struct SceneManager::PreparationTransaction {
 	uint64_t textEntity = 0;
 	std::string textSignature;
 	std::vector<FileImage> fileImages;
-	std::vector<std::string> modelKeys;
+#if defined(DEVELOPMENT)
+	// TEMP: 路地裏の実測比較後に撤去する。対象とタイミングの所有はロード取引だけに置く。
+	struct AlleyModelTiming {
+		const char* cache = "unobserved";
+		TimingClock::time_point started{}, ready{};
+		TimingClock::duration lookup{}, parse{}, gpuBuild{}, publish{};
+	};
+	bool measureAlley = false;
+	std::unordered_map<std::string, AlleyModelTiming> alleyModels;
+	std::unordered_map<uint64_t, SceneAlleyObjectTiming> alleyObjects;
+	struct TitleImageReuse {
+		bool throughCachedModel = false, lookupHit = false, lookupMiss = false;
+		uint32_t cpuJobs = 0, completedUploads = 0;
+		uint64_t uploadedPayloadBytes = 0;
+	};
+	std::unordered_map<std::string, TitleImageReuse> titleImages;
+	std::unordered_map<std::string, const char*> titleModels;
+	// 同じ画像が複数の材質にある。一意キーごとに実際の要求と保持Model経由を別々に記録する。
+	void ObserveImageLookup(const std::string& key, bool hit) noexcept {
+		const auto it = titleImages.find(key);
+		if (it == titleImages.end()) return;
+		if (hit) it->second.lookupHit = true;
+		else it->second.lookupMiss = true;
+	}
+#endif
+	struct ModelDependency {
+		std::string path;
+		bool spawnOnly = false;
+#if defined(DEVELOPMENT)
+		AlleyModelTiming* alleyTiming = nullptr;
+		// 同じjobが所有するtitleModels内の結果。元のパスの別表記も正規キーで照合する。
+		const char** titleResult = nullptr;
+#endif
+	};
+	std::vector<ModelDependency> modelDependencies;
+	std::unordered_set<std::string> modelKeys;
+	// Scene読取の枠を順に再利用し、適用済みPrefabを一件だけ所有する。
+	std::vector<std::string> spawnerPrefabPaths;
+	std::unique_ptr<SceneDocument> spawnerPrefab;
+	size_t spawnerPrefabCursor = 0, prefabEntityCursor = 0;
 	size_t entityCursor = 0, imageCursor = 0, modelCursor = 0;
+	size_t visualDependencyCursor = 0;
 	bool environmentFound = false;
 	std::thread modelWorker;
 	std::atomic<bool> modelDone{false};
@@ -154,6 +303,7 @@ struct SceneManager::PreparationTransaction {
 	std::vector<std::string> modelDiagnostics;
 	size_t embeddedBindingCursor = 0, materialCursor = 0;
 	std::unordered_set<std::string> failedMaterialImages;
+	std::unordered_set<std::string> deferredSpawnModelImages;
 	// mainが全Jobの予約/公開順を所有し、workerは安定アドレスのJobだけへ書く。
 	// completed/搬送中もfinal保持枠へ計上する。WIC等の内部heapとencoded sourceは予約対象外。
 	static constexpr size_t kImageConcurrency = 4; // 比較用設定はここだけ: 1 / 2 / 3 / 4。
@@ -589,6 +739,9 @@ struct SceneManager::PreparationTransaction {
 	}
 
 	void LogImageJob(const ImageJob& work) noexcept {
+#if defined(DEVELOPMENT)
+		if (const auto it = titleImages.find(work.entry.key); it != titleImages.end()) ++it->second.cpuJobs;
+#endif
 		DiagCpuDone(work);
 		const auto& t = work.timing;
 		try {
@@ -888,15 +1041,126 @@ struct SceneManager::PreparationTransaction {
 		status.phase = ScenePreparePhase::PreparingCpu;
 	}
 
-	void StartModel(const std::string& key) {
-		auto requested = StringUtility::ToPath(key);
-		if (requested.is_absolute()) {
-			requested = EditableResourcePath::ToProjectRelative(EditableResourcePath::ResolveResource(requested));
+	void AddModelDependency(const std::string& path, bool spawnOnly = false) {
+		// Sceneの直接依存を先に登録し、Prefabにもあるキーは必須のまま扱う。
+		const auto [key, inserted] = modelKeys.insert(ModelManager::NormalizeModelKey(path));
+		if (inserted) {
+			modelDependencies.push_back({path, spawnOnly});
+#if defined(DEVELOPMENT)
+			if (const auto timing = alleyModels.find(*key); timing != alleyModels.end())
+				modelDependencies.back().alleyTiming = &timing->second;
+			if (const auto trace = titleModels.find(*key); trace != titleModels.end())
+				modelDependencies.back().titleResult = &trace->second;
+#endif
 		}
-		auto normalized = StringUtility::ToUtf8(requested.lexically_normal());
-		if (normalized.starts_with("resources/")) normalized.erase(0, sizeof("resources/") - 1);
+	}
+	void AddMeshDependencies(const SceneEntity& entity) {
+		const auto* mesh = SceneEntityQuery::FindEnabledComponent(entity, "MeshRenderer");
+		if (!mesh || mesh->modelPath.empty()) return;
+		AddModelDependency(mesh->modelPath);
+		for (const auto& material : mesh->meshMaterialOverrides)
+			if (material.enabled && !material.texturePath.empty()) AddFileImage(material.texturePath, false);
+	}
+
+#if defined(DEVELOPMENT)
+	void PlanAlleyTiming(const SceneDocument& document) noexcept {
+		if (!measureAlley) return;
+		try {
+			const auto& entities = document.GetEntities();
+			const auto folder = std::find_if(entities.begin(), entities.end(), [](const auto& entity) {
+				return entity.folder && entity.name == "Alley Scenery";
+			});
+			if (folder == entities.end()) return;
+			for (const auto& entity : entities) {
+				const auto* mesh = SceneEntityQuery::FindEnabledComponent(entity, "MeshRenderer");
+				if (!mesh || mesh->modelPath.empty() || !document.IsDescendantOf(entity.id, folder->id)) continue;
+				alleyObjects.try_emplace(entity.id);
+				alleyModels.try_emplace(ModelManager::NormalizeModelKey(mesh->modelPath));
+			}
+		} catch (...) {
+			alleyObjects.clear(); alleyModels.clear(); measureAlley = false;
+		}
+	}
+
+	void ReportAlleyTiming(const SceneDocument& document) const noexcept {
+		if (!measureAlley) return;
+		try {
+			struct WorkSpan {
+				TimingClock::time_point first = (TimingClock::time_point::max)(), last{};
+				void Include(TimingClock::time_point start, TimingClock::time_point end) {
+					first = (std::min)(first, start); last = (std::max)(last, end);
+				}
+				TimingClock::duration Elapsed() const { return last < first ? TimingClock::duration{} : last - first; }
+			} modelSpan, objectSpan, both;
+			const auto us = [](TimingClock::duration duration) { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count(); };
+			const auto prefix = std::format("[LoadTiming] alley token={} generation={}", status.token.instanceId, status.token.generation);
+			std::string output;
+			size_t hits = 0, published = 0, reused = 0, objectsReady = 0;
+			TimingClock::duration lookup{}, parse{}, gpuBuild{}, publish{}, local{}, binding{};
+			for (const auto& [key, timing] : alleyModels) {
+				if (timing.ready == TimingClock::time_point{}) continue;
+				modelSpan.Include(timing.started, timing.ready); both.Include(timing.started, timing.ready);
+				const std::string_view cache = timing.cache;
+				hits += cache == "hit"; published += cache == "new"; reused += cache == "reused_at_publish";
+				lookup += timing.lookup; parse += timing.parse; gpuBuild += timing.gpuBuild; publish += timing.publish;
+				output += std::format("{} model=\"{}\" cache={} lookup_work_us={} parse_work_us={} gpu_build_host_work_us={} publish_work_us={} elapsed_us={}\n",
+					prefix, key, cache, us(timing.lookup), us(timing.parse), us(timing.gpuBuild), us(timing.publish), us(timing.ready - timing.started));
+			}
+			for (const auto& entity : document.GetEntities()) {
+				const auto found = alleyObjects.find(entity.id);
+				if (found == alleyObjects.end() || found->second.ready == TimingClock::time_point{}) continue;
+				const auto& timing = found->second;
+				const auto* mesh = SceneEntityQuery::FindEnabledComponent(entity, "MeshRenderer");
+				objectSpan.Include(timing.started, timing.ready); both.Include(timing.started, timing.ready);
+				++objectsReady; local += timing.localWork; binding += timing.bindingWork;
+				output += std::format("{} entity={} name=\"{}\" model=\"{}\" local_work_us={} binding_work_us={} elapsed_us={}\n",
+					prefix, entity.id, entity.name, mesh ? mesh->modelPath : "", us(timing.localWork), us(timing.bindingWork), us(timing.ready - timing.started));
+			}
+			output += std::format("{} summary models={} models_observed={} cache_hits={} cache_new={} cache_reused_at_publish={} "
+				"lookup_work_sum_us={} parse_work_sum_us={} gpu_build_host_work_sum_us={} publish_work_sum_us={} model_work_sum_us={} model_span_elapsed_us={} "
+				"placements={} placements_ready={} local_work_sum_us={} binding_work_sum_us={} object_work_sum_us={} object_span_elapsed_us={} combined_span_elapsed_us={} "
+				"work_excludes_material_images_and_inter_step_wait=true elapsed_spans_include_gaps_and_parallel_work=true\n",
+				prefix, alleyModels.size(), hits + published + reused, hits, published, reused, us(lookup), us(parse), us(gpuBuild), us(publish),
+				us(lookup + parse + gpuBuild + publish), us(modelSpan.Elapsed()), alleyObjects.size(), objectsReady, us(local), us(binding),
+				us(local + binding), us(objectSpan.Elapsed()), us(both.Elapsed()));
+			for (const auto& [key, result] : titleModels)
+				output += std::format("[TitleAssetReuse] token={} kind=model key=\"{}\" result={}\n", status.token.instanceId,key,result);
+			for (const auto& [key, reuse] : titleImages) {
+				output += std::format("[TitleAssetReuse] token={} kind=image key=\"{}\" through_cached_model={} "
+					"observed_lookup_hit={} observed_lookup_miss={} cpu_jobs={} completed_uploads={} uploaded_payload_bytes={}\n",
+					status.token.instanceId,key,reuse.throughCachedModel,reuse.lookupHit,reuse.lookupMiss,
+					reuse.cpuJobs,reuse.completedUploads,reuse.uploadedPayloadBytes);
+			}
+			Logger::Log(output);
+		} catch (...) { /* 診断の失敗は遷移へ伝えない。 */ }
+	}
+#endif
+
+	void ReportSpawnerPrefetchDeferred(std::string_view path, std::string_view reason) const noexcept {
+		try {
+			Logger::Log(std::format("EnemySpawner model prefetch deferred: {} ({})\n", path, reason));
+		} catch (...) { /* 診断に失敗しても既存の出現経路へ戻す。 */ }
+	}
+
+	bool IsSpawnModelPrefetch() const noexcept {
+		return modelCursor < modelDependencies.size() && modelDependencies[modelCursor].spawnOnly;
+	}
+
+	void DeferSpawnModel(std::string_view reason) noexcept {
+		assert(IsSpawnModelPrefetch() && !modelWorker.joinable() && !ticket);
+		ReportSpawnerPrefetchDeferred(modelDependencies[modelCursor].path, reason);
+		// 通常cacheに失敗を残さず、未公開の先行画像は既存の完了経路で回収する。
+		parsedModel.reset();
+		modelBuild.reset();
+		prefetchScanning = false;
+		discardLookahead = lookaheadTicket.has_value();
+		CancelImageJobs();
+		++modelCursor;
+	}
+
+	void StartModel(const std::string& key) {
 		const auto path = std::filesystem::absolute(
-			EditableResourcePath::ResolveResource(StringUtility::ToPath(normalized))).lexically_normal();
+			EditableResourcePath::ResolveResource(StringUtility::ToPath(ModelManager::NormalizeModelKey(key)))).lexically_normal();
 		const auto alleyRoot = std::filesystem::absolute(
 			EditableResourcePath::ResolveResource("alley")).lexically_normal();
 		const auto relative = path.lexically_relative(alleyRoot);
@@ -922,7 +1186,200 @@ struct SceneManager::PreparationTransaction {
 
 SceneManager::SceneManager() = default;
 
+#if defined(DEVELOPMENT)
+void SceneManager::BeginTitleProcessTiming() noexcept { titleTiming.processStart = TitleClock::now(); }
+void SceneManager::MarkTitleEditorPlay() noexcept { titleTiming.pendingPlay = TitleClock::now(); }
+
+void SceneManager::CancelTitleBackgroundTiming() noexcept {
+	TitleAssetTrace::SetActive(false);
+	titleTiming.backgroundStart = {};
+	titleTiming.models.clear();
+	titleTiming.images.clear();
+	titleTiming.residentBefore.clear();
+}
+
+void SceneManager::ObserveTitleBackground(const SceneDocument& visuals, bool ready) noexcept {
+	const auto observedAt = TitleClock::now();
+	try {
+		if (!ready) {
+			CancelTitleBackgroundTiming();
+		} else {
+			TitleAssetTrace::SetActive(false);
+			if (titleTiming.backgroundStart == TitleTime{}) return;
+		}
+		auto* models = ModelManager::GetInstance();
+		auto* textures = TextureManager::GetInstance();
+		for (const auto& entity : visuals.GetEntities()) {
+			const auto* mesh = SceneEntityQuery::FindEnabledComponent(entity, "MeshRenderer");
+			if (!mesh || mesh->modelPath.empty() || !SceneEntityQuery::IsEntityActiveInHierarchy(visuals, entity)) continue;
+			const auto key = ModelManager::NormalizeModelKey(mesh->modelPath);
+			const auto* model = models->FindModel(key);
+			if (!ready) {
+				if (model) titleTiming.residentBefore.insert(key);
+				continue;
+			}
+			if (model && titleTiming.models.insert(key).second) {
+				Logger::Log(std::format("[TitleAsset] kind=model key=\"{}\" resident_before={} resident_after=true\n",
+					key, titleTiming.residentBefore.contains(key)));
+				for (const auto& material : model->GetMaterialSlots())
+					if (!material.textureFilePath.empty() && textures->HasTexture(material.textureFilePath))
+						titleTiming.images.insert(material.textureFilePath);
+			}
+			for (const auto& overrideValue : mesh->meshMaterialOverrides)
+				if (overrideValue.enabled && !overrideValue.texturePath.empty() && textures->HasTexture(overrideValue.texturePath))
+					titleTiming.images.insert(overrideValue.texturePath);
+		}
+		if (!ready) {
+			titleTiming.backgroundStart = TitleClock::now();
+			TitleAssetTrace::SetActive(true);
+			return;
+		}
+		const auto elapsed = TitleElapsedUs(titleTiming.backgroundStart, observedAt);
+		for (const auto& key : titleTiming.images)
+			Logger::Log(std::format("[TitleAsset] kind=image key=\"{}\" resident_after=true\n", key));
+		Logger::Log(std::format("[TitleTiming] event=background_ready models={} material_images={} visual_build_wall_us={}\n",
+			titleTiming.models.size(),titleTiming.images.size(),elapsed));
+		titleTiming.backgroundStart = {};
+	} catch (...) { CancelTitleBackgroundTiming(); }
+}
+
+void SceneManager::MarkTitleGameStart(SceneInstanceId destination, TitleTime received) noexcept {
+	if (activeSceneInstanceId_ != titleTiming.titleId || GetCurrentSceneId() != "title") return;
+	titleTiming.gameId = destination;
+	titleTiming.gameStart = received;
+	ReportTitleMilestone("game_start_accepted", destination);
+}
+
+void SceneManager::NotifyGameplayControlsAvailable(SceneInstanceId id) noexcept {
+	if (!id || id != titleTiming.gameId || id != activeSceneInstanceId_ || titleTiming.controlsSeen || GetCurrentSceneId() != "gameplay") return;
+	ReportTitleMilestone("player_controls_available", id);
+	titleTiming.controlsSeen = true;
+}
+bool SceneManager::NeedsTitlePresentationTiming(SceneInstanceId id) const noexcept {
+	return id && ((id == titleTiming.titleId && !titleTiming.frameSeen) || (id == titleTiming.gameId && !titleTiming.gameFrameSeen));
+}
+#endif
+
+void SceneManager::NotifyOpeningFramePresented(SceneInstanceId id) noexcept {
+	if (id == kInvalidSceneInstanceId || id != activeSceneInstanceId_) return;
+	for (const auto& instance : sceneInstances_) {
+		if (instance->GetId() != id || !instance->GetOpeningError().empty()) continue;
+		if (instance->IsOpeningFramePending()) instance->AcceptOpeningFrame();
+#if defined(DEVELOPMENT)
+		if (id == titleTiming.titleId && !titleTiming.frameSeen) {
+			titleTiming.frameSeen = true;
+			ReportTitleMilestone(executionContext_ && executionContext_->IsEditing() ?
+				"editor_title_scene_view_presented" : "title_first_frame_presented", id);
+		} else if (id == titleTiming.gameId && !titleTiming.gameFrameSeen) {
+			titleTiming.gameFrameSeen = true;
+			ReportTitleMilestone("gameplay_first_uncovered_frame_presented", id);
+		}
+#endif
+		return;
+	}
+}
+
+bool SceneManager::OpenProgressiveEditScene(EditorSession& editor, const SceneDescriptor& descriptor, bool discardUnsavedChanges) {
+	if (executionContext_ != &editor || !editor.IsEditing() || !sceneFactory_ || pendingSceneInstance_ ||
+		descriptor.id == editor.GetEditSceneId() || nextSceneInstanceId_ == kInvalidSceneInstanceId ||
+		nextSceneInstanceId_ == (std::numeric_limits<SceneInstanceId>::max)()) return false;
+
+	EditorSession::PreparedEditOpen prepared;
+#if defined(DEVELOPMENT)
+	if (descriptor.id == "title") BeginTitleVisit(nextSceneInstanceId_, true);
+#endif
+	std::vector<std::unique_ptr<SceneInstance>> replacement;
+	std::unique_ptr<ProgressiveEditWork> work;
+	std::string activeName;
+	try {
+		if (!editor.PrepareEditOpen(descriptor.id, descriptor.displayName, descriptor.filePath, discardUnsavedChanges, prepared))
+			return false;
+		auto scene = std::unique_ptr<BaseScene>(sceneFactory_->CreateScene(descriptor.runtimeProfile));
+		if (!scene) return false;
+		auto next = std::unique_ptr<SceneInstance>(new SceneInstance(nextSceneInstanceId_, descriptor.id, descriptor.id, std::move(scene)));
+		next->BindDocument(&prepared.document);
+		activeName = descriptor.id;
+		// 参照付きシーンは全背景を用意して開く。候補文書をそのまま採用して再読込を避ける。
+		if (!prepared.document.GetVisualReference()) {
+			if (!next->BeginProgressiveEdit(this)) return false;
+			work = std::make_unique<ProgressiveEditWork>();
+			work->editor = &editor;
+			work->instance = nextSceneInstanceId_;
+			work->projectEpoch = preparationEpoch_;
+		}
+		replacement.push_back(std::move(next));
+	} catch (const std::exception& error) {
+		Logger::Log(std::string("Progressive Edit Scene could not be prepared: ") + error.what() + "\n");
+		return false;
+	}
+
+	// Gameは前回のmain/ImGui描画Fence回収後のUpdateから呼ぶ。旧Finalize中は旧Documentを維持。
+	if (preparation_) CancelScenePreparation(preparation_->status.token);
+	UnloadAllSceneInstances();
+	ParticleManager::GetInstance()->ClearActiveParticles();
+	ParticleManager::GetInstance()->ClearGpuParticles();
+	editor.AdoptPreparedEditOpen(std::move(prepared), work != nullptr);
+	if (work) work->editEpoch = editor.GetEditSceneEpoch();
+	progressiveEditWork_ = std::move(work);
+	replacement.front()->BindDocument(&editor.GetEditDocument());
+	sceneInstances_.swap(replacement);
+	activeSceneInstanceId_ = nextSceneInstanceId_++;
+	currentSceneName_.swap(activeName);
+	if (progressiveEditWork_) sceneInstances_.front()->GetScene()->ActivateProgressiveEdit();
+	else sceneInstances_.front()->Initialize(this);
+	lastLoadOutcome_ = SceneLoadOutcome{activeSceneInstanceId_, SceneLoadStatus::Activated, {}};
+	const auto& openingError = sceneInstances_.front()->GetOpeningError();
+	if (!openingError.empty())
+		lastLoadOutcome_ = SceneLoadOutcome{activeSceneInstanceId_, SceneLoadStatus::Failed, openingError};
+	return true;
+}
+
+bool SceneManager::IsProgressiveEditScene() const noexcept {
+	const auto* work = progressiveEditWork_.get();
+	return work && work->projectEpoch == preparationEpoch_ && activeSceneInstanceId_ == work->instance &&
+		executionContext_ == work->editor && work->editor->IsEditing() &&
+		work->editor->GetEditSceneEpoch() == work->editEpoch;
+}
+
+const std::string* SceneManager::GetProgressiveEditAssetFailure() const noexcept {
+	return IsProgressiveEditScene() && !progressiveEditWork_->lastFailure.empty() ?
+		&progressiveEditWork_->lastFailure : nullptr;
+}
+
+void SceneManager::SuspendProgressiveEditPreparation(bool suspended) noexcept {
+	if (!IsProgressiveEditScene()) return;
+	progressiveEditWork_->suspended = suspended;
+	if (suspended && preparation_ && preparation_->editAsset)
+		CancelScenePreparation(preparation_->status.token);
+}
+
+bool SceneManager::IsProgressiveEditTransferDrained() const noexcept {
+	return !preparation_ || !preparation_->editAsset;
+}
+
+void SceneManager::NotifyProgressiveEditFramePresented() noexcept {
+	if (!IsProgressiveEditScene()) return;
+	progressiveEditWork_->firstFramePresented = true;
+	if (auto* scene = GetActiveScene()) scene->NotifyProgressiveEditFramePresented();
+}
+
+bool SceneManager::IsProgressiveEditDrawable(uint64_t entity, bool ui) const {
+	const auto* scene = GetActiveScene();
+	return IsProgressiveEditScene() && scene && scene->IsProgressiveEditDrawable(entity, ui);
+}
+
 bool SceneManager::IsPreparationSourceLive() const noexcept {
+	if (preparation_ && preparation_->editAsset) {
+		const auto* work = progressiveEditWork_.get();
+		if (!IsProgressiveEditScene() || work->suspended ||
+			preparation_->status.projectEpoch != work->projectEpoch || preparation_->sourceId != work->instance ||
+			preparation_->sourceEditEpoch != work->editEpoch) return false;
+		const auto& document = work->editor->GetEditDocument();
+		try {
+			return document.GetContentGeneration() == preparation_->sourceContentGeneration &&
+				EditAssetWanted(document, *preparation_->editAsset);
+		} catch (...) { return false; }
+	}
 	if (!preparation_ || preparation_->status.projectEpoch != preparationEpoch_ ||
 		!executionContext_ || executionContext_->IsEditing() ||
 		preparation_->sourceId != activeSceneInstanceId_) return false;
@@ -962,6 +1419,16 @@ bool SceneManager::BeginScenePreparation(const ScenePrepareRequest& request, Sce
 		job->sourceId = request.sourceInstanceId;
 		job->sourceContentGeneration = source->GetContentGeneration();
 		job->activeName = descriptor->id;
+#if defined(DEVELOPMENT)
+		const auto* sourceInstance = FindSceneInstance(request.sourceInstanceId);
+		job->measureAlley = sourceInstance && sourceInstance->GetSceneId() == "title" && descriptor->id == "gameplay";
+		if (job->measureAlley && sourceInstance->GetId() == titleTiming.titleId) {
+			try {
+				for (const auto& key : titleTiming.images) job->titleImages.try_emplace(key);
+				for (const auto& key : titleTiming.models) job->titleModels.emplace(key,"unrequested");
+			} catch (...) { job->titleImages.clear(); job->titleModels.clear(); }
+		}
+#endif
 		job->nextDocument = std::make_unique<SceneRuntimeDocumentState>();
 		job->nextDocument->sceneId = descriptor->id;
 		job->nextDocument->filePath = descriptor->filePath;
@@ -973,6 +1440,9 @@ bool SceneManager::BeginScenePreparation(const ScenePrepareRequest& request, Sce
 		job->candidate.reset(new SceneInstance(job->status.token.instanceId, descriptor->id, std::move(key), std::move(scene)));
 		const auto token = job->status.token;
 		if (!TryStartDocumentRead(token.instanceId, token.generation, request.projectEpoch, descriptor->id, path)) return false;
+#if defined(DEVELOPMENT)
+		if (descriptor->id == "title") BeginTitleVisit(token.instanceId, false);
+#endif
 		++nextSceneInstanceId_;
 		nextPreparationGeneration_ = token.generation;
 		preparation_ = std::move(job);
@@ -1268,6 +1738,144 @@ void SceneManager::RetireMaterialCopyLookahead(const SceneTextureUploadTicket& t
 }
 
 ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudget& budget) {
+	if (!IsProgressiveEditScene() && (!preparation_ || !preparation_->editAsset)) {
+		progressiveEditWork_.reset();
+		return PumpPreparationTransaction(budget);
+	}
+	auto* work = IsProgressiveEditScene() ? progressiveEditWork_.get() : nullptr;
+	const auto hasTime = [&] {
+		return budget.runtime.maxItems && std::chrono::steady_clock::now() < budget.runtime.deadline;
+	};
+	if (work && !work->suspended && hasTime() && work->lastRuntimeDeadline != budget.runtime.deadline) {
+		work->lastRuntimeDeadline = budget.runtime.deadline;
+		if (work->firstFramePresented && work->pendingSkinModel) {
+			auto request = std::move(*work->pendingSkinModel);
+			work->pendingSkinModel.reset();
+			const auto& document = work->editor->GetEditDocument();
+			if (work->generation == document.GetContentGeneration() && EditAssetWanted(document, request)) {
+				// Sceneの初回描画後、スキンの同期ロードだけで一回のUpdate枠を使う。
+				auto* models = ModelManager::GetInstance();
+				models->LoadModel(request.path);
+				if (!models->FindModel(request.path)) {
+					work->failedModels.insert(request.path);
+					work->lastFailure = request.path;
+				}
+				return ScenePreparePumpResult::Yield;
+			}
+		}
+		if (auto* scene = GetActiveScene()) scene->StepProgressiveEdit(budget.runtime);
+	}
+	if (preparation_) {
+		const bool editAsset = preparation_->editAsset.has_value();
+		const auto result = PumpPreparationTransaction(budget);
+		if (result != ScenePreparePumpResult::Terminal) return result;
+		if (preparation_->retiredSerial < preparation_->lastRenderSerial) return ScenePreparePumpResult::Yield;
+		if (work && editAsset && preparation_->status.phase == ScenePreparePhase::Failed &&
+			preparation_->sourceEditEpoch == work->editEpoch &&
+			preparation_->sourceContentGeneration == work->editor->GetEditDocument().GetContentGeneration()) {
+			const auto& request = *preparation_->editAsset;
+			auto& failures = request.kind == EditAssetKind::Mesh ? work->failedModels : work->failedTextures;
+			try {
+				failures.insert(request.path);
+				work->lastFailure = preparation_->status.diagnostic;
+			} catch (...) {
+				// 診断保持用の確保に失敗しても、回収済みの搬送を再使用しない。
+				++work->scanCursor;
+			}
+		}
+		if (work && editAsset && preparation_->editNeedsSkinFallback && preparation_->sourceEditEpoch == work->editEpoch)
+			work->deferredSkinModels.insert(preparation_->editAsset->path);
+		preparation_.reset();
+	}
+	if (!work || work->suspended || !hasTime()) return ScenePreparePumpResult::Yield;
+	const auto& document = work->editor->GetEditDocument();
+	if (work->generation != document.GetContentGeneration()) {
+		work->generation = document.GetContentGeneration();
+		work->failedModels.clear();
+		work->failedTextures.clear();
+		work->lastFailure.clear();
+		work->scanCursor = 0;
+	}
+	if (work->revision != document.GetRevision()) {
+		work->revision = document.GetRevision();
+		work->scanCursor = 0;
+	}
+	const auto begin = [&](EditAssetRequest request) {
+		if (nextPreparationGeneration_ == (std::numeric_limits<uint64_t>::max)()) return false;
+		try {
+			auto job = std::make_unique<PreparationTransaction>();
+			job->activeName = currentSceneName_;
+			job->sourceId = work->instance;
+			job->sourceEditEpoch = work->editEpoch;
+			job->sourceContentGeneration = work->generation;
+			job->status.token = {work->instance, ++nextPreparationGeneration_};
+			job->status.projectEpoch = work->projectEpoch;
+			job->status.phase = ScenePreparePhase::PreparingCpu;
+			if (request.kind == EditAssetKind::Mesh) job->AddModelDependency(request.path);
+			else job->AddFileImage(request.kind == EditAssetKind::Skybox ? EditSkyboxSourcePath(request.path) : request.path,
+				request.kind == EditAssetKind::Skybox || request.kind == EditAssetKind::DefaultEnvironment);
+			job->editAsset = std::move(request);
+			preparation_ = std::move(job);
+			return true;
+		} catch (const std::exception& error) {
+			auto& failures = request.kind == EditAssetKind::Mesh ? work->failedModels : work->failedTextures;
+			try {
+				failures.insert(request.path);
+				work->lastFailure = error.what();
+			} catch (...) {}
+			return false;
+		}
+	};
+	auto* textures = TextureManager::GetInstance();
+	if (!textures->HasTexture(kEditDefaultCube) && !work->failedTextures.contains(kEditDefaultCube)) {
+		if (begin({EditAssetKind::DefaultEnvironment, 0, kEditDefaultCube})) return ScenePreparePumpResult::ContinueNow;
+	}
+	const auto& entities = document.GetEntities();
+	if (work->scanCursor >= entities.size()) return ScenePreparePumpResult::Yield;
+	const auto& entity = entities[work->scanCursor];
+	const bool active = SceneEntityQuery::IsEntityActiveInHierarchy(document, entity);
+	if (active || SceneUILayout::IsUIEntity(document, entity)) {
+		const auto offerTexture = [&](EditAssetKind kind, const std::string& path) {
+			if (path.empty() || work->failedTextures.contains(path)) return false;
+			auto key = path;
+			if (kind == EditAssetKind::Skybox) {
+				const auto file = StringUtility::ToPath(path);
+				const auto ext = file.extension();
+				key = EditSkyboxSourcePath(path);
+				if (CompareStringOrdinal(ext.c_str(), -1, L".hdr", -1, TRUE) == CSTR_EQUAL)
+					key = TextureManager::MakeEnvironmentTextureKey(key);
+			}
+			if (textures->HasTexture(key)) return false;
+			return begin({kind, entity.id, path});
+		};
+		if (const auto* mesh = SceneEntityQuery::FindEnabledComponent(entity, "MeshRenderer");
+			active && mesh && !mesh->modelPath.empty() && !SceneEntityQuery::HasComponent(entity, "WaterVolume")) {
+			if (!work->failedModels.contains(mesh->modelPath) && !ModelManager::GetInstance()->FindModel(mesh->modelPath)) {
+				if (work->deferredSkinModels.contains(mesh->modelPath)) {
+					if (work->firstFramePresented)
+						work->pendingSkinModel = EditAssetRequest{EditAssetKind::Mesh, entity.id, mesh->modelPath};
+					return ScenePreparePumpResult::Yield;
+				}
+				if (begin({EditAssetKind::Mesh, entity.id, mesh->modelPath})) return ScenePreparePumpResult::ContinueNow;
+			}
+			for (const auto& material : mesh->meshMaterialOverrides)
+				if (material.enabled && offerTexture(EditAssetKind::Override, material.texturePath))
+					return ScenePreparePumpResult::ContinueNow;
+		}
+		if (const auto* sprite = SceneEntityQuery::FindEnabledComponent(entity, "SpriteRenderer");
+			sprite && offerTexture(EditAssetKind::Sprite, sprite->texturePath)) return ScenePreparePumpResult::ContinueNow;
+		if (const auto* weapon = SceneEntityQuery::FindEnabledComponent(entity, "PickupWeapon");
+			active && weapon && offerTexture(EditAssetKind::WeaponHudIcon, weapon->pickupWeaponIconTexturePath))
+			return ScenePreparePumpResult::ContinueNow;
+		if (const auto* environment = SceneEntityQuery::FindEnabledComponent(entity, "Environment");
+			environment && environment->environmentSkyboxEnabled && FindEditEnvironment(document) == &entity &&
+			offerTexture(EditAssetKind::Skybox, environment->environmentSkyboxPath)) return ScenePreparePumpResult::ContinueNow;
+	}
+	++work->scanCursor;
+	return ScenePreparePumpResult::ContinueNow;
+}
+
+ScenePreparePumpResult SceneManager::PumpPreparationTransaction(const ScenePrepareBudget& budget) {
 	if (!preparation_) return ScenePreparePumpResult::Terminal;
 	auto& job = *preparation_;
 	// Stop後も次の要求までは同じ取引を照会できる。回収済み候補の構築は再開しない。
@@ -1295,6 +1903,8 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 		if (!documentReadJob_ && !job.ticket && !job.lookaheadTicket && job.retiredSerial >= job.lastRenderSerial) {
 			job.candidate.reset();
 			job.nextDocument.reset();
+			job.spawnerPrefab.reset();
+			job.spawnerPrefabPaths.clear();
 			if (job.status.phase == ScenePreparePhase::Cancelling) job.status.phase = ScenePreparePhase::Cancelled;
 			job.ReportImageWindow(job.status.phase == ScenePreparePhase::Cancelled ? "cancelled_cleanup" : "failed_cleanup");
 			// worker・搬送・診断の参照が終わった依存一覧は、失敗・取消後に保持しない。
@@ -1345,6 +1955,9 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 		runtimeBudget.allowRuntimeFinalize = job.assetsPublished;
 		runtimeBudget.assetRevision = job.assetRevision;
 		runtimeBudget.metrics = &job.status.runtime;
+#if defined(DEVELOPMENT)
+		if (job.measureAlley) runtimeBudget.alleyObjectTimings = &job.alleyObjects;
+#endif
 		runtimeBudget.textObservationContext = &job;
 		runtimeBudget.textObservation = [](void* context, const ScenePreparedTextObservation& value) noexcept {
 			static_cast<PreparationTransaction*>(context)->DiagTextEvent(value);
@@ -1369,6 +1982,9 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 			if (!job.assetsPublished) { FailPreparation("Runtime became ready before assets."); return ScenePreparePumpResult::Yield; }
 			job.status.phase = ScenePreparePhase::Ready;
 			job.RuntimeMilestone("runtime_ready");
+#if defined(DEVELOPMENT)
+			job.ReportAlleyTiming(*job.nextDocument->document);
+#endif
 			job.ReportImageWindow("ready");
 			try {
 				Logger::Log(std::format("[LoadTiming] workers target={} token={} image_jobs={} image_decode_mip_ms={} "
@@ -1415,7 +2031,17 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 				FailPreparation("Destination SceneDocument could not be prepared.");
 				return ScenePreparePumpResult::Yield;
 			}
+			if (job.nextDocument->document->GetVisualReference()) {
+				std::string diagnostic = "Scene catalog is unavailable for the visual reference.";
+				if (!sceneCatalog_ || !PrepareSceneVisualReference(*job.nextDocument->document, *sceneCatalog_, diagnostic)) {
+					FailPreparation(diagnostic);
+					return ScenePreparePumpResult::Yield;
+				}
+			}
 			job.nextDocument->document->MarkClean();
+#if defined(DEVELOPMENT)
+			job.PlanAlleyTiming(*job.nextDocument->document);
+#endif
 			job.candidate->BindDocument(job.nextDocument->document.get());
 		job.DiagPlanTexts();
 			job.RuntimeMilestone("document_bound");
@@ -1444,6 +2070,12 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 					else FailPreparation(diagnostic);
 				} else {
 					++job.logicalPublished;
+#if defined(DEVELOPMENT)
+					if (const auto it = job.titleImages.find(job.imageKey); it != job.titleImages.end() && !job.textEntity) {
+						++it->second.completedUploads;
+						it->second.uploadedPayloadBytes += job.activeDecodedBytes;
+					}
+#endif
 					job.DiagPublished(publishEndUs);
 					++job.assetRevision;
 					job.RuntimeMilestone("texture_published",job.imageKey);
@@ -1473,21 +2105,92 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 					job.AddFileImage("resources/rostock_laage_airport_4k.dds", true);
 				}
 				if (job.entityCursor == document.GetEntities().size()) {
+					// 描画専用の参照文書からはMeshの素材だけを列挙する。ゲーム用EntityやSpawnerは生成しない。
+					const auto& background = document.GetResolvedVisualBackground();
+					if (background && job.visualDependencyCursor < background->GetEntities().size()) {
+						const auto& entity = background->GetEntities()[job.visualDependencyCursor++];
+						if (SceneEntityQuery::IsEntityActiveInHierarchy(*background, entity)) job.AddMeshDependencies(entity);
+						return ScenePreparePumpResult::ContinueNow;
+					}
+					if (job.spawnerPrefabCursor < job.spawnerPrefabPaths.size()) {
+						const auto& path = job.spawnerPrefabPaths[job.spawnerPrefabCursor];
+						const auto token = job.status.token;
+						if (!job.spawnerPrefab) {
+							// 読取とバックアップはSceneと同じworkerを使う。Prefabは候補Sceneへ生成しない。
+							if (!documentReadJob_) {
+								if (!TryStartDocumentRead(token.instanceId, token.generation, job.status.projectEpoch, job.activeName, path)) {
+									job.ReportSpawnerPrefetchDeferred(path, "Prefab document read could not start");
+									++job.spawnerPrefabCursor;
+								}
+								return ScenePreparePumpResult::Yield;
+							}
+							bool failed = false;
+							if (!TryTakeDocumentRead(token.instanceId, token.generation, job.status.projectEpoch, job.spawnerPrefab, failed))
+								return ScenePreparePumpResult::Yield;
+							if (failed || !job.spawnerPrefab || std::count_if(job.spawnerPrefab->GetEntities().begin(),
+								job.spawnerPrefab->GetEntities().end(), [](const auto& child) { return child.parentId == 0; }) != 1) {
+								job.ReportSpawnerPrefetchDeferred(path, "Invalid or unreadable Prefab document");
+								job.spawnerPrefab.reset();
+								++job.spawnerPrefabCursor;
+							}
+							return ScenePreparePumpResult::Yield;
+						}
+						const auto& entities = job.spawnerPrefab->GetEntities();
+						const auto& child = entities[job.prefabEntityCursor++];
+						if (const auto* mesh = SceneEntityQuery::FindEnabledComponent(child, "MeshRenderer"); mesh && !mesh->modelPath.empty())
+							job.AddModelDependency(mesh->modelPath, true);
+						if (job.prefabEntityCursor == entities.size()) {
+							job.prefabEntityCursor = 0;
+							job.spawnerPrefab.reset();
+							++job.spawnerPrefabCursor;
+						}
+						return ScenePreparePumpResult::ContinueNow;
+					}
+					job.spawnerPrefabPaths.clear();
+					job.modelKeys.clear();
 					job.status.phase = ScenePreparePhase::PreparingCpu;
 					return ScenePreparePumpResult::ContinueNow;
 				}
 				const auto& entity = document.GetEntities()[job.entityCursor++];
-				if (const auto* mesh = SceneEntityQuery::FindEnabledComponent(entity, "MeshRenderer");
-					mesh && !mesh->modelPath.empty()) {
-					if (std::find(job.modelKeys.begin(), job.modelKeys.end(), mesh->modelPath) == job.modelKeys.end()) {
-						job.modelKeys.push_back(mesh->modelPath);
-					}
-					for (const auto& override : mesh->meshMaterialOverrides) {
-						if (override.enabled && !override.texturePath.empty()) job.AddFileImage(override.texturePath, false);
-					}
-				}
+				job.AddMeshDependencies(entity);
 				if (const auto* sprite = SceneEntityQuery::FindEnabledComponent(entity, "SpriteRenderer");
 					sprite && !sprite->texturePath.empty()) job.AddFileImage(sprite->texturePath, false);
+				if (const auto* director = SceneEntityQuery::FindEnabledComponent(entity, "GameFlowDirector");
+					director && director->gameFlowMilestoneSpawnPolicy == "DistributedOffscreen")
+					job.AddFileImage("resources/textures/ui/avenue_enemy_direction.png", false, true);
+				if (const auto* particle = SceneEntityQuery::FindEnabledComponent(entity, "Particle")) {
+					for (const auto& rule : particle->particleRules) {
+						if (rule.particleTrigger != "OnEquippedAttackInterval") continue;
+						WeaponTrailEffectDesc effect;
+						if (ParticleEffectResource::LoadWeaponTrailEffect(rule.particleEffectPath, effect))
+							job.AddFileImage(effect.textureFilePath, false, true);
+					}
+				}
+				if (const auto* pickup = SceneEntityQuery::FindEnabledComponent(entity, "PickupWeapon")) {
+					// HUD画像も破壊打画像も任意。欠落しても武器や通常命中は使用できる。
+					if (!pickup->pickupWeaponIconTexturePath.empty())
+						job.AddFileImage(pickup->pickupWeaponIconTexturePath, false, true);
+					const auto& breakHit = pickup->pickupWeaponBreakHit;
+					if (breakHit.enabled && breakHit.IsValid() && !breakHit.particleEffectPath.empty()) {
+						ParticleEffectDesc effect;
+						if (ParticleEffectResource::LoadOneShotCpuEffect(breakHit.particleEffectPath, effect))
+							job.AddFileImage(effect.textureFilePath, false, true);
+					}
+				}
+				if (const auto* spawner = SceneEntityQuery::FindEnabledComponent(entity, "EnemySpawner");
+					spawner && !spawner->enemySpawnerPrefabPath.empty() && SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) {
+					// 有限ウェーブから開始するSpawnerも対象なので、autoStartでは絞らない。
+					std::error_code error;
+					const auto resolved = std::filesystem::absolute(EditableResourcePath::ResolveResource(
+						StringUtility::ToPath(spawner->enemySpawnerPrefabPath)), error);
+					if (error) {
+						job.ReportSpawnerPrefetchDeferred(spawner->enemySpawnerPrefabPath, "Prefab path could not be resolved");
+					} else {
+						auto path = StringUtility::ToUtf8(resolved.lexically_normal());
+						if (std::find(job.spawnerPrefabPaths.begin(), job.spawnerPrefabPaths.end(), path) == job.spawnerPrefabPaths.end())
+							job.spawnerPrefabPaths.push_back(std::move(path));
+					}
+				}
 				if (!job.environmentFound && SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) {
 					if (const auto* environment = SceneEntityQuery::FindEnabledComponent(entity, "Environment")) {
 						job.environmentFound = true;
@@ -1526,7 +2229,11 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 						job.prefetchScanning = true;
 						return ScenePreparePumpResult::Yield;
 					}
-					if (textures->HasTexture(entry.key)) {
+					const bool imageCached = textures->HasTexture(entry.key);
+#if defined(DEVELOPMENT)
+					job.ObserveImageLookup(entry.key, imageCached);
+#endif
+					if (imageCached) {
 						if (auto* cpu = job.FindImageJob(entry)) {
 							cpu->discard = true; cpu->cancelled.store(true,std::memory_order_relaxed);
 						}
@@ -1564,6 +2271,15 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 							job.EraseImageJob(cpu); job.SkipFailedMaterialImage();
 							return ScenePreparePumpResult::Yield;
 						}
+						if (job.IsSpawnModelPrefetch() && job.parsedModel && entry.allowMaterialFallback && !entry.requireCube &&
+							(cpu->outcome == SceneTextureCpuStatus::ReservationExceeded || size > budget.maxDecodedImageBytes)) {
+							// 有効な画像を予算だけでfallbackに置き換えると、出現時の材質が変わる。
+							job.deferredSpawnModelImages.insert(entry.key);
+							job.EraseImageJob(cpu);
+							++job.imageCursor;
+							job.DeferSpawnModel("Material image exceeds the preparation budget");
+							return ScenePreparePumpResult::Yield;
+						}
 						FailPreparation("Destination texture CPU preparation failed or exceeded budget: " + entry.key + " " + cpu->diagnostic);
 						return ScenePreparePumpResult::Yield;
 					}
@@ -1579,33 +2295,60 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 					job.status.phase = ScenePreparePhase::Uploading;
 					return ScenePreparePumpResult::Yield;
 				}
-				if (job.modelCursor < job.modelKeys.size()) {
-					const auto& key = job.modelKeys[job.modelCursor];
+				if (job.modelCursor < job.modelDependencies.size()) {
+					const auto& dependency = job.modelDependencies[job.modelCursor];
+					const auto& key = dependency.path;
+#if defined(DEVELOPMENT)
+					auto* const alley = dependency.alleyTiming;
+#endif
+					const auto failModel = [&](std::string_view reason) {
+						if (dependency.spawnOnly) job.DeferSpawnModel(reason);
+						else FailPreparation(reason);
+						return ScenePreparePumpResult::Yield;
+					};
 					auto* manager = ModelManager::GetInstance();
 					if (!job.modelWorker.joinable() && !job.parsedModel && !job.modelBuild) {
-						if (auto* model = manager->FindModel(key)) {
-							if (model->HasSkinning()) FailPreparation("Destination skinned model is unsupported: " + key);
-							else {
-								++job.modelCursor;
-								return ScenePreparePumpResult::ContinueNow;
+#if defined(DEVELOPMENT)
+						if (alley) alley->started = PreparationTransaction::TimingClock::now();
+#endif
+						const auto* cachedModel = manager->FindModel(key);
+						const bool cached = cachedModel != nullptr;
+#if defined(DEVELOPMENT)
+						if (dependency.titleResult) *dependency.titleResult = cached ? "hit" : "miss";
+						if (cached && job.measureAlley) {
+							for (const auto& material : cachedModel->GetMaterialSlots()) {
+								const auto it = job.titleImages.find(material.textureFilePath);
+								if (it != job.titleImages.end()) it->second.throughCachedModel = true;
 							}
-						} else {
-							job.StartModel(key);
 						}
+						if (alley) {
+							const auto end = PreparationTransaction::TimingClock::now();
+							alley->lookup = end - alley->started;
+							if (cached) { alley->ready = end; alley->cache = "hit"; }
+						}
+#endif
+						if (cached) {
+							++job.modelCursor;
+							return ScenePreparePumpResult::ContinueNow;
+						}
+						job.StartModel(key);
 						return ScenePreparePumpResult::Yield;
 					}
 					if (job.modelWorker.joinable()) {
 						if (!job.modelDone.load(std::memory_order_acquire)) return ScenePreparePumpResult::Yield;
 						job.modelWorker.join();
+#if defined(DEVELOPMENT)
+						if (alley) alley->parse = job.modelRunEnded - job.modelRunStarted;
+#endif
 						job.RetainModelInterval();
 						if (!job.parsedModel) {
-							FailPreparation("Destination model parse failed: " + key +
+							return failModel("Destination model parse failed: " + key +
 								(job.modelDiagnostics.empty() ? std::string{} : " " + job.modelDiagnostics.front()));
-							return ScenePreparePumpResult::Yield;
 						}
-						if (job.parsedModel->model.hasSkinning) {
-							FailPreparation("Destination model skinning requires further preparation: " + key);
-							return ScenePreparePumpResult::Yield;
+						if (job.editAsset && job.parsedModel->model.hasSkinning) {
+							job.editNeedsSkinFallback = true;
+							job.status.phase = ScenePreparePhase::Completed;
+							return ScenePreparePumpResult::Terminal;
 						}
 						job.embeddedBindingCursor = job.materialCursor = 0;
 						return ScenePreparePumpResult::Yield;
@@ -1618,55 +2361,93 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 							const auto& binding = prepared.embeddedBindings[job.embeddedBindingCursor];
 							if (binding.sourceIndex >= prepared.embeddedTextures.size() ||
 								binding.materialIndex >= prepared.model.materials.size()) {
-								FailPreparation("Invalid embedded material binding: " + key);
-								return ScenePreparePumpResult::Yield;
+								return failModel("Invalid embedded material binding: " + key);
 							}
 							const auto& source = prepared.embeddedTextures[binding.sourceIndex];
-							if (TextureManager::GetInstance()->HasTexture(source.key)) {
+							const bool cachedImage = TextureManager::GetInstance()->HasTexture(source.key);
+#if defined(DEVELOPMENT)
+							job.ObserveImageLookup(source.key, cachedImage);
+#endif
+							if (cachedImage) {
 								prepared.model.materials[binding.materialIndex].textureFilePath = source.key;
+							} else if (job.deferredSpawnModelImages.contains(source.key)) {
+								return failModel("Embedded material image exceeds the preparation budget: " + source.key);
 							} else if (!job.failedMaterialImages.contains(source.key)) {
 								job.AddEmbeddedImage(source);
 								return ScenePreparePumpResult::ContinueNow;
-							} else if (source.expandGrayscaleBaseColor) {
-								Logger::Log("Failed to expand grayscale model base color: " + source.key + "\n");
+							} else {
+								prepared.model.materialLoadFailure = true;
+								if (source.expandGrayscaleBaseColor) Logger::Log("Failed to expand grayscale model base color: " + source.key + "\n");
 							}
 							++job.embeddedBindingCursor;
 							return ScenePreparePumpResult::ContinueNow;
 						}
 						if (job.materialCursor < prepared.model.materials.size()) {
 							auto& material = prepared.model.materials[job.materialCursor];
-							if (!material.textureFilePath.empty() &&
-								TextureManager::GetInstance()->HasTexture(material.textureFilePath)) {
+							const bool cachedImage = !material.textureFilePath.empty() &&
+								TextureManager::GetInstance()->HasTexture(material.textureFilePath);
+#if defined(DEVELOPMENT)
+							job.ObserveImageLookup(material.textureFilePath, cachedImage);
+#endif
+							if (cachedImage) {
 								++job.materialCursor;
+							} else if (job.deferredSpawnModelImages.contains(material.textureFilePath)) {
+								return failModel("Material image exceeds the preparation budget: " + material.textureFilePath);
 							} else if (!material.textureFilePath.empty() &&
 								!job.failedMaterialImages.contains(material.textureFilePath)) {
 								job.AddFileImage(material.textureFilePath, false, true);
 							} else {
+								prepared.model.materialLoadFailure |= !material.textureFilePath.empty();
 								material.textureFilePath = material.textureFilePath.empty() ?
 									"resources/human/white.png" : "resources/uvChecker.png";
 								if (TextureManager::GetInstance()->HasTexture(material.textureFilePath)) ++job.materialCursor;
-								else if (job.failedMaterialImages.contains(material.textureFilePath)) {
-									FailPreparation("Required model fallback texture is unavailable: " + material.textureFilePath);
-								} else job.AddFileImage(material.textureFilePath, false);
+								else if (job.failedMaterialImages.contains(material.textureFilePath) ||
+									job.deferredSpawnModelImages.contains(material.textureFilePath)) {
+									return failModel("Required model fallback texture is unavailable: " + material.textureFilePath);
+								} else job.AddFileImage(material.textureFilePath, false, dependency.spawnOnly);
 							}
-							return job.status.phase == ScenePreparePhase::Failed ?
-								ScenePreparePumpResult::Yield : ScenePreparePumpResult::ContinueNow;
+							return ScenePreparePumpResult::ContinueNow;
 						}
-						if (!manager->TryBeginPrepared(*job.parsedModel, job.modelBuild, diagnostic)) {
-							FailPreparation(diagnostic);
+#if defined(DEVELOPMENT)
+						const auto begin = alley ? PreparationTransaction::TimingClock::now() : PreparationTransaction::TimingClock::time_point{};
+#endif
+						const bool buildStarted = manager->TryBeginPrepared(*job.parsedModel, job.modelBuild, diagnostic);
+#if defined(DEVELOPMENT)
+						if (alley) alley->gpuBuild += PreparationTransaction::TimingClock::now() - begin;
+#endif
+						if (!buildStarted) {
+							return failModel(diagnostic);
 						}
 						job.parsedModel.reset();
 						return ScenePreparePumpResult::Yield;
 					}
 					++job.modelBuildSteps;
+#if defined(DEVELOPMENT)
+					const auto buildBegin = alley ? PreparationTransaction::TimingClock::now() : PreparationTransaction::TimingClock::time_point{};
+#endif
 					const auto step = Model::StepPrepared(*job.modelBuild, budget.model, diagnostic);
+#if defined(DEVELOPMENT)
+					if (alley) alley->gpuBuild += PreparationTransaction::TimingClock::now() - buildBegin;
+#endif
 					if (step == PreparedBuildStep::Pending) return ScenePreparePumpResult::Yield;
 					std::unique_ptr<Model> model;
-					if (step != PreparedBuildStep::Ready || !Model::TryTakePrepared(*job.modelBuild, model) ||
-						manager->TryPublishPreparedModel(key, model, diagnostic) == PreparedPublishStatus::Failed) {
-						FailPreparation(diagnostic.empty() ? "Destination model publication failed." : diagnostic);
-						return ScenePreparePumpResult::Yield;
+#if defined(DEVELOPMENT)
+					const auto publishBegin = alley ? PreparationTransaction::TimingClock::now() : PreparationTransaction::TimingClock::time_point{};
+#endif
+					const auto published = step == PreparedBuildStep::Ready && Model::TryTakePrepared(*job.modelBuild, model) ?
+						manager->TryPublishPreparedModel(key, model, diagnostic) : PreparedPublishStatus::Failed;
+					if (published == PreparedPublishStatus::Failed) {
+						return failModel(diagnostic.empty() ? "Destination model publication failed." : diagnostic);
 					}
+#if defined(DEVELOPMENT)
+					if (alley) {
+						alley->ready = PreparationTransaction::TimingClock::now();
+						alley->publish = alley->ready - publishBegin;
+						alley->cache = published == PreparedPublishStatus::Published ? "new" : "reused_at_publish";
+					}
+					if (dependency.titleResult)
+						*dependency.titleResult = published == PreparedPublishStatus::Published ? "miss_published" : "miss_reused_at_publish";
+#endif
 					job.modelBuild.reset();
 					++job.modelCursor;
 					++job.assetRevision;
@@ -1674,6 +2455,10 @@ ScenePreparePumpResult SceneManager::PumpScenePreparation(const ScenePrepareBudg
 					return ScenePreparePumpResult::Yield;
 				}
 				if (!job.DrainImageJobs()) return ScenePreparePumpResult::Yield;
+				if (job.editAsset) {
+					job.status.phase = ScenePreparePhase::Completed;
+					return ScenePreparePumpResult::Terminal;
+				}
 				// 素材確定後は再試行や依存照合に使わないため、圧縮bytesと一覧の容量を返す。
 				decltype(job.fileImages){}.swap(job.fileImages);
 				job.assetsPublished = true;
@@ -1924,6 +2709,10 @@ SceneInstanceId SceneManager::LoadScene(
 	pendingRestartScene_ = false;
 	pendingReadSavedScene_ = loadMode == SceneLoadMode::Single && presentedTransitionBusy_;
 	pendingUiTransitionSource_ = loadMode == SceneLoadMode::Single && presentedTransitionBusy_ ? presentedUiTransitionSource_ : SceneMenuSource{};
+#if defined(DEVELOPMENT)
+	if (loadMode == SceneLoadMode::Single && sceneId == "title")
+		BeginTitleVisit(instanceId, executionContext_ && executionContext_->IsEditing());
+#endif
 	return instanceId;
 }
 
@@ -2276,6 +3065,18 @@ bool SceneManager::TryGetActiveRuntimePostProcessSettings(
 	return scene && scene->TryGetRuntimePostProcessSettings(settings, generation);
 }
 
+bool SceneManager::TryGetWeaponSwapPostEffect(
+	SceneWeaponSwapPostEffectSettings& out, uint64_t& runSerial, bool& drawAfterimages) const {
+	float unusedProgress = 0.0f;
+	return TryGetWeaponSwapPostEffect(out, runSerial, drawAfterimages, unusedProgress);
+}
+
+bool SceneManager::TryGetWeaponSwapPostEffect(
+	SceneWeaponSwapPostEffectSettings& out, uint64_t& runSerial, bool& drawAfterimages, float& fadeProgress) const {
+	const auto* scene = transitionHeld_ ? nullptr : GetActiveScene();
+	return scene && scene->TryGetWeaponSwapPostEffect(out, runSerial, drawAfterimages, fadeProgress);
+}
+
 bool SceneManager::TryGetActiveViewEffectClock(SceneViewEffectClock& out, SceneInstanceId& instanceId) const {
 	const BaseScene* scene = GetActiveScene();
 	SceneViewEffectClock value{};
@@ -2300,9 +3101,18 @@ void SceneManager::PrepareMenuInput(float deltaTime, bool allowed) {
 		if (IsGameExitPending()) break;
 		if (auto* scene = instance->GetScene()) {
 			auto pointer = menuPointer_;
-			pointer.allowed = pointer.allowed && allowed && running && scene == GetActiveScene();
+			const bool acceptsMenu = allowed && running && scene == GetActiveScene() && !instance->IsOpeningFramePending();
+			pointer.allowed = pointer.allowed && acceptsMenu;
 			scene->SetMenuPointerFrame(pointer);
-			scene->PrepareMenuInput(deltaTime, allowed && running && scene == GetActiveScene());
+			scene->PrepareMenuInput(deltaTime, acceptsMenu);
+#if defined(DEVELOPMENT)
+			// タイトルのメインパネルはStandard入力。マウス専用パネルの状態に限定しない。
+			if (acceptsMenu && !titleTiming.menuSeen && instance->GetId() == titleTiming.titleId &&
+				titleTiming.frameSeen && scene->GetUiControlFrame().blockGameplayInput) {
+				titleTiming.menuSeen = true;
+				ReportTitleMilestone("title_menu_input_available", instance->GetId());
+			}
+#endif
 		}
 	}
 	const auto* active = GetActiveScene();
@@ -2342,11 +3152,16 @@ void SceneManager::Update(float deltaTime)
 	gameUpdatePrepared_ = false;
 	if (IsGameExitPending()) return;
 
+	auto* particles = ParticleManager::GetInstance();
+	particles->BeginGameplayParticleFrame(!executionContext_ || executionContext_->IsPlaying() ? GetActiveSceneInstanceId() : 0);
 	for (const std::unique_ptr<SceneInstance>& instance : sceneInstances_) {
 		if (BaseScene* scene = instance->GetScene()) {
 			if (gamePaused_) scene->UpdateGamePaused(deltaTime);
-			else scene->Update(deltaTime);
-			if (IsGameExitPending()) return;
+			else scene->Update(instance->IsOpeningFramePending() ? 0.0f : deltaTime);
+			if (IsGameExitPending()) {
+				particles->EndGameplayParticleFrame();
+				return;
+			}
 		}
 	}
 	if (!sceneInstances_.empty()) {
@@ -2355,8 +3170,9 @@ void SceneManager::Update(float deltaTime)
 				activeScene->GetRenderCamera()
 			);
 		}
-		if (!gamePaused_) ParticleManager::GetInstance()->Update();
+		if (!gamePaused_) particles->Update();
 	}
+	particles->EndGameplayParticleFrame();
 }
 
 bool SceneManager::BeginTransitionHold() {
@@ -2473,14 +3289,21 @@ void SceneManager::ActivatePendingScene()
 			descriptor->filePath
 		)
 	) {
-		Logger::Log(
-			"Runtime SceneDocument could not be loaded: " +
-			descriptor->filePath + "\n"
-		);
-		DiscardPendingScene("Runtime SceneDocument could not be loaded: " + descriptor->filePath);
+		const std::string reason = "Runtime SceneDocument could not be loaded: " + descriptor->filePath +
+			": " + executionContext_->GetLastLoadError();
+		Logger::Log(reason + "\n");
+		DiscardPendingScene(reason);
 		return;
 	}
 	if (restartingInstance) restartingInstance->OwnDocument(std::move(restartOldDocument));
+	const auto prepareVisuals = [this](SceneDocument& document) {
+		if (!document.GetVisualReference()) return true;
+		std::string diagnostic = "Scene catalog is unavailable for the visual reference.";
+		if (sceneCatalog_ && PrepareSceneVisualReference(document, *sceneCatalog_, diagnostic)) return true;
+		Logger::Log(diagnostic + "\n");
+		DiscardPendingScene(diagnostic);
+		return false;
+	};
 	if (pendingSceneLoadMode_ == SceneLoadMode::Additive) {
 		if (!descriptor) {
 			DiscardPendingScene("Additive Scene is not registered");
@@ -2498,6 +3321,7 @@ void SceneManager::ActivatePendingScene()
 			);
 			return;
 		}
+		if (!prepareVisuals(*document)) return;
 		document->MarkClean();
 		pendingSceneInstance_->OwnDocument(std::move(document));
 	} else if (executionContext_) {
@@ -2517,6 +3341,7 @@ void SceneManager::ActivatePendingScene()
 			);
 			return;
 		}
+		if (!prepareVisuals(*document)) return;
 		document->MarkClean();
 		pendingSceneInstance_->OwnDocument(std::move(document));
 	}
@@ -2555,7 +3380,9 @@ void SceneManager::ActivatePendingScene()
 	}
 
 	sceneInstances_.back()->Initialize(this);
-	lastLoadOutcome_ = SceneLoadOutcome{ instanceId, SceneLoadStatus::Activated, {} };
+	const auto& openingError = sceneInstances_.back()->GetOpeningError();
+	lastLoadOutcome_ = SceneLoadOutcome{instanceId,
+		openingError.empty() ? SceneLoadStatus::Activated : SceneLoadStatus::Failed, openingError};
 	pendingUiTransitionSource_ = {};
 	pendingSceneLoadMode_ = SceneLoadMode::Single;
 	pendingReloadSceneInstanceId_ = kInvalidSceneInstanceId;
@@ -2673,7 +3500,8 @@ void SceneManager::BeginRenderFrame(uint64_t serial) {
 	}
 }
 
-void SceneManager::Draw(Camera* editorCamera)
+void SceneManager::Draw(Camera* editorCamera, SceneRenderTarget* mainTarget, uint64_t afterimageRenderSerial,
+	bool captureWeaponSelection, const SceneLiveWeaponTrailDraw* weaponTrails)
 {
 	BaseScene* candidate = GetPreparedRenderScene();
 	BaseScene* activeScene = candidate ? candidate : GetActiveScene();
@@ -2682,11 +3510,23 @@ void SceneManager::Draw(Camera* editorCamera)
 	}
 	Camera* renderCamera = !candidate && editorCamera ? editorCamera : activeScene->GetRenderCamera();
 	activeScene->DrawEnvironment(renderCamera);
-	auto drawSceneContent = [activeScene, renderCamera](BaseScene* scene) {
+	// 加算Sceneが後から深度を書ける構成では、主ビュー全体を一つの一覧として評価できない。
+	const bool allowOcclusion = mainTarget && !candidate && !editorCamera &&
+		std::none_of(sceneInstances_.begin(), sceneInstances_.end(), [activeScene](const auto& instance) {
+			const auto* scene = instance->GetScene();
+			return scene && scene != activeScene;
+		});
+	const uint64_t mainAfterimages = mainTarget && !candidate && !editorCamera && !transitionHeld_
+		? afterimageRenderSerial : 0;
+	const bool captureMainSelection = captureWeaponSelection && mainTarget && !candidate && !editorCamera &&
+		!transitionHeld_ && !drawingEditorUIView_;
+	auto drawSceneContent = [&](BaseScene* scene) {
 		scene->PrepareSceneContent(renderCamera);
 		// Prepareが設定したRoot SignatureへActive Lightingを再Bindする。
 		activeScene->BindLighting();
-		scene->DrawPreparedSceneContent(renderCamera);
+		scene->DrawPreparedSceneContent(renderCamera, allowOcclusion && scene == activeScene ? mainTarget : nullptr,
+			scene == activeScene ? mainAfterimages : 0, scene == activeScene && captureMainSelection,
+			scene == activeScene && captureMainSelection ? weaponTrails : nullptr);
 	};
 	drawSceneContent(activeScene);
 	for (const std::unique_ptr<SceneInstance>& instance : sceneInstances_) {
@@ -2697,6 +3537,16 @@ void SceneManager::Draw(Camera* editorCamera)
 			}
 		}
 	}
+}
+
+const std::vector<RaymarchVolumeDrawItem>* SceneManager::GetLiveRaymarchVolumes() const {
+	const auto* scene = !transitionHeld_ && !drawingEditorUIView_ && !GetPreparedRenderScene() ? GetActiveScene() : nullptr;
+	return scene ? scene->GetLiveRaymarchVolumes() : nullptr;
+}
+
+bool SceneManager::TryGetLiveWeaponTrailVolumes(RaymarchTrailVolumeView& out) const {
+	const auto* scene = !transitionHeld_ && !drawingEditorUIView_ && !GetPreparedRenderScene() ? GetActiveScene() : nullptr;
+	return scene && scene->TryGetLiveWeaponTrailVolumes(out);
 }
 
 void SceneManager::DrawForegroundEffects(Camera* editorCamera)
@@ -2718,6 +3568,15 @@ void SceneManager::DrawForegroundEffects(Camera* editorCamera)
 	}
 }
 
+bool SceneManager::HasWeaponSelectionAura() const {
+	const auto* scene = GetActiveScene();
+	return scene && !GetPreparedRenderScene() && !transitionHeld_ && !drawingEditorUIView_ && scene->HasWeaponSelectionAura();
+}
+
+void SceneManager::DrawWeaponSelectionAura() {
+	if (HasWeaponSelectionAura()) GetActiveScene()->DrawWeaponSelectionAura();
+}
+
 bool SceneManager::HasScreenOverlay() const
 {
 	const auto* candidate = GetPreparedRenderScene();
@@ -2734,14 +3593,21 @@ bool SceneManager::HasScreenOverlay() const
 	return false;
 }
 
-void SceneManager::DrawScreenOverlay(uint32_t width, uint32_t height)
+bool SceneManager::TryGetAttackShakeOffset(Vector2& offset) const {
+	const auto* scene = GetActiveScene();
+	return scene && !transitionHeld_ && !drawingEditorUIView_ && !GetPreparedRenderScene() &&
+		scene->TryGetAttackShakeOffset(offset);
+}
+
+void SceneManager::DrawScreenOverlay(uint32_t width, uint32_t height, float worldScale,
+	const Vector2& worldClipOffset, const SceneUpgradeToken* presentedUpgrade, const std::function<void()>& compositeUpgrade)
 {
 	BaseScene* candidate = GetPreparedRenderScene();
 	BaseScene* activeScene = candidate ? candidate : GetActiveScene();
 	if (!activeScene) {
 		return;
 	}
-	activeScene->DrawScreenOverlay(width, height);
+	activeScene->DrawScreenOverlay(width, height, worldScale, worldClipOffset);
 	for (const std::unique_ptr<SceneInstance>& instance : sceneInstances_) {
 		if (candidate && !instance->IsPersistent()) continue;
 		if (BaseScene* scene = instance->GetScene()) {
@@ -2751,7 +3617,10 @@ void SceneManager::DrawScreenOverlay(uint32_t width, uint32_t height)
 		}
 	}
 	// Additive HUDの後へActive Menuを重ね、後ろのSceneに覆われないようにする。
-	activeScene->DrawMenuOverlay();
+	const bool currentUpgrade = !candidate && !transitionHeld_ && !drawingEditorUIView_ && presentedUpgrade &&
+		presentedUpgrade->instance == GetActiveSceneInstanceId();
+	if (currentUpgrade) activeScene->DrawMenuOverlay(presentedUpgrade, compositeUpgrade);
+	else activeScene->DrawMenuOverlay();
 }
 
 void SceneManager::DrawShadow()
@@ -2881,6 +3750,29 @@ void SceneManager::CaptureReplayBeforeDraw(const SceneReplayCaptureRequest& requ
 		(executionContext_ && instance->GetDocument() != &executionContext_->GetActiveDocument())) return;
 	instance->GetScene()->CaptureReplayBeforeDraw(request);
 }
+bool SceneManager::QueryGpuReplayCapture(uint64_t drawSerial, SceneReplayGpuSample& out) const {
+	const auto* instance = GetActiveSceneInstance();
+	if (!instance || !instance->GetScene() || !instance->GetDocument() ||
+		(executionContext_ && (executionContext_->IsEditing() || instance->GetDocument() != &executionContext_->GetActiveDocument()))) return false;
+	SceneReplayGpuSample sample;
+	if (!instance->GetScene()->QueryGpuReplayCapture(drawSerial, sample) || sample.drawSerial != drawSerial ||
+		sample.identity.instance != GetActiveSceneInstanceId() ||
+		sample.identity.generation != instance->GetDocument()->GetContentGeneration()) return false;
+	out = sample;
+	return true;
+}
+void SceneManager::RecordGpuReplayRow(const SceneReplayGpuSample& sample, const SceneReplayGpuRowView& row) {
+	if (sample.identity.instance != GetActiveSceneInstanceId() || row.owner.instance != sample.identity.instance ||
+		row.owner.generation != sample.identity.generation) return;
+	if (auto* scene = GetActiveScene()) scene->RecordGpuReplayRow(sample, row);
+}
+void SceneManager::CloseGpuReplayCapture(const SceneReplayGpuSample& sample) {
+	if (sample.identity.instance != GetActiveSceneInstanceId()) return;
+	if (auto* scene = GetActiveScene()) scene->CloseGpuReplayCapture(sample);
+}
+void SceneManager::ResolveGpuReplayCapture(uint64_t drawSerial, const DirectFrameResult& result) {
+	if (auto* scene = GetActiveScene()) scene->ResolveGpuReplayCapture(drawSerial, result);
+}
 bool SceneManager::TryGetReplayHistoryStatus(const SceneDocument& document, uint64_t id, SceneReplayHistoryStatus& out) const {
 	const auto* instance = GetActiveSceneInstance();
 	if (!instance || instance->GetDocument() != &document || !instance->GetScene()) return false;
@@ -2923,9 +3815,16 @@ bool SceneManager::DrawReplayGameShadow(const SceneReplayPresentationToken& toke
     const auto* instance=GetActiveSceneInstance();
     return instance && GetActiveSceneInstanceId()==token.instance && instance->GetScene() && instance->GetScene()->DrawReplayGameShadow(token);
 }
-bool SceneManager::DrawReplayGameWorld(const SceneReplayPresentationToken& token) {
+bool SceneManager::DrawReplayGameWorld(const SceneReplayPresentationToken& token, bool deferForeground,
+    const std::optional<SceneReplayParticleWaterPass>& water) {
     const auto* instance=GetActiveSceneInstance();
-    return instance && GetActiveSceneInstanceId()==token.instance && instance->GetScene() && instance->GetScene()->DrawReplayGameWorld(token);
+    return instance && GetActiveSceneInstanceId()==token.instance && instance->GetScene() &&
+        instance->GetScene()->DrawReplayGameWorld(token, deferForeground, water);
+}
+void SceneManager::DrawReplayGameForeground(const SceneReplayPresentationToken& token) {
+    const auto* instance=GetActiveSceneInstance();
+    if (instance && GetActiveSceneInstanceId()==token.instance && instance->GetScene())
+        instance->GetScene()->DrawReplayGameForeground(token);
 }
 bool SceneManager::DrawReplayMenu(const SceneReplayPresentationToken& token, SceneMenuSource& source) {
     auto* scene=GetActiveScene();
@@ -2935,6 +3834,36 @@ void SceneManager::AcceptReplayMenuReceipt(const SceneReplayPresentationToken& t
     auto* scene=GetActiveScene();
     if (scene && GetActiveSceneInstanceId()==token.instance) scene->AcceptReplayMenuReceipt(token,source);
 }
+bool SceneManager::TryGetMilestoneUpgradeFlightToken(SceneUpgradeToken& out, float& progress, bool& selection) const {
+	const auto* scene = GetActiveScene();
+	SceneUpgradeToken token{};
+	float candidateProgress = 0.0f;
+	bool candidateSelection = false;
+	if (!scene || !scene->TryGetMilestoneUpgradeFlightToken(token, candidateProgress, candidateSelection) ||
+		token.instance != GetActiveSceneInstanceId() || !(candidateProgress >= 0.0f && candidateProgress <= 1.0f)) return false;
+	out = std::move(token);
+	progress = candidateProgress;
+	selection = candidateSelection;
+	return true;
+}
+
+bool SceneManager::DrawMilestoneUpgradeFlight(const SceneUpgradeToken& token, const Camera& camera,
+	float worldScale, const Vector2& worldClipOffset) {
+	auto* scene = GetActiveScene();
+	return scene && token.instance == GetActiveSceneInstanceId() &&
+		scene->DrawMilestoneUpgradeFlight(token, camera, worldScale, worldClipOffset);
+}
+
+void SceneManager::RejectMilestoneUpgradeFlight(const SceneUpgradeToken& token) {
+	auto* scene = GetActiveScene();
+	if (scene && token.instance == GetActiveSceneInstanceId()) scene->RejectMilestoneUpgradeFlight(token);
+}
+
+void SceneManager::AcceptMilestoneUpgradeFlightReceipt(const SceneUpgradeToken& token) {
+	auto* scene = GetActiveScene();
+	if (scene && token.instance == GetActiveSceneInstanceId()) scene->AcceptMilestoneUpgradeFlightReceipt(token);
+}
+
 void SceneManager::AcceptReplayPresentationReceipt(const SceneReplayPresentationToken& token) {
     const auto* instance=GetActiveSceneInstance();
     if (instance && GetActiveSceneInstanceId()==token.instance && instance->GetScene()) instance->GetScene()->AcceptReplayPresentationReceipt(token);

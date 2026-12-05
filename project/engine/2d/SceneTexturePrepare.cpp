@@ -142,6 +142,7 @@ SceneTextureCpuStatus TryPrepareSceneTexture(
 	if (cancelled()) return SceneTextureCpuStatus::Cancelled;
 	if (limits && limits->decodedBytes && measured.decoded.bytes > limits->decodedBytes)
 		return SceneTextureCpuStatus::ReservationExceeded;
+	// デコード結果を予約時の寸法と単一画像・単一 mip の前提に照合し、追加確保の前に全段分の容量を検証する。
 	if (limits && limits->finalBytes) {
 		const auto& m = candidate.texture.metadata;
 		uint64_t bound = 0;
@@ -150,6 +151,7 @@ SceneTextureCpuStatus TryPrepareSceneTexture(
 			candidate.texture.image.GetPixelsSize() <= limits->decodedBytes;
 		for (size_t w = m.width, h = m.height; valid;) {
 			size_t row = 0, slice = 0;
+			// 加算前に残り枠と比べ、見積もりの上限超過と加算のオーバーフローを同時に防ぐ。
 			if (FAILED(DirectX::ComputePitch(m.format, w, h, row, slice)) ||
 				slice > limits->finalBytes - bound) { valid = false; break; }
 			bound += slice;
@@ -198,6 +200,7 @@ SceneTextureCpuStatus TryPrepareSceneTexture(
 
 	// 既存mip APIは失敗時の入力保持とin-place成功置換に対応する。
 	// 元画像fallbackもlocalで完成させ、呼出元の以前の結果は成功まで触らない。
+	// 成功時の置換前に元画像の形式と mip 数を控え、生成と既存データの保持を計測上で区別する。
 	const bool existingMips = candidate.texture.metadata.mipLevels > 1;
 	const bool compressed = DirectX::IsCompressed(candidate.texture.metadata.format);
 	measured.mipState = "mip_attempted";

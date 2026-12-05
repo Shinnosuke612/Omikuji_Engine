@@ -15,6 +15,117 @@
 #include <thread>
 #include <utility>
 
+#if defined(DEVELOPMENT)
+namespace TitleAssetTrace {
+	// 同期構築を開始したスレッドの作業だけを対象にし、別ロードのworkerを混ぜない。
+	static thread_local bool collecting = false;
+	void SetActive(bool active) noexcept { collecting = active; }
+	Clock::time_point Start() noexcept { return collecting ? Clock::now() : Clock::time_point{}; }
+	void Finish(Clock::time_point start, std::string_view stage, std::string_view key,
+		std::uint64_t payloadBytes) noexcept {
+		if (start == Clock::time_point{}) return;
+		const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+		try {
+			Logger::TryEnqueueUploadTrace(std::format("[TitleAssetWork] stage={} key=\"{}\" host_us={} payload_bytes={}\n",
+				stage, key, us, payloadBytes));
+		} catch (...) { Logger::NoteUploadTraceDrop(); }
+	}
+}
+
+namespace EnemySpawnTrace {
+	namespace {
+		struct Spawn {
+			uint64_t generation, root, brawlerId;
+			const char* kind;
+			const char* activation;
+			double prefabMs;
+			std::vector<uint64_t> branch;
+			std::array<double, static_cast<size_t>(Stage::Count)> ms{};
+			const char* cache = "not-called";
+			size_t objectsCreated = 0;
+		};
+		thread_local std::vector<Spawn> spawns;
+		thread_local Spawn* selected = nullptr;
+		thread_local bool brawler = false;
+		thread_local bool open = false, sawNewBrawler = false;
+		thread_local uint64_t frame = 0;
+		thread_local Clock::time_point frameStart;
+		double Milliseconds(Clock::duration duration) {
+			return std::chrono::duration<double, std::milli>(duration).count();
+		}
+	}
+
+	void BeginFrame() {
+		++frame;
+		open = true;
+		frameStart = Clock::now();
+	}
+
+	void EndFrame() {
+		const double frameMs = Milliseconds(Clock::now() - frameStart);
+		open = false;
+		std::string lines;
+		for (const auto& spawn : spawns) {
+			const auto ms = [&](Stage stage) { return spawn.ms[static_cast<size_t>(stage)]; };
+			const double setModel = ms(Stage::SetModel);
+			const double influences = ms(Stage::BuildInfluences);
+			const double allocation = ms(Stage::GpuAllocate);
+			// SetModel合計に子区間を足すと重複するため、残余も出す。
+			lines += std::format(
+				"[EnemySpawn] frame={} generation={} root={} brawler_entity={} kind={} activation={} cache={} "
+				"frame_elapsed_ms={:.3f} prefab_ms={:.3f} objects_created={} object_create_ms={:.3f} "
+				"load_model_ms={:.3f} set_model_total_ms={:.3f} build_influences_ms={:.3f} "
+				"instance_gpu_alloc_cpu_ms={:.3f} set_model_other_ms={:.3f}\n",
+				frame, spawn.generation, spawn.root, spawn.brawlerId, spawn.kind, spawn.activation, spawn.cache,
+				frameMs, spawn.prefabMs, spawn.objectsCreated, ms(Stage::ObjectCreate), ms(Stage::LoadModel),
+				setModel, influences, allocation, setModel - influences - allocation);
+		}
+		spawns.clear();
+		if (!lines.empty()) Logger::Log(lines);
+	}
+
+	bool IsFrameOpen() { return open; }
+
+	void RecordSpawn(uint64_t generation, uint64_t root, const char* kind, bool reused,
+		double prefabMs, std::vector<uint64_t> branch, uint64_t brawlerId) {
+		const char* activation = reused ? "reuse" : sawNewBrawler ? "later-new" : "first-new";
+		if (!reused) sawNewBrawler = true;
+		spawns.push_back({generation, root, brawlerId, kind, activation, prefabMs, std::move(branch)});
+	}
+
+	ObjectScope::ObjectScope(uint64_t generation, uint64_t entityId) {
+		for (auto& spawn : spawns) {
+			if (spawn.generation != generation) continue;
+			for (auto id : spawn.branch) if (id == entityId) {
+				selected = &spawn;
+				brawler = entityId == spawn.brawlerId;
+				return;
+			}
+		}
+	}
+
+	ObjectScope::~ObjectScope() {
+		selected = nullptr;
+		brawler = false;
+	}
+
+	Timer::Timer(Stage stage) : stage_(stage), active_(selected && (brawler || stage == Stage::ObjectCreate)) {
+		if (active_) start_ = Clock::now();
+	}
+	Timer::~Timer() { Stop(); }
+	void Timer::Stop() {
+		if (!active_) return;
+		selected->ms[static_cast<size_t>(stage_)] += Milliseconds(Clock::now() - start_);
+		if (stage_ == Stage::ObjectCreate) ++selected->objectsCreated;
+		active_ = false;
+	}
+
+	void RecordCache(const char* result) {
+		if (selected && brawler) selected->cache = result;
+	}
+}
+#endif
+
 namespace {
 	std::ofstream gLogStream;
 

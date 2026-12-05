@@ -159,6 +159,9 @@ DirectFrameResult DirectXCommon::PostDraw() {
 	const auto fail = [&](HRESULT error, const char* operation) {
 		result.error = error;
 		result.failedOperation = operation;
+		// ゲーム側が粒子やheapを解放する前に、実行されないlistの参照を捨てる。
+		if (result.gpuState == DirectFrameGpuState::NotSubmitted || result.gpuState == DirectFrameGpuState::DeviceRemoved)
+			commandList.Reset();
 		return result;
 	};
 	const auto submittedFailure = [&](HRESULT error, const char* operation) {
@@ -528,9 +531,9 @@ Microsoft::WRL::ComPtr<IDxcBlob> DirectXCommon::CompileShader(const std::wstring
 }
 
 bool DirectXCommon::TryCompileShader(const std::wstring& filePath, const wchar_t* profile,
-	Microsoft::WRL::ComPtr<IDxcBlob>& out, std::string& diagnostic) {
+	Microsoft::WRL::ComPtr<IDxcBlob>& out, std::string& diagnostic, const wchar_t* entryPoint) {
 	diagnostic.clear();
-	if (!dxcUtils || !dxcCompiler || !includeHandler || !profile || !*profile || filePath.empty()) {
+	if (!dxcUtils || !dxcCompiler || !includeHandler || !profile || !*profile || !entryPoint || !*entryPoint || filePath.empty()) {
 		diagnostic = "Shader compiler or arguments are not ready.";
 		return false;
 	}
@@ -555,7 +558,7 @@ bool DirectXCommon::TryCompileShader(const std::wstring& filePath, const wchar_t
 	buffer.Ptr = source->GetBufferPointer();
 	buffer.Size = source->GetBufferSize();
 	buffer.Encoding = DXC_CP_UTF8;
-	LPCWSTR arguments[] = { resolvedFilePath.c_str(), L"-E", L"main", L"-T", profile,
+	LPCWSTR arguments[] = { resolvedFilePath.c_str(), L"-E", entryPoint, L"-T", profile,
 		L"-Zi", L"-Qembed_debug", L"-Od", L"-Zpr" };
 	Microsoft::WRL::ComPtr<IDxcResult> result;
 	hr = dxcCompiler->Compile(&buffer, arguments, _countof(arguments), includeHandler.Get(), IID_PPV_ARGS(&result));

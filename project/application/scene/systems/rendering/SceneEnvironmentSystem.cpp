@@ -107,6 +107,101 @@ RuntimePrepareStep SceneEnvironmentSystem::StepPreparedSkybox(const SceneDocumen
 	return RuntimePrepareStep::Ready;
 }
 
+void SceneEnvironmentSystem::SyncProgressiveEditSkybox(const SceneDocument& document) {
+	if (editSkyboxGeneration_ != document.GetContentGeneration()) {
+		editSkyboxGeneration_ = document.GetContentGeneration();
+		preparingSkybox_.reset();
+		failedEditSkybox_.clear();
+	}
+	const SceneComponent* environment = nullptr;
+	for (const auto& entity : document.GetEntities()) {
+		if (!SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) continue;
+		environment = SceneEntityQuery::FindEnabledComponent(entity, "Environment");
+		if (environment) break;
+	}
+	std::string key;
+	if (environment && environment->environmentSkyboxEnabled) {
+		const auto path = StringUtility::ToPath(environment->environmentSkyboxPath.empty() ?
+			"resources/rostock_laage_airport_4k.dds" : environment->environmentSkyboxPath);
+		key = StringUtility::ToUtf8(path.is_absolute() ? EditableResourcePath::ToProjectRelative(path) : path);
+		const auto extension = path.extension().wstring();
+		if (CompareStringOrdinal(extension.c_str(), -1, L".hdr", -1, TRUE) == CSTR_EQUAL)
+			key = TextureManager::MakeEnvironmentTextureKey(key);
+	}
+	if (key != environmentMapPath_) {
+		skybox_.reset();
+		preparingSkybox_.reset();
+		failedEditSkybox_.clear();
+		environmentMapPath_ = std::move(key);
+	}
+	reflectionIntensity_ = environment ? std::clamp(environment->environmentReflectionIntensity, 0.0f, 1.0f) : 0.0f;
+	if (skybox_ && environment) {
+		const auto intensity = (std::max)(0.0f, environment->environmentSkyboxIntensity);
+		skybox_->SetColor({intensity, intensity, intensity, 1.0f});
+	}
+}
+
+void SceneEnvironmentSystem::ApplyProgressiveEditReflections(const std::vector<SceneRuntimeObjectBinding>& bindings) const {
+	auto* textures = TextureManager::GetInstance();
+	const bool publishedCube = !environmentMapPath_.empty() && textures->HasTexture(environmentMapPath_) &&
+		textures->GetSrvHandleGPU(environmentMapPath_).ptr && textures->GetMetaData(environmentMapPath_).IsCubemap();
+	for (const auto& binding : bindings) {
+		if (!binding.entity || !binding.object) continue;
+		const auto* mesh = SceneEntityQuery::FindEnabledComponent(*binding.entity, "MeshRenderer");
+		const bool monitor = SceneEntityQuery::HasComponent(*binding.entity, "MonitorRenderer");
+		if (!publishedCube || monitor) {
+			binding.object->SetEnvironmentCoefficient(0.0f);
+			continue;
+		}
+		const auto intensity = ResolveReflectionIntensity(mesh, reflectionIntensity_);
+		if (!binding.object->TrySetPreparedEnvironmentMap(environmentMapPath_, intensity)) {
+			// スキンの通常Objectにも、mainで公開確認済みの同じキーを設定する。
+			binding.object->SetEnvironmentMap(environmentMapPath_, intensity);
+		}
+	}
+}
+
+RuntimePrepareStep SceneEnvironmentSystem::StepProgressiveEditSkybox(Camera& camera,
+	SceneRuntimePrepareBudget& budget, std::string& error) {
+	using Step = RuntimePrepareStep;
+	if (environmentMapPath_.empty() || skybox_ || failedEditSkybox_ == environmentMapPath_) return Step::Ready;
+	auto* textures = TextureManager::GetInstance();
+	if (!textures->HasTexture(environmentMapPath_)) return Step::WaitingForAssets;
+	if (!preparingSkybox_) {
+		auto skybox = std::make_unique<Skybox>();
+		if (!skybox->BeginPreparedInitialize(*Object3dCommon::GetInstance(), camera, environmentMapPath_, error)) {
+			failedEditSkybox_ = environmentMapPath_;
+			return Step::Failed;
+		}
+		preparingSkybox_ = std::move(skybox);
+		return Step::Progress;
+	}
+	const auto step = preparingSkybox_->StepPreparedInitialize(budget, error);
+	if (step == Step::Ready) {
+		preparingSkybox_->SetScale({100.0f, 100.0f, 100.0f});
+		skybox_ = std::move(preparingSkybox_);
+		return Step::Progress;
+	}
+	if (step == Step::Failed || step == Step::Unsupported) {
+		failedEditSkybox_ = environmentMapPath_;
+		preparingSkybox_.reset();
+	}
+	return step;
+}
+
+void SceneEnvironmentSystem::PrepareProgressiveEditWater(const SceneDocument& document, DirectXCommon* dx) {
+	if (waterSurfaceRenderer_ || !dx) return;
+	for (const auto& entity : document.GetEntities()) {
+		if (!SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) continue;
+		const auto* water = SceneEntityQuery::FindEnabledComponent(entity, "WaterVolume");
+		if (!water || !water->waterSurfaceEnabled) continue;
+		auto renderer = std::make_unique<WaterSurfaceRenderer>();
+		renderer->Initialize(dx);
+		waterSurfaceRenderer_ = std::move(renderer);
+		return;
+	}
+}
+
 void SceneEnvironmentSystem::Sync(
 	const SceneDocument* document,
 	const std::vector<SceneRuntimeObjectBinding>& bindings
@@ -327,6 +422,8 @@ void SceneEnvironmentSystem::DrawEditor(SceneDocument& document) {
 void SceneEnvironmentSystem::Finalize() {
 	preparingSkybox_.reset();
 	preparedBindingCursor_ = 0;
+	failedEditSkybox_.clear();
+	editSkyboxGeneration_ = 0;
 	if (waterSurfaceRenderer_) {
 		waterSurfaceRenderer_->Finalize();
 		waterSurfaceRenderer_.reset();

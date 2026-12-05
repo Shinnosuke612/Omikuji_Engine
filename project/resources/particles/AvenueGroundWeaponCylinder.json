@@ -1,0 +1,214 @@
+{
+  "behavior": {
+    "color": {
+      "endColorMax": [
+        1,
+        0.8,
+        0.065,
+        0.55
+      ],
+      "endColorMin": [
+        1,
+        0.8,
+        0.065,
+        0.55
+      ],
+      "mode": "Constant",
+      "randomColorChangeIntervalMax": 0.3499999940395355,
+      "randomColorChangeIntervalMin": 0.15000000596046448,
+      "randomColorLerpSpeed": 6,
+      "randomColorMax": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "randomColorMin": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "startColorMax": [
+        1,
+        0.8,
+        0.065,
+        0.55
+      ],
+      "startColorMin": [
+        1,
+        0.8,
+        0.065,
+        0.55
+      ]
+    },
+    "life": {
+      "enableLifeFade": true,
+      "fadeOutStartRatio": 0.92,
+      "isLooping": false,
+      "lifeTimeMax": 1.08,
+      "lifeTimeMin": 1.08,
+      "loopDuration": 2.4000000953674316,
+      "loopPingPong": false
+    },
+    "motion": {
+      "linear": {
+        "accelerationRandomRange": [
+          0,
+          0,
+          0
+        ],
+        "baseAcceleration": [
+          0,
+          0,
+          0
+        ],
+        "baseVelocity": [
+          0,
+          0,
+          0
+        ],
+        "velocityRandomRange": [
+          0,
+          0,
+          0
+        ]
+      },
+      "mode": "Linear",
+      "sway": {
+        "amplitude": 0,
+        "frequency": 0
+      },
+      "vortex": {
+        "angularSpeedMax": 0,
+        "angularSpeedMin": 0,
+        "axis": "Y",
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "inwardSpeedMax": 0,
+        "inwardSpeedMin": 0,
+        "verticalSpeedMax": 0,
+        "verticalSpeedMin": 0
+      }
+    },
+    "render": {
+      "alphaCutoff": 0.005,
+      "billboardMode": "None",
+      "cullMode": "None",
+      "cylinder": {
+        "bottomColor": [
+          1,
+          1,
+          1,
+          0.92
+        ],
+        "bottomRadius": 2.02,
+        "divisions": 48,
+        "endAngle": 6.2831854820251465,
+        "height": 2.75,
+        "startAngle": 0,
+        "topColor": [
+          1,
+          1,
+          1,
+          0.2
+        ],
+        "topRadius": 2.02,
+        "uvMode": "Horizontal"
+      },
+      "depthTest": true,
+      "depthWrite": false,
+      "flipU": false,
+      "flipV": true,
+      "primitiveType": "Cylinder",
+      "ring": {
+        "divisions": 32,
+        "endAngle": 6.2831854820251465,
+        "innerColor": [
+          1,
+          1,
+          1,
+          0
+        ],
+        "innerRadius": 0.20000000298023224,
+        "outerColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "outerRadius": 1,
+        "startAngle": 0,
+        "uvMode": "Horizontal"
+      },
+      "uvScrollSpeed": [
+        0.14,
+        0
+      ]
+    },
+    "rotation": {
+      "enableRotationOverTime": false,
+      "initialRotationMax": [
+        0,
+        0,
+        0
+      ],
+      "initialRotationMin": [
+        0,
+        0,
+        0
+      ],
+      "rotationSpeed": [
+        0,
+        0,
+        0
+      ]
+    },
+    "scale": {
+      "enableScaleOverLife": true,
+      "endScaleMax": [
+        1,
+        1,
+        1
+      ],
+      "endScaleMin": [
+        1,
+        1,
+        1
+      ],
+      "startScaleMax": [
+        1,
+        1,
+        1
+      ],
+      "startScaleMin": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "blendMode": "Add",
+  "emitter": {
+    "count": 1,
+    "frequency": 1,
+    "isActive": true,
+    "spawnSize": [
+      0,
+      0,
+      0
+    ],
+    "translate": [
+      0,
+      0,
+      0
+    ],
+    "spawnShape": "Box"
+  },
+  "name": "AvenueGroundWeaponCylinder",
+  "textureFilePath": "resources/gradationLine.png",
+  "simulationType": "CPU"
+}

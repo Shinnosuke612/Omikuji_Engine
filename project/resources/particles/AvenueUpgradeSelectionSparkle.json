@@ -1,0 +1,125 @@
+{
+  "name": "AvenueUpgradeSelectionSparkle",
+  "textureFilePath": "resources/textures/ui/avenue_upgrade_selection_sparkle.png",
+  "simulationType": "CPU",
+  "blendMode": "Add",
+  "emitter": {
+    "count": 12,
+    "frequency": 0.18,
+    "isActive": false,
+    "spawnShape": "Box",
+    "spawnSize": [
+      0,
+      0,
+      0
+    ],
+    "translate": [
+      0,
+      0,
+      0
+    ]
+  },
+  "behavior": {
+    "render": {
+      "primitiveType": "Plane",
+      "billboardMode": "Billboard",
+      "cullMode": "None",
+      "depthTest": false,
+      "depthWrite": false,
+      "alphaCutoff": 0.008,
+      "emissiveIntensity": 1
+    },
+    "life": {
+      "isLooping": false,
+      "lifeTimeMin": 0.4,
+      "lifeTimeMax": 0.62,
+      "enableLifeFade": true,
+      "fadeOutStartRatio": 0.45
+    },
+    "color": {
+      "mode": "OverLife",
+      "sampling": "BetweenColors",
+      "startColorMin": [
+        0.76,
+        0.9,
+        1,
+        0.75
+      ],
+      "startColorMax": [
+        1,
+        0.97,
+        0.8,
+        0.91
+      ],
+      "endColorMin": [
+        0.43,
+        0.72,
+        1,
+        0.48
+      ],
+      "endColorMax": [
+        0.88,
+        0.94,
+        1,
+        0.62
+      ]
+    },
+    "scale": {
+      "enableScaleOverLife": true,
+      "startScaleMin": [
+        0.25,
+        0.25,
+        1
+      ],
+      "startScaleMax": [
+        0.4,
+        0.4,
+        1
+      ],
+      "endScaleMin": [
+        0.18,
+        0.18,
+        1
+      ],
+      "endScaleMax": [
+        0.25,
+        0.25,
+        1
+      ]
+    },
+    "motion": {
+      "mode": "Linear",
+      "linear": {
+        "baseVelocity": [
+          0,
+          0.055,
+          0
+        ],
+        "velocityRandomRange": [
+          0.23,
+          0.13,
+          0
+        ],
+        "enableAcceleration": false
+      }
+    },
+    "rotation": {
+      "initialRotationMin": [
+        0,
+        0,
+        -0.32
+      ],
+      "initialRotationMax": [
+        0,
+        0,
+        0.32
+      ],
+      "enableRotationOverTime": true,
+      "rotationSpeed": [
+        0,
+        0,
+        0.65
+      ]
+    }
+  }
+}

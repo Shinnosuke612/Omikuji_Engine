@@ -126,9 +126,15 @@ void SceneMonitorSystem::ClearTextureOverride(
 	}
 }
 
+void SceneMonitorSystem::SyncProgressiveEdit(const SceneDocument& document,
+	const std::vector<SceneRuntimeObjectBinding>& bindings) {
+	Sync(&document, bindings, true);
+}
+
 void SceneMonitorSystem::Sync(
 	const SceneDocument* document,
-	const std::vector<SceneRuntimeObjectBinding>& bindings
+	const std::vector<SceneRuntimeObjectBinding>& bindings,
+	bool progressiveEdit
 ) {
 	// 消えたMonitorのTexture Overrideを解除してからRuntimeを破棄する。
 	if (!document || !dxCommon_ || !srvManager_) {
@@ -141,14 +147,17 @@ void SceneMonitorSystem::Sync(
 	}
 
 	std::unordered_set<uint64_t> requiredIds;
+	bool allocatedThisUpdate = false;
 	for (const SceneEntity& entity : document->GetEntities()) {
 		const SceneComponent* monitorRenderer =
 			FindEnabledComponent(entity, "MonitorRenderer");
-		if (!monitorRenderer) {
+		if (!monitorRenderer || (progressiveEdit &&
+			(!IsEntityActiveInHierarchy(*document, entity) || !FindObject(entity.id, bindings)))) {
 			continue;
 		}
 
 		requiredIds.insert(entity.id);
+		if (progressiveEdit && allocatedThisUpdate && !runtimes_.contains(entity.id)) continue;
 		MonitorRuntime& runtime = runtimes_[entity.id];
 		const uint32_t width = std::clamp<uint32_t>(
 			monitorRenderer->monitorWidth,
@@ -174,7 +183,8 @@ void SceneMonitorSystem::Sync(
 				runtime.failedTargetSize &&
 				runtime.failedWidth == width &&
 				runtime.failedHeight == height;
-			if (!retryBlocked) {
+			if (!retryBlocked && (!progressiveEdit || !allocatedThisUpdate)) {
+				allocatedThisUpdate = true;
 				auto candidate = std::make_unique<SceneRenderTarget>();
 				SceneRenderTarget::Desc desc{};
 				desc.width = width;
@@ -216,11 +226,12 @@ void SceneMonitorSystem::DrawOffscreen(
 	const SceneDocument* document,
 	const std::vector<SceneRuntimeObjectBinding>& bindings,
 	SceneCameraSystem& cameraSystem,
-	const DrawSceneCallback& drawScene
+	const DrawSceneCallback& drawScene,
+	bool usePreparedTargetsOnly
 ) {
 	// RenderTargetの内容が確定した後だけMonitor ObjectへSRVを設定する。
 	++debugFrame_;
-	Sync(document, bindings);
+	if (!usePreparedTargetsOnly) Sync(document, bindings);
 	if (!document || !drawScene) {
 		return;
 	}

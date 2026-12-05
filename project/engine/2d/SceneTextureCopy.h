@@ -14,6 +14,7 @@ class SceneCopyBatch;
 // COPY障害時のGPU参照はSceneCopyBatchのteardown契約に従う。
 class SceneTextureCopy final {
 public:
+	// Copied は COPY 完了を示す。取得済みかどうかは TryTakeCopiedTexture の戻り値で判定する。
 	enum class Status { Idle, Pending, Copied, Cancelled, Failed };
 
 	SceneTextureCopy() = default;
@@ -25,8 +26,9 @@ public:
 	bool Begin(ID3D12Device& device, SceneCopyBatch& batch,
 		TextureManager::DecodedTexture&& image, uint64_t maxStagingBytes, std::string& error,
 		SceneTextureMipPolicy mipPolicy = SceneTextureMipPolicy::CpuComplete);
+	// GPU を待たずに進める。Pending が返る間は後続フレームで呼び直す。
 	Status Pump(std::string& error);
-	// 取消後も提出済みの帯があればPumpを続けて回収する。
+	// COPY 完了待ちの帯がなければその場で取り消す。完了待ちなら Pump を続けて回収する。
 	void Cancel() noexcept;
 	// 全COPY完了後に一回だけCOMMON状態のresourceを渡す。失敗時は両出力を保持する。
 	// GpuSrgbBox4096ではmetadataは生成先13段。初期化済みはmip0だけで、公開前にDIRECT生成が必要。

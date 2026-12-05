@@ -7,7 +7,9 @@
 #include "../engine/scene/SceneReplayPresentation.h"
 #include <memory>
 #include <map>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include <d3d12.h>
@@ -24,6 +26,11 @@ class SrvManager;
 class SceneObjectSystem;
 class SceneTextRenderSystem;
 class SceneUIRenderSystem;
+class WeaponFxPreview;
+class FullscreenCopy;
+struct WeaponTrailEffectDesc;
+struct ExtendedParticleEditPreviewRequest;
+struct ParticleEditPreviewResult;
 
 class PrefabPreviewRenderer final {
 public:
@@ -35,12 +42,22 @@ public:
 		bool showCombatVolumes = true;
 		bool isolateSelectedCollider = false;
 		bool showGrid = true; PlayerCombatPreview::EditVolume editVolume;
+		const SceneDocument* weaponTrailSource = nullptr;
+		PlayerCombatEditor::Subject weaponTrailSubject;
+		std::span<const SceneParticleRule> weaponTrailRows;
+		bool showWeaponTrailVolume = true;
+		std::string_view weaponTrailDraftPath;
+		const WeaponTrailEffectDesc* weaponTrailDraft = nullptr; // Borrowed only during Render.
+		uint64_t recordingSerial = 0, completedSerial = 0;
 	};
 
 	PrefabPreviewRenderer();
 	~PrefabPreviewRenderer();
 
 	bool Initialize(DirectXCommon* dxCommon, SrvManager* srvManager);
+	// 専用タブのdraftだけを隔離HDRへ描く。提出済みGPU資源の完了後に呼ぶ。
+	ParticleEditPreviewResult RenderEffectDraft(const ExtendedParticleEditPreviewRequest& request,
+		FullscreenCopy& copy, float deltaSeconds, uint64_t recordingSerial, uint64_t completedSerial);
 	// Documentはこの呼出し中だけ借用する。既存描画SystemのPreview専用資源へ同期し、
 	// UIは制作座標で描く。Event/Simulation/演出時計を進めず、原本へ書き戻さない。
     // replayFramingもこの呼出し中だけ借用。成功結果だけ表示Cameraへ適用し、編集orbitは保持。
@@ -80,33 +97,42 @@ private:
 	struct ModelRuntime {
 		std::unique_ptr<Object3d> object;
 		std::string modelPath;
+		std::vector<std::string> bodyClipPaths;
+		uint64_t bodyAssetRevision = 0;
+		bool editorPoseApplied = false;
 	};
 
     bool TryGetReplayFraming(const SceneDocument&, uint64_t owner, SceneReplayFramingBasis&) const;
     PlayerCombatPreview::ViewResult attackViewResult_; bool replayFramingValid_=false;
     Camera replayFramingCamera_;
     SceneReplayViewSettings replayFramingManual_;
-	void SyncModels(const SceneDocument& document);
+	void SyncModels(const SceneDocument& document, const PlayerCombatPreview::ViewRequest* attackView);
 	void SyncGhostModels(const SceneDocument* document);
 	void SyncAnimationGhostModels(const PrefabAnimationGhost::Frame* frame);
 	void DrawAnimationGhostModels();
-	void UpdateFraming(
+	bool UpdateFraming(
 		const SceneDocument& document,
-		const OverlayOptions& options
+		const OverlayOptions& options,
+		uint64_t soloWeapon = 0
 	);
 	void DrawEditorOverlays(
 		const SceneDocument& document,
 		const SceneDocument* ghostDocument,
-		const OverlayOptions& options
+		const OverlayOptions& options,
+		const PlayerCombatPreview::ViewRequest* attackView,
+		bool isolated,
+		bool soloHit
 	);
 
 	// Preview専用の既存描画System。Simulationは持たず、FinalizeでGPU借用元より先に破棄する。
 	std::unique_ptr<SceneObjectSystem> uiObjects_;
 	std::unique_ptr<SceneTextRenderSystem> uiTexts_;
 	std::unique_ptr<SceneUIRenderSystem> uiRenderer_;
+	std::unique_ptr<WeaponFxPreview> weaponFx_;
 	DirectXCommon* dxCommon_ = nullptr;
 	SrvManager* srvManager_ = nullptr;
 	SceneRenderTarget* renderTarget_ = nullptr;
+	D3D12_GPU_DESCRIPTOR_HANDLE attackCompositeSrv_{};
 	Camera* camera_ = nullptr;
 	std::unordered_map<uint64_t, ModelRuntime> models_;
 	std::unordered_map<uint64_t, ModelRuntime> ghostModels_;

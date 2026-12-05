@@ -117,10 +117,13 @@ bool Inside(const fs::path& root, const fs::path& target) {
     }
     return b != target.end();
 }
-fs::path ResolveAsset(const std::string& logicalPath) {
+fs::path ResolveAsset(const std::string& logicalPath, bool forSave = false) {
     const auto logical = LogicalPath(logicalPath, "path", true);
-    const auto root = fs::weakly_canonical(EditableResourcePath::ResolveResource(fs::path(L"resources")));
-    const auto target = fs::weakly_canonical(EditableResourcePath::ResolveResource(logical));
+    const auto resolve = forSave ? EditableResourcePath::ResolveForSave : EditableResourcePath::ResolveResource;
+    const auto path = resolve(logical);
+    Require(!path.empty(), "path", "制作元の素材フォルダを確認してください");
+    const auto root = fs::weakly_canonical(resolve(fs::path(L"resources")));
+    const auto target = fs::weakly_canonical(path);
     Require(Inside(root, target), "path", "解決後のpathがresources境界外です");
     return target;
 }
@@ -1401,7 +1404,7 @@ bool TrySave(const std::string& logicalPath, const Asset& asset, Diagnostics& di
     return Guard(diagnostics, [&] {
         std::shared_ptr<const CompiledTransition> compiled; Diagnostics compileDiagnostics;
         if (!TryCompile(asset, compiled, compileDiagnostics)) throw Failure{compileDiagnostics.front()};
-        const auto target = ResolveAsset(logicalPath);
+        const auto target = ResolveAsset(logicalPath, true);
         const auto bytes = WriteAsset(compiled->GetAsset()).dump(2);
         Require(bytes.size() <= MaxJsonBytes, "asset", "保存JSON byte上限を超えています");
         WriteFileAtomically(target, bytes);

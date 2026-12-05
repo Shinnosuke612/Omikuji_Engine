@@ -84,6 +84,7 @@ bool SceneTextureCopy::Begin(ID3D12Device& device, SceneCopyBatch& batch,
 	desc.SampleDesc.Count = 1;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	auto copyDesc = desc;
+	// 生成先は typeless で確保する。CPU の mip0 を置くフットプリントには UNORM を使う。
 	if (gpuMips) copyDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 
 	std::vector<Subresource> layouts;
@@ -144,6 +145,7 @@ bool SceneTextureCopy::Begin(ID3D12Device& device, SceneCopyBatch& batch,
 	if (!CreateResource(device, D3D12_HEAP_TYPE_UPLOAD, buffer,
 		D3D12_RESOURCE_STATE_GENERIC_READ, staging, error)) return false;
 
+	// 検証と両方のリソース確保が済んでから入力を引き取り、失敗時の再試行を可能にする。
 	batch_ = &batch;
 	metadata_ = metadata;
 	sourceMipLevels_ = metadata.mipLevels;
@@ -167,10 +169,12 @@ SceneTextureCopy::Status SceneTextureCopy::Pump(std::string& error) {
 		const auto result = batch_->Poll();
 		if (result == SceneCopyBatch::Status::Pending) return status_;
 		if (result != SceneCopyBatch::Status::Completed) return Fail(error, "Texture COPY batch failed");
+		// COPY が完了した帯だけを進捗に反映し、同じ staging を再び書ける状態にする。
 		subresource_ = submittedSubresource_;
 		firstRow_ = submittedFirstRow_;
 		copyInFlight_ = false;
 	}
+	// 取消を完了判定より優先する。最終帯の提出後でも、取消済みの結果は取得させない。
 	if (cancelRequested_) {
 		Cancel();
 		return status_;

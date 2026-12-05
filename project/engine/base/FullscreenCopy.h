@@ -1,6 +1,7 @@
 // 役割: フルスクリーン画像コピーとポストエフェクトの共通描画を管理する。
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <d3d12.h>
 #include <wrl.h>
@@ -28,6 +29,7 @@ public:
 		,kPixelation
 		,kChromaticAberration
 		,kMotionBlur
+		,kPremultipliedOverlay
 	};
 
 	enum class OutputFormat {
@@ -42,7 +44,9 @@ public:
 		float blurStrength = 1.0f;
 		uint32_t blurRadius = 1;
 		float gaussianSigma = 1.0f;
-		float padding[2]{};
+		// c1.zを使い、後続の既存シェーダー定数の位置を保つ。
+		float grayscaleMix = 1.0f;
+		float padding = 0.0f;
 		float outlineLuminanceWeight = 1.0f;
 		float outlineDepthWeight = 1.0f;
 		float outlineThreshold = 0.1f;
@@ -91,10 +95,12 @@ public:
 		float motionBlurParams[4]{ 0.5f, 8.0f, 24.0f, 0.0f };
 		float motionBlurTextureSizeHistoryValid[4]{};
 	};
+	static_assert(offsetof(Parameters, grayscaleMix) == 24);
 
 	void Initialize(DirectXCommon* dxCommon);
 	void BeginFrame();
 	void SetParameters(const Parameters& parameters);
+	bool HasPremultipliedOverlay() const { return premultipliedOverlayPipelineState_.Get() != nullptr; }
 	void Draw(
 		D3D12_GPU_DESCRIPTOR_HANDLE textureHandle,
 		D3D12_GPU_DESCRIPTOR_HANDLE depthTextureHandle,
@@ -118,6 +124,7 @@ private:
 	DirectXCommon* dxCommon_ = nullptr;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> copyPipelineState_;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> premultipliedOverlayPipelineState_;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> copySceneHdrPipelineState_;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> grayscalePipelineState_;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> vignettePipelineState_;

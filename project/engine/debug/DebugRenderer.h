@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,10 @@ public:
 	};
 
 	static DebugRenderer* GetInstance();
+	// プレビュー用の線分・転送領域を専有し、描画パイプラインだけを共有する。
+	// 呼出側は最後のGPU提出が完了するまで返されたインスタンスを保持する。
+	std::unique_ptr<DebugRenderer> CreatePreviewRenderer(uint32_t maxVertexCount) const;
+	~DebugRenderer() = default;
 
 	void Initialize(
 		DirectXCommon* dxCommon,
@@ -99,7 +104,6 @@ private:
 	};
 
 	DebugRenderer() = default;
-	~DebugRenderer() = default;
 	DebugRenderer(const DebugRenderer&) = delete;
 	DebugRenderer& operator=(const DebugRenderer&) = delete;
 

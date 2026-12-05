@@ -3,9 +3,11 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "../../../../../engine/scene/ScenePreparationDiagnostic.h"
 #include "../../../../../engine/scene/SceneRunUpgradeRuntime.h"
+#include "../../../SceneSpawnPresentation.h"
 
 class SceneDocument;
 class SceneEnemySpawnerSystem;
@@ -15,7 +17,13 @@ enum class SceneGameFlowState { Inactive, Preflight, Briefing, PreparingFirstWav
 struct SceneGameFlowTextRequest { uint64_t entityId = 0; std::string text; };
 enum class SceneGameFlowMotionRequestType { Play, Reset };
 struct SceneGameFlowMotionRequest { uint64_t entityId = 0; std::string clipId; SceneGameFlowMotionRequestType type = SceneGameFlowMotionRequestType::Play; };
-struct SceneGameFlowWaveRequest { uint64_t spawnerEntityId = 0; uint64_t generation = 0; int count = 0; bool holdUntilGameplay = false; };
+struct SceneGameFlowWaveRequest {
+	uint64_t spawnerEntityId = 0, generation = 0;
+	int count = 0;
+	bool holdUntilGameplay = false;
+	int openingCount = 0;
+	SceneFiniteSpawnRun run = SceneFiniteSpawnRun::Phase;
+};
 struct SceneGameFlowEntityRequest { uint64_t entityId = 0; bool active = false; };
 
 struct SceneGameFlowResult {
@@ -30,7 +38,21 @@ struct SceneGameFlowResult {
 	std::vector<SceneGameFlowEntityRequest> entityRequests;
 	// 開始前は、この有限Waveだけをpresentation時計で進める。
 	std::vector<uint64_t> preparationSpawnerIds;
+	std::optional<SceneDistributedSpawnSettings> distributedSpawn;
 	ScenePreparationDiagnostic diagnostic;
+};
+
+enum class SceneMilestonePickupState { Pending, OnGround, Selecting, Consumed };
+
+// 通番は現在のScene・Document・Directorのラン内だけで有効。位置は確定撃破時のワールド足元。
+struct SceneMilestonePickupRight {
+	uint64_t milestone = 0;
+	Vector3 deathPosition{};
+	SceneMilestonePickupState state = SceneMilestonePickupState::Pending;
+};
+
+struct SceneMilestoneHudProgress {
+	uint64_t total, remaining, majorStep;
 };
 
 class SceneGameFlowSystem {
@@ -46,21 +68,51 @@ public:
 	bool MatchesUpgrade(const SceneDocument& document, const SceneUpgradeToken& token) const;
 	// commitしたFrameの次prepassだけで呼ぶ。一致する待ち一件をPhaseGapへ進める。
 	bool ResumeAfterUpgrade(const SceneUpgradeToken& token);
-	void FailUpgrade(const std::string& issue) { Fail(ScenePreparationDiagnosticCode::InvalidReference, issue); }
+	void FailUpgrade(const std::string& issue);
+	bool UsesKillMilestones() const { return killMilestones_; }
+	uint64_t MilestonePlayerId() const { return milestonePlayerId_; }
+	// 最終討伐と同じ更新で残った死亡個体を退場させる判定にも使う。
+	uint64_t GetRemainingMilestoneKills() const { return kills_ < milestoneKillTarget_ ? milestoneKillTarget_ - kills_ : 0; }
+	// 通常の残数表示と同じ区間で、未出現分を含む確定値だけをHUDへ渡す。
+	std::optional<SceneMilestoneHudProgress> GetMilestoneHudProgress() const;
+#if defined(DEVELOPMENT)
+	double GetBattleElapsedSeconds() const { return elapsedSeconds_; }
+#endif
+	// 同じRun内の敵ルート・出現世代を一度だけ数え、Spawnerの枠を確定すべき時だけtrue。
+	bool RecordKill(uint64_t enemyRoot, uint64_t activation, const Vector3& deathPosition);
+	bool UsesMilestonePickups() const { return milestonePickupMode_; }
+	uint64_t DirectorEntityId() const { return directorEntityId_; }
+	const std::string& MilestonePickupPrefab() const { return milestonePickupPrefab_; }
+	const std::vector<SceneMilestonePickupRight>& MilestonePickupRights() const { return milestonePickupRights_; }
+	std::optional<uint64_t> RemainingToNextMilestonePickup() const;
+	// 現在のランで実体を公開・回収できたときだけ状態を更新する。
+	void SetMilestonePickupPlaced(uint64_t milestone, bool placed);
+	bool BeginMilestonePickup(const SceneDocument& document, uint64_t instance, uint64_t milestone);
+	void CommitMilestonePickup(const SceneUpgradeToken& token);
+	void EndCombatOnDefeat();
+	bool HoldsCombatEffects() const { return IsPhaseActive() || (killMilestones_ && IsAwaitingUpgrade()); }
 	// Phase以降だけ戦闘/Event後に確定。前段は時計だけを進める。
 	bool NeedsFinalize() const { return state_ == SceneGameFlowState::PhaseActive || state_ == SceneGameFlowState::PhaseGap || state_ == SceneGameFlowState::ResultDelay || state_ == SceneGameFlowState::Result; }
 	bool IsGameplayAllowed() const { return gameplayAllowed_; }
+	// Combatの一時効果は、gameplay許可を持つPhaseGapと戦闘中を区別する。
+	bool IsPhaseActive() const { return state_ == SceneGameFlowState::PhaseActive; }
 	// Result表示へ到達した時点で、RuntimeSceneがプレイ内の取得状態を破棄する。
 	bool IsFinished() const { return state_ == SceneGameFlowState::Result; }
 	// Runtime状態だけを初期化する。Spawner/文字の破棄や復元はcaller側のScene終了処理で行う。
 	void Clear();
 
 private:
+	void BeginCountdown(const struct SceneComponent& director, SceneGameFlowResult& result);
+	void AdvanceCountdown(const struct SceneComponent& director, SceneGameFlowResult& result);
+	SceneGameFlowResult UpdateKillMilestones(SceneDocument& document, const struct SceneComponent& director,
+		SceneEnemySpawnerSystem& spawnerSystem, float elapsed, bool finalize, uint64_t instance);
 	bool Preflight(const SceneDocument& document, uint64_t directorEntityId, ScenePreparationDiagnostic& diagnostic) const;
 	void BeginPhaseWaves(const struct SceneComponent& director, SceneGameFlowResult& result, bool holdUntilGameplay);
 	void EnterPhase(const SceneDocument& document, const struct SceneComponent& director, SceneGameFlowResult& result);
 	void Fail(ScenePreparationDiagnosticCode code, const std::string& detail);
 	static std::string FormatTimer(double seconds, bool centiseconds);
+	// 更新刻みが1秒以上のHUDでは整数秒を表示する。リザルトの精度は別経路で維持する。
+	static std::string FormatHudTimer(double elapsedSeconds, float displayStepSeconds);
 
 	SceneGameFlowState state_ = SceneGameFlowState::Inactive;
 	uint64_t directorEntityId_ = 0;
@@ -80,4 +132,12 @@ private:
 	SceneUpgradeToken upgradeToken_{};
 	uint64_t upgradePanel_ = 0, nextSelectionSerial_ = 0;
 	std::vector<SceneUpgradePoolEntry> upgradePool_;
+	bool killMilestones_ = false, milestoneUpgradesDisabled_ = false;
+	uint64_t kills_ = 0, resolvedMilestones_ = 0, milestonePlayerId_ = 0;
+	uint64_t milestoneKillTarget_ = 0;
+	int killsPerUpgrade_ = 1;
+	std::unordered_map<uint64_t, uint64_t> lastKillActivations_;
+	bool milestonePickupMode_ = false;
+	std::string milestonePickupPrefab_;
+	std::vector<SceneMilestonePickupRight> milestonePickupRights_;
 };

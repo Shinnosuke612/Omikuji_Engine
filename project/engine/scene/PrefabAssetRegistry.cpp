@@ -253,6 +253,11 @@ bool PrefabAssetRegistry::IsSameAsset(
 }
 
 std::size_t PrefabAssetRegistry::MigrateMissingAssetIds() {
+	// ビルド済みの素材は起動時に更新しない。IDの補完は制作元を開いたときだけ行う。
+	if (!EditableResourcePath::UsesProjectResources()) {
+		return 0;
+	}
+
 	struct PendingMigration {
 		std::filesystem::path path;
 		json root;

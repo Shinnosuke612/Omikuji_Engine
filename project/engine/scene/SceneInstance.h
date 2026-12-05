@@ -38,9 +38,18 @@ public:
 	bool IsPersistent() const {
 		return persistent_;
 	}
+	// タイトル演出の資源を揃えた実行Instanceだけが、最初のゲーム画面を時刻0で保持する。
+	void HoldForOpeningFrame() noexcept { openingFramePending_ = true; }
+	bool IsOpeningFramePending() const noexcept { return openingFramePending_; }
+	// 同期初期化・初回更新で確定した失敗をGameが表示する。最初の原因を保持し、失敗状態で受付を開かない。
+	void FailOpeningFrame(std::string diagnostic);
+	const std::string& GetOpeningError() const noexcept { return openingError_; }
 
 private:
 	friend class SceneManager;
+
+	// 現在のInstanceが実際に提示された証跡をManagerが照合した後にだけ解除する。
+	void AcceptOpeningFrame() noexcept { if (openingError_.empty()) openingFramePending_ = false; }
 
 	SceneInstance(
 		SceneInstanceId id,
@@ -51,6 +60,7 @@ private:
 
 	void Initialize(SceneManager* sceneManager);
 	bool BeginPreparedRuntime(SceneManager* sceneManager);
+	bool BeginProgressiveEdit(SceneManager* sceneManager);
 	RuntimePrepareStep StepPreparedRuntime(const SceneRuntimePrepareBudget&, std::string& diagnostic);
 	void Finalize();
 	void BindDocument(SceneDocument* document);
@@ -68,6 +78,9 @@ private:
 	std::unique_ptr<SceneDocument> ownedDocument_;
 	SceneDocument* document_ = nullptr;
 	bool initialized_ = false;
+	bool openingFramePending_ = false;
+	std::string openingError_;
 	bool preparing_ = false;
+	bool progressiveEdit_ = false;
 	bool persistent_ = false;
 };

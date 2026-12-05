@@ -1,0 +1,1446 @@
+{
+  "assetId": "cd50eb44-e246-435e-933c-ab198fc7d966",
+  "debug": {
+    "jointAxisLength": 0.05999999865889549,
+    "jointRadius": 0.017999999225139618,
+    "showCameraDirection": false,
+    "showCameraPath": true,
+    "showCameraPathPointCameraDirection": true,
+    "showColliders": false,
+    "showJointAxes": true,
+    "showJointNames": false,
+    "showSkeleton": false
+  },
+  "entities": [
+    {
+      "active": true,
+      "components": [
+        {
+          "cullMode": "Back",
+          "enabled": true,
+          "environmentReflectionIntensity": 0.30000001192092896,
+          "environmentReflectionOverride": false,
+          "localId": 1,
+          "materialOverrides": [],
+          "modelPath": "PlayerSpearBlock.obj",
+          "fractureAssetPath": "resources/fractures/PlayerSpear.fracture.json",
+          "type": "MeshRenderer"
+        },
+        {
+          "clips": [
+            {
+              "duration": 1.2000000476837158,
+              "loop": true,
+              "name": "Idle",
+              "playOnStart": true,
+              "tracks": [
+                {
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        1.649999976158142,
+                        1.7000000476837158,
+                        -0.8500000238418579
+                      ]
+                    },
+                    {
+                      "time": 0.6000000238418579,
+                      "value": [
+                        1.649999976158142,
+                        1.7699999809265137,
+                        -0.8199999928474426
+                      ]
+                    },
+                    {
+                      "time": 1.2000000476837158,
+                      "value": [
+                        1.649999976158142,
+                        1.7000000476837158,
+                        -0.8500000238418579
+                      ]
+                    }
+                  ],
+                  "property": "LocalPosition",
+                  "targetEntityId": 1,
+                  "targetEntityName": "PlayerSpear"
+                },
+                {
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        2.799999952316284,
+                        0.11999999731779099,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.6000000238418579,
+                      "value": [
+                        2.7699999809265137,
+                        0.14000000059604645,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 1.2000000476837158,
+                      "value": [
+                        2.799999952316284,
+                        0.11999999731779099,
+                        0.0
+                      ]
+                    }
+                  ],
+                  "property": "LocalRotation",
+                  "targetEntityId": 1,
+                  "targetEntityName": "PlayerSpear"
+                }
+              ]
+            },
+            {
+              "duration": 0.5600000023841858,
+              "loop": false,
+              "name": "SpearLaunch",
+              "playOnStart": false,
+              "tracks": [
+                {
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        1.649999976158142,
+                        1.7000000476837158,
+                        -0.8500000238418579
+                      ]
+                    },
+                    {
+                      "time": 0.07999999821186066,
+                      "value": [
+                        1.6399999856948853,
+                        1.850000023841858,
+                        -1.2999999523162842
+                      ]
+                    },
+                    {
+                      "time": 0.12999999523162842,
+                      "value": [
+                        0.550000011920929,
+                        1.7400000095367432,
+                        -1.5399999618530273
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.1599999964237213,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        -0.5400000214576721
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.20000000298023224,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        2.4800000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.25,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.5600000023841858,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    }
+                  ],
+                  "property": "LocalPosition",
+                  "targetEntityId": 1,
+                  "targetEntityName": "PlayerSpear"
+                },
+                {
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        2.799999952316284,
+                        0.11999999731779099,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.07999999821186066,
+                      "value": [
+                        3.0199999809265137,
+                        0.20000000298023224,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.12999999523162842,
+                      "value": [
+                        3.0899999141693115,
+                        0.23999999463558197,
+                        0.0
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.1599999964237213,
+                      "value": [
+                        3.109999895095825,
+                        0.2199999988079071,
+                        0.0
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.20000000298023224,
+                      "value": [
+                        3.130000114440918,
+                        0.11999999731779099,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.25,
+                      "value": [
+                        3.1415927410125732,
+                        0.0,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.5600000023841858,
+                      "value": [
+                        3.1415927410125732,
+                        0.0,
+                        0.0
+                      ]
+                    }
+                  ],
+                  "property": "LocalRotation",
+                  "rotationInterpolation": "EulerContinuous",
+                  "targetEntityId": 1,
+                  "targetEntityName": "PlayerSpear"
+                }
+              ]
+            },
+            {
+              "duration": 0.7200000286102295,
+              "loop": false,
+              "name": "SpearVortex",
+              "playOnStart": false,
+              "tracks": [
+                {
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.07999999821186066,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.15000000596046448,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.28999999165534973,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.4300000071525574,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.5,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.5600000023841858,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.7200000286102295,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    }
+                  ],
+                  "property": "LocalPosition",
+                  "targetEntityId": 1,
+                  "targetEntityName": "PlayerSpear"
+                },
+                {
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        3.1415927410125732,
+                        0.0,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.07999999821186066,
+                      "value": [
+                        3.1415927410125732,
+                        0.0,
+                        0.0
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.15000000596046448,
+                      "value": [
+                        3.1415927410125732,
+                        -0.7853981852531433,
+                        0.0
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.28999999165534973,
+                      "value": [
+                        3.1415927410125732,
+                        -5.497786998748779,
+                        0.0
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.4300000071525574,
+                      "value": [
+                        3.1415927410125732,
+                        -10.210176467895508,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.5,
+                      "value": [
+                        3.1415927410125732,
+                        -12.095131874084473,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.5600000023841858,
+                      "value": [
+                        3.1415927410125732,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.7200000286102295,
+                      "value": [
+                        3.1415927410125732,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    }
+                  ],
+                  "property": "LocalRotation",
+                  "rotationInterpolation": "EulerContinuous",
+                  "targetEntityId": 1,
+                  "targetEntityName": "PlayerSpear"
+                }
+              ]
+            },
+            {
+              "duration": 0.8999999761581421,
+              "loop": false,
+              "name": "SpearSkyPierce",
+              "playOnStart": false,
+              "tracks": [
+                {
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        0.10000000149011612,
+                        1.6200000047683716,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.07000000029802322,
+                      "value": [
+                        0.10000000149011612,
+                        2.299999952316284,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.17000000178813934,
+                      "value": [
+                        0.10000000149011612,
+                        5.650000095367432,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.23999999463558197,
+                      "value": [
+                        0.10000000149011612,
+                        6.400000095367432,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.30000001192092896,
+                      "value": [
+                        0.10000000149011612,
+                        6.449999809265137,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.3400000035762787,
+                      "value": [
+                        0.10000000149011612,
+                        6.199999809265137,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.4000000059604645,
+                      "value": [
+                        0.10000000149011612,
+                        3.5999999046325684,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.4300000071525574,
+                      "value": [
+                        0.10000000149011612,
+                        2.7799999713897705,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.5199999809265137,
+                      "value": [
+                        0.10000000149011612,
+                        2.7799999713897705,
+                        4.300000190734863
+                      ]
+                    },
+                    {
+                      "time": 0.6100000143051147,
+                      "value": [
+                        0.1599999964237213,
+                        3.549999952316284,
+                        4.260000228881836
+                      ]
+                    },
+                    {
+                      "time": 0.7200000286102295,
+                      "value": [
+                        0.9399999976158142,
+                        3.0299999713897705,
+                        3.190000057220459
+                      ]
+                    },
+                    {
+                      "time": 0.8299999833106995,
+                      "value": [
+                        1.7599999904632568,
+                        1.899999976158142,
+                        0.2800000011920929
+                      ]
+                    },
+                    {
+                      "time": 0.8999999761581421,
+                      "value": [
+                        1.649999976158142,
+                        1.7000000476837158,
+                        -0.8500000238418579
+                      ]
+                    }
+                  ],
+                  "property": "LocalPosition",
+                  "targetEntityId": 1,
+                  "targetEntityName": "PlayerSpear"
+                },
+                {
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        3.1415927410125732,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.07000000029802322,
+                      "value": [
+                        2.8499999046325684,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.17000000178813934,
+                      "value": [
+                        2.3499999046325684,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.23999999463558197,
+                      "value": [
+                        3.4600000381469727,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.30000001192092896,
+                      "value": [
+                        4.71238899230957,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.3400000035762787,
+                      "value": [
+                        4.71238899230957,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "easingToNext": "Linear",
+                      "time": 0.4000000059604645,
+                      "value": [
+                        4.71238899230957,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.4300000071525574,
+                      "value": [
+                        4.71238899230957,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.5199999809265137,
+                      "value": [
+                        4.71238899230957,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.6100000143051147,
+                      "value": [
+                        4.71238899230957,
+                        -12.566370964050293,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.7200000286102295,
+                      "value": [
+                        3.7699999809265137,
+                        -12.45637035369873,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.8299999833106995,
+                      "value": [
+                        2.950000047683716,
+                        -12.426370620727539,
+                        0.0
+                      ]
+                    },
+                    {
+                      "time": 0.8999999761581421,
+                      "value": [
+                        2.799999952316284,
+                        -12.446370124816895,
+                        0.0
+                      ]
+                    }
+                  ],
+                  "property": "LocalRotation",
+                  "rotationInterpolation": "EulerContinuous",
+                  "targetEntityId": 1,
+                  "targetEntityName": "PlayerSpear"
+                }
+              ]
+            }
+          ],
+          "enabled": true,
+          "localId": 2,
+          "type": "PrefabAnimator"
+        },
+        {
+          "attacks": [
+            {
+              "activeTime": 0.09000000357627869,
+              "animation": "SpearLaunch",
+              "animationTargetEntityId": 1,
+              "animationTargetEntityName": "PlayerSpear",
+              "bodyAnimation": "PlayerBodySpearLaunch",
+              "effectEvents": [],
+              "facingMode": "InputDirectionAtStart",
+              "facingRotateAngle": 0.0,
+              "facingTargetEntityId": 0,
+              "facingTargetEntityName": "",
+              "forwardDistance": 0.0,
+              "hitBoxEntityId": 0,
+              "hitBoxEntityName": "",
+              "hitWindows": [
+                {
+                  "endTime": 0.41999998688697815,
+                  "geometryTrack": {
+                    "keys": [
+                      {
+                        "halfSize": [
+                          0.8820000290870667,
+                          1.2400000095367432,
+                          1.1349999904632568
+                        ],
+                        "interpolation": "Hold",
+                        "offset": [
+                          0.0,
+                          0.0,
+                          -2.234999895095825
+                        ],
+                        "time": 0.1599999964237213
+                      }
+                    ],
+                    "shape": "Box"
+                  },
+                  "hitBoxEntityId": 2,
+                  "hitBoxEntityName": "PlayerSpearHitBox",
+                  "payloadSource": "HitBox",
+                  "startTime": 0.1599999964237213
+                }
+              ],
+              "loopEnabled": false,
+              "loopMaxCount": 0,
+              "loopSafetyTimeout": 0.0,
+              "motionEasing": "EaseInOut",
+              "name": "Attack1",
+              "recovery": 0.3100000023841858,
+              "sideDistance": 0.0,
+              "softLockDistance": 18.0,
+              "softLockEnabled": false,
+              "softLockMaxAngleDegrees": 20.0,
+              "windup": 0.1599999964237213
+            },
+            {
+              "activeTime": 0.03999999910593033,
+              "animation": "SpearVortex",
+              "animationTargetEntityId": 1,
+              "animationTargetEntityName": "PlayerSpear",
+              "bodyAnimation": "PlayerBodySpearVortex",
+              "effectEvents": [],
+              "facingMode": "FixedAtStart",
+              "facingRotateAngle": 0.0,
+              "facingTargetEntityId": 0,
+              "facingTargetEntityName": "",
+              "forwardDistance": 0.0,
+              "hitBoxEntityId": 0,
+              "hitBoxEntityName": "",
+              "hitWindows": [
+                {
+                  "endTime": 0.5600000023841858,
+                  "hitBoxEntityId": 3,
+                  "hitBoxEntityName": "PlayerSpearAttack2HitBox",
+                  "payloadSource": "HitBox",
+                  "startTime": 0.14000000059604645
+                }
+              ],
+              "loopEnabled": false,
+              "loopMaxCount": 0,
+              "loopSafetyTimeout": 0.0,
+              "motionEasing": "EaseInOut",
+              "name": "Attack2",
+              "recovery": 0.46000000834465027,
+              "sideDistance": 0.0,
+              "softLockDistance": 18.0,
+              "softLockEnabled": false,
+              "softLockMaxAngleDegrees": 20.0,
+              "windup": 0.2199999988079071
+            },
+            {
+              "activeTime": 0.03999999910593033,
+              "animation": "SpearSkyPierce",
+              "animationTargetEntityId": 1,
+              "animationTargetEntityName": "PlayerSpear",
+              "bodyAnimation": "PlayerBodySpearSkyPierce",
+              "effectEvents": [
+                {
+                  "groundCrackBranchProbability": 0.25,
+                  "groundCrackLifetime": 1.2000000476837158,
+                  "groundCrackPrimaryBranchCount": 10,
+                  "groundCrackRadius": 3.200000047683716,
+                  "groundCrackSegmentsPerBranch": 6,
+                  "groundCrackSurfaceOffset": 0.029999999329447746,
+                  "groundCrackWidth": 0.05999999865889549,
+                  "groundEffectType": "None",
+                  "groundPrefabLifetime": 1.2000000476837158,
+                  "groundPrefabPath": "",
+                  "groundProbeDistance": 6.0,
+                  "localOffset": [
+                    0,
+                    0.12,
+                    0
+                  ],
+                  "particleEffectPath": "resources/particles/AvenueSpearLandingBurst.json",
+                  "spawnEntityId": 4,
+                  "spawnEntityName": "PlayerSpearImpactHitBox",
+                  "time": 0.4300000071525574
+                }
+              ],
+              "facingMode": "FixedAtStart",
+              "facingRotateAngle": 0.0,
+              "facingTargetEntityId": 0,
+              "facingTargetEntityName": "",
+              "forwardDistance": 0.0,
+              "hitBoxEntityId": 0,
+              "hitBoxEntityName": "",
+              "hitWindows": [
+                {
+                  "endTime": 0.4699999988079071,
+                  "hitBoxEntityId": 4,
+                  "hitBoxEntityName": "PlayerSpearImpactHitBox",
+                  "payloadSource": "HitBox",
+                  "startTime": 0.4300000071525574
+                }
+              ],
+              "loopEnabled": false,
+              "loopMaxCount": 0,
+              "loopSafetyTimeout": 0.0,
+              "motionEasing": "EaseInOut",
+              "name": "Attack3",
+              "recovery": 0.4300000071525574,
+              "sideDistance": 0.0,
+              "softLockDistance": 18.0,
+              "softLockEnabled": false,
+              "softLockMaxAngleDegrees": 20.0,
+              "windup": 0.4300000071525574
+            }
+          ],
+          "enabled": true,
+          "localId": 4,
+          "spearCombo": {
+            "enabled": true,
+            "fallSpeed": 40.0,
+            "floorProbeDistance": 12.0,
+            "riseHeight": 4.829999923706055,
+            "riseSpeed": 32.0,
+            "suctionMaxHeightDifference": 5.0,
+            "suctionRadius": 15.0,
+            "suctionSpeed": 30.0,
+            "throwDistance": 24.0,
+            "throwReleaseSeconds": 0.1599999964237213,
+            "throwSpeed": 267.0
+          },
+          "type": "AttackSet"
+        },
+        {
+          "breakHit": {
+            "damageMultiplier": 1.5,
+            "enabled": true,
+            "hitStopAddSeconds": 0.05999999865889549,
+            "particleEffectPath": "resources/particles/AvenueWeaponBreakImpact.json",
+            "slowScale": 0.44999998807907104,
+            "slowSeconds": 0.2199999988079071
+          },
+          "displayName": "槍",
+          "enabled": true,
+          "iconTexturePath": "resources/textures/ui/avenue_weapon_spear.png",
+          "localId": 6,
+          "maxDurability": 3,
+          "mountRotation": [
+            2.799999952316284,
+            0.11999999731779099,
+            0.0
+          ],
+          "mountScale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "mountTranslation": [
+            1.649999976158142,
+            1.7000000476837158,
+            -0.8500000238418579
+          ],
+          "type": "PickupWeapon"
+        },
+        {
+          "enabled": true,
+          "localId": 5,
+          "particleRules": [
+            {
+              "particleTrigger": "OnEquippedAttackInterval",
+              "particleAttackName": "Attack1",
+              "particleAttackTime": 0.13,
+              "particleAttackEndTime": 0.42,
+              "particleTrailBaseLocal": [
+                0,
+                -0.23,
+                -1.91
+              ],
+              "particleTrailTipLocal": [
+                0,
+                0.23,
+                -1.91
+              ],
+              "particleEffectPath": "resources/particles/AvenueSpearTrail.json"
+            },
+            {
+              "particleTrigger": "OnEquippedAttackInterval",
+              "particleAttackName": "Attack2",
+              "particleAttackTime": 0.08,
+              "particleAttackEndTime": 0.56,
+              "particleTrailBaseLocal": [
+                0,
+                0.23,
+                -1.91
+              ],
+              "particleTrailTipLocal": [
+                0,
+                0,
+                -2.78
+              ],
+              "particleEffectPath": "resources/particles/AvenueSpearTrail.json"
+            },
+            {
+              "particleTrigger": "OnEquippedAttackInterval",
+              "particleAttackName": "Attack3",
+              "particleAttackTime": 0.34,
+              "particleAttackEndTime": 0.45,
+              "particleTrailBaseLocal": [
+                0,
+                -0.23,
+                -1.91
+              ],
+              "particleTrailTipLocal": [
+                0,
+                0.23,
+                -1.91
+              ],
+              "particleEffectPath": "resources/particles/AvenueSpearTrail.json"
+            },
+            {
+              "particleTrigger": "WhileEquippedAttackEmit",
+              "particleAttackName": "Attack2",
+              "particleAttackTime": 0.08,
+              "particleAttackEndTime": 0.56,
+              "particleEffectPath": "resources/particles/AvenueSpearVortexLift.json",
+              "particleSpawnOffset": [
+                0,
+                0,
+                0
+              ],
+              "particleAttackAnchor": "SpearVortexFloor"
+            }
+          ],
+          "type": "Particle"
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 1,
+      "locked": false,
+      "modelPath": "PlayerSpearBlock.obj",
+      "name": "PlayerSpear",
+      "parentId": 0,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.9836764931678772,
+          0.010191911831498146,
+          0.05909151956439018,
+          0.16966131329536438
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "translate": [
+          1.649999976158142,
+          1.7000000476837158,
+          -0.8500000238418579
+        ]
+      }
+    },
+    {
+      "active": false,
+      "components": [
+        {
+          "active": true,
+          "debugColor": [
+            1.0,
+            0.20000000298023224,
+            0.10000000149011612,
+            1.0
+          ],
+          "debugDrawMode": "Wireframe",
+          "debugSegments": 16,
+          "debugVisible": true,
+          "enabled": true,
+          "isTrigger": true,
+          "layer": 4294967295,
+          "localId": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0,
+            -2.234999895095825
+          ],
+          "shape": "Box",
+          "sizeMultiplier": [
+            0.14180000126361847,
+            0.23000000417232513,
+            0.5450000166893005
+          ],
+          "sphereRadius": 0.5,
+          "type": "OBBCollider"
+        },
+        {
+          "damage": 24.0,
+          "damageStatId": "hp",
+          "enabled": true,
+          "hitPolicy": "OncePerActivation",
+          "hitStopDuration": 0.03500000014901161,
+          "ignoreSameFaction": true,
+          "knockback": 12.0,
+          "knockbackDirectionMode": "RadialFromAttacker",
+          "knockbackLocalDirection": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "localId": 2,
+          "ownerEntityId": 0,
+          "ownerEntityName": "Player",
+          "poiseDamage": 18.0,
+          "poiseStatId": "poise",
+          "reactionTag": "Light",
+          "targetCooldown": 0.15000000596046448,
+          "type": "HitBox",
+          "verticalKnockback": 0.0
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 2,
+      "locked": false,
+      "modelPath": "",
+      "name": "PlayerSpearHitBox",
+      "parentId": 1,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "active": false,
+      "components": [
+        {
+          "active": true,
+          "debugColor": [
+            1.0,
+            0.20000000298023224,
+            0.10000000149011612,
+            1.0
+          ],
+          "debugDrawMode": "Wireframe",
+          "debugSegments": 16,
+          "debugVisible": true,
+          "enabled": true,
+          "isTrigger": true,
+          "layer": 4294967295,
+          "localId": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "shape": "Sphere",
+          "sizeMultiplier": [
+            0.30000001192092896,
+            0.3799999952316284,
+            1.3200000524520874
+          ],
+          "sphereRadius": 11.100000381469727,
+          "type": "OBBCollider"
+        },
+        {
+          "damage": 6.0,
+          "damageStatId": "hp",
+          "enabled": true,
+          "hitPolicy": "OncePerActivation",
+          "hitStopDuration": 0.009999999776482582,
+          "ignoreSameFaction": true,
+          "knockback": 0.0,
+          "knockbackDirectionMode": "RadialFromAttacker",
+          "knockbackLocalDirection": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "localId": 2,
+          "ownerEntityId": 0,
+          "ownerEntityName": "Player",
+          "poiseDamage": 2.0,
+          "poiseStatId": "poise",
+          "reactionTag": "Light",
+          "targetCooldown": 0.15000000596046448,
+          "type": "HitBox",
+          "verticalKnockback": 0.0
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 3,
+      "locked": false,
+      "modelPath": "",
+      "name": "PlayerSpearAttack2HitBox",
+      "parentId": 1,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "active": false,
+      "components": [
+        {
+          "active": true,
+          "debugColor": [
+            1.0,
+            0.20000000298023224,
+            0.10000000149011612,
+            1.0
+          ],
+          "debugDrawMode": "Wireframe",
+          "debugSegments": 16,
+          "debugVisible": true,
+          "enabled": true,
+          "isTrigger": true,
+          "layer": 4294967295,
+          "localId": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "shape": "Sphere",
+          "sizeMultiplier": [
+            0.30000001192092896,
+            0.3799999952316284,
+            1.3200000524520874
+          ],
+          "sphereRadius": 6.199999809265137,
+          "type": "OBBCollider"
+        },
+        {
+          "damage": 46.0,
+          "damageStatId": "hp",
+          "enabled": true,
+          "hitPolicy": "OncePerActivation",
+          "hitStopDuration": 0.07500000298023224,
+          "ignoreSameFaction": true,
+          "knockback": 20.0,
+          "knockbackDirectionMode": "RadialFromAttacker",
+          "knockbackLocalDirection": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "localId": 2,
+          "ownerEntityId": 0,
+          "ownerEntityName": "Player",
+          "poiseDamage": 58.0,
+          "poiseStatId": "poise",
+          "reactionTag": "Heavy",
+          "targetCooldown": 0.15000000596046448,
+          "type": "HitBox",
+          "verticalKnockback": 0.0
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 4,
+      "locked": false,
+      "modelPath": "",
+      "name": "PlayerSpearImpactHitBox",
+      "parentId": 1,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "active": true,
+      "components": [
+        {
+          "enabled": true,
+          "localId": 1,
+          "particleRules": [
+            {
+              "particleEffectPath": "resources/particles/AvenueGroundWeaponCylinder.json",
+              "particleSpawnOffset": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "particleTrigger": "OnPlayStart"
+            }
+          ],
+          "type": "Particle"
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 5,
+      "locked": false,
+      "modelPath": "",
+      "name": "GroundWeaponMarker",
+      "parentId": 1,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.0,
+          -1.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "translate": [
+          0.0,
+          -0.23000000417232513,
+          -0.8500000238418579
+        ]
+      }
+    }
+  ],
+  "lighting": {
+    "shadowMapSize": 4096
+  },
+  "postProcess": {
+    "baseExposure": 1.0,
+    "bloomBlurIterations": 4,
+    "bloomBlurRadius": 1.0,
+    "bloomDownsampleScale": 2,
+    "bloomEnabled": true,
+    "bloomIntensity": 0.699999988079071,
+    "bloomSoftKnee": 0.5,
+    "bloomThreshold": 1.0,
+    "boxBlurEnabled": false,
+    "boxBlurKernelSize": 3,
+    "boxBlurStrength": 1.0,
+    "chromaticAberrationCenter": [
+      0.5,
+      0.5
+    ],
+    "chromaticAberrationEnabled": false,
+    "chromaticAberrationFalloff": 1.5,
+    "chromaticAberrationIntensity": 0.003000000026077032,
+    "depthOfFieldBlurStrength": 1.0,
+    "depthOfFieldEnabled": false,
+    "depthOfFieldFarStrength": 1.0,
+    "depthOfFieldFocusDistance": 10.0,
+    "depthOfFieldFocusRange": 2.0,
+    "depthOfFieldMaxRadius": 4.0,
+    "depthOfFieldNearStrength": 0.0,
+    "dissolveEdgeColor": [
+      1.0,
+      0.4000000059604645,
+      0.30000001192092896,
+      1.0
+    ],
+    "dissolveEdgeWidth": 0.029999999329447746,
+    "dissolveEnabled": false,
+    "dissolveMaskIndex": 0,
+    "dissolveThreshold": 0.0,
+    "gaussianBlurEnabled": false,
+    "gaussianBlurKernelSize": 3,
+    "gaussianBlurSigma": 1.0,
+    "gaussianBlurStrength": 1.0,
+    "grayscaleEnabled": false,
+    "motionBlurEnabled": false,
+    "motionBlurMaxRadius": 24.0,
+    "motionBlurSamples": 8,
+    "motionBlurStrength": 0.5,
+    "noiseAmount": 0.25,
+    "noiseAnimate": true,
+    "noiseEnabled": false,
+    "noiseScale": 1.0,
+    "noiseSeed": 0.0,
+    "noiseSpeed": 1.0,
+    "outlineColor": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ],
+    "outlineDepthEnabled": true,
+    "outlineDepthWeight": 1.0,
+    "outlineEnabled": false,
+    "outlineLuminanceEnabled": false,
+    "outlineLuminanceWeight": 1.0,
+    "outlineSoftness": 0.05000000074505806,
+    "outlineThickness": 1.0,
+    "outlineThreshold": 0.10000000149011612,
+    "pixelationBlockSize": 4,
+    "pixelationEnabled": false,
+    "radialBlurCenter": [
+      0.5,
+      0.5
+    ],
+    "radialBlurEnabled": false,
+    "radialBlurSamples": 10,
+    "radialBlurWidth": 0.009999999776482582,
+    "toneMapMode": 0,
+    "underwaterDistortion": 0.012000000104308128,
+    "underwaterEnabled": false,
+    "underwaterFogDensity": 0.03500000014901161,
+    "underwaterIntensity": 0.6499999761581421,
+    "underwaterTintColor": [
+      0.019999999552965164,
+      0.44999998807907104,
+      0.6800000071525574,
+      1.0
+    ],
+    "vignetteEnabled": false,
+    "vignetteIntensity": 1.0,
+    "vignettePower": 0.800000011920929,
+    "vignetteScale": 16.0,
+    "waterRefractionEdgeSoftness": 0.07999999821186066,
+    "waterRefractionEnabled": false,
+    "waterRefractionStrength": 0.017999999225139618,
+    "waterRefractionTintColor": [
+      0.019999999552965164,
+      0.550000011920929,
+      0.8199999928474426,
+      1.0
+    ],
+    "waterRefractionTintStrength": 0.11999999731779099
+  },
+  "sceneName": "PlayerSpear",
+  "teams": [],
+  "version": 41
+}

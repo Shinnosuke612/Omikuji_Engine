@@ -1,0 +1,1045 @@
+{
+  "version": 41,
+  "assetId": "56f9bf88-c9af-4de8-aba3-636e5ea2e665",
+  "sceneName": "KonpeitoDrop",
+  "teams": [],
+  "lighting": {
+    "shadowMapSize": 1024
+  },
+  "postProcess": {},
+  "entities": [
+    {
+      "id": 1,
+      "parentId": 0,
+      "name": "KonpeitoDrop",
+      "active": true,
+      "locked": false,
+      "folder": false,
+      "transform": {
+        "translate": [
+          0,
+          0,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "localId": 1,
+          "type": "PrefabAnimator",
+          "enabled": true,
+          "clips": [
+            {
+              "name": "Spawn",
+              "duration": 0.36,
+              "loop": false,
+              "playOnStart": false,
+              "tracks": [
+                {
+                  "targetEntityId": 2,
+                  "targetEntityName": "KonpeitoPink",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        -0.1,
+                        0.3,
+                        0.06
+                      ],
+                      "easingToNext": "EaseOut"
+                    },
+                    {
+                      "time": 0.115,
+                      "value": [
+                        -0.208,
+                        0.73,
+                        0.0884
+                      ],
+                      "easingToNext": "EaseIn"
+                    },
+                    {
+                      "time": 0.3,
+                      "value": [
+                        -0.3,
+                        0.34,
+                        0.11
+                      ]
+                    },
+                    {
+                      "time": 0.36,
+                      "value": [
+                        -0.3,
+                        0.34,
+                        0.11
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 2,
+                  "targetEntityName": "KonpeitoPink",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    },
+                    {
+                      "time": 0.115,
+                      "value": [
+                        0.368,
+                        -0.644,
+                        -0.322
+                      ]
+                    },
+                    {
+                      "time": 0.3,
+                      "value": [
+                        0.16,
+                        -0.28,
+                        -0.14
+                      ]
+                    },
+                    {
+                      "time": 0.36,
+                      "value": [
+                        0.16,
+                        -0.28,
+                        -0.14
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 3,
+                  "targetEntityName": "KonpeitoYellow",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.1,
+                        0.3,
+                        0.13
+                      ],
+                      "easingToNext": "EaseOut"
+                    },
+                    {
+                      "time": 0.13,
+                      "value": [
+                        0.2028,
+                        0.79,
+                        0.1508
+                      ],
+                      "easingToNext": "EaseIn"
+                    },
+                    {
+                      "time": 0.3,
+                      "value": [
+                        0.29,
+                        0.36,
+                        0.16
+                      ]
+                    },
+                    {
+                      "time": 0.36,
+                      "value": [
+                        0.29,
+                        0.36,
+                        0.16
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 3,
+                  "targetEntityName": "KonpeitoYellow",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    },
+                    {
+                      "time": 0.13,
+                      "value": [
+                        -0.299,
+                        0.598,
+                        0.414
+                      ]
+                    },
+                    {
+                      "time": 0.3,
+                      "value": [
+                        -0.13,
+                        0.26,
+                        0.18
+                      ]
+                    },
+                    {
+                      "time": 0.36,
+                      "value": [
+                        -0.13,
+                        0.26,
+                        0.18
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 4,
+                  "targetEntityName": "KonpeitoSky",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.02,
+                        0.3,
+                        -0.13
+                      ],
+                      "easingToNext": "EaseOut"
+                    },
+                    {
+                      "time": 0.105,
+                      "value": [
+                        0.026,
+                        0.68,
+                        -0.2756
+                      ],
+                      "easingToNext": "EaseIn"
+                    },
+                    {
+                      "time": 0.3,
+                      "value": [
+                        0.03,
+                        0.32,
+                        -0.4
+                      ]
+                    },
+                    {
+                      "time": 0.36,
+                      "value": [
+                        0.03,
+                        0.32,
+                        -0.4
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 4,
+                  "targetEntityName": "KonpeitoSky",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    },
+                    {
+                      "time": 0.105,
+                      "value": [
+                        0.184,
+                        0.092,
+                        -0.276
+                      ]
+                    },
+                    {
+                      "time": 0.3,
+                      "value": [
+                        0.08,
+                        0.04,
+                        -0.12
+                      ]
+                    },
+                    {
+                      "time": 0.36,
+                      "value": [
+                        0.08,
+                        0.04,
+                        -0.12
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "Idle",
+              "duration": 1.28,
+              "loop": true,
+              "playOnStart": false,
+              "tracks": [
+                {
+                  "targetEntityId": 2,
+                  "targetEntityName": "KonpeitoPink",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        -0.3,
+                        0.34,
+                        0.11
+                      ]
+                    },
+                    {
+                      "time": 0.32,
+                      "value": [
+                        -0.3,
+                        0.4,
+                        0.11
+                      ]
+                    },
+                    {
+                      "time": 0.64,
+                      "value": [
+                        -0.3,
+                        0.445,
+                        0.11
+                      ]
+                    },
+                    {
+                      "time": 0.96,
+                      "value": [
+                        -0.3,
+                        0.365,
+                        0.11
+                      ]
+                    },
+                    {
+                      "time": 1.28,
+                      "value": [
+                        -0.3,
+                        0.34,
+                        0.11
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 2,
+                  "targetEntityName": "KonpeitoPink",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.16,
+                        -0.28,
+                        -0.14
+                      ]
+                    },
+                    {
+                      "time": 0.64,
+                      "value": [
+                        0.33,
+                        -0.6,
+                        0.04
+                      ]
+                    },
+                    {
+                      "time": 1.28,
+                      "value": [
+                        0.16,
+                        -0.28,
+                        -0.14
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 3,
+                  "targetEntityName": "KonpeitoYellow",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.29,
+                        0.36,
+                        0.16
+                      ]
+                    },
+                    {
+                      "time": 0.32,
+                      "value": [
+                        0.29,
+                        0.45,
+                        0.16
+                      ]
+                    },
+                    {
+                      "time": 0.64,
+                      "value": [
+                        0.29,
+                        0.41,
+                        0.16
+                      ]
+                    },
+                    {
+                      "time": 0.96,
+                      "value": [
+                        0.29,
+                        0.435,
+                        0.16
+                      ]
+                    },
+                    {
+                      "time": 1.28,
+                      "value": [
+                        0.29,
+                        0.36,
+                        0.16
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 3,
+                  "targetEntityName": "KonpeitoYellow",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        -0.13,
+                        0.26,
+                        0.18
+                      ]
+                    },
+                    {
+                      "time": 0.64,
+                      "value": [
+                        0.04,
+                        -0.06,
+                        0.36
+                      ]
+                    },
+                    {
+                      "time": 1.28,
+                      "value": [
+                        -0.13,
+                        0.26,
+                        0.18
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 4,
+                  "targetEntityName": "KonpeitoSky",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.03,
+                        0.32,
+                        -0.4
+                      ]
+                    },
+                    {
+                      "time": 0.32,
+                      "value": [
+                        0.03,
+                        0.355,
+                        -0.4
+                      ]
+                    },
+                    {
+                      "time": 0.64,
+                      "value": [
+                        0.03,
+                        0.41,
+                        -0.4
+                      ]
+                    },
+                    {
+                      "time": 0.96,
+                      "value": [
+                        0.03,
+                        0.385,
+                        -0.4
+                      ]
+                    },
+                    {
+                      "time": 1.28,
+                      "value": [
+                        0.03,
+                        0.32,
+                        -0.4
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 4,
+                  "targetEntityName": "KonpeitoSky",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.08,
+                        0.04,
+                        -0.12
+                      ]
+                    },
+                    {
+                      "time": 0.64,
+                      "value": [
+                        0.25,
+                        -0.28,
+                        0.06
+                      ]
+                    },
+                    {
+                      "time": 1.28,
+                      "value": [
+                        0.08,
+                        0.04,
+                        -0.12
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "Collect",
+              "duration": 0.24,
+              "loop": false,
+              "playOnStart": false,
+              "tracks": [
+                {
+                  "targetEntityId": 2,
+                  "targetEntityName": "KonpeitoPink",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        -0.3,
+                        0.34,
+                        0.11
+                      ]
+                    },
+                    {
+                      "time": 0.08,
+                      "value": [
+                        -0.264,
+                        0.288,
+                        0.0968
+                      ],
+                      "easingToNext": "EaseIn"
+                    },
+                    {
+                      "time": 0.19,
+                      "value": [
+                        -0.057,
+                        0.0612,
+                        0.0209
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 2,
+                  "targetEntityName": "KonpeitoPink",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.16,
+                        -0.28,
+                        -0.14
+                      ]
+                    },
+                    {
+                      "time": 0.16,
+                      "value": [
+                        0.46,
+                        -0.9,
+                        0.13
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 2,
+                  "targetEntityName": "KonpeitoPink",
+                  "property": "LocalScale",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        1,
+                        1,
+                        1
+                      ]
+                    },
+                    {
+                      "time": 0.15,
+                      "value": [
+                        1,
+                        1,
+                        1
+                      ]
+                    },
+                    {
+                      "time": 0.2,
+                      "value": [
+                        0.7,
+                        0.7,
+                        0.7
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0.035,
+                        0.035,
+                        0.035
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 3,
+                  "targetEntityName": "KonpeitoYellow",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.29,
+                        0.36,
+                        0.16
+                      ]
+                    },
+                    {
+                      "time": 0.08,
+                      "value": [
+                        0.2552,
+                        0.302,
+                        0.1408
+                      ],
+                      "easingToNext": "EaseIn"
+                    },
+                    {
+                      "time": 0.19,
+                      "value": [
+                        0.0551,
+                        0.0648,
+                        0.0304
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 3,
+                  "targetEntityName": "KonpeitoYellow",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        -0.13,
+                        0.26,
+                        0.18
+                      ]
+                    },
+                    {
+                      "time": 0.16,
+                      "value": [
+                        0.17,
+                        -0.36,
+                        0.45
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 3,
+                  "targetEntityName": "KonpeitoYellow",
+                  "property": "LocalScale",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        1,
+                        1,
+                        1
+                      ]
+                    },
+                    {
+                      "time": 0.15,
+                      "value": [
+                        1,
+                        1,
+                        1
+                      ]
+                    },
+                    {
+                      "time": 0.2,
+                      "value": [
+                        0.7,
+                        0.7,
+                        0.7
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0.035,
+                        0.035,
+                        0.035
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 4,
+                  "targetEntityName": "KonpeitoSky",
+                  "property": "LocalPosition",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.03,
+                        0.32,
+                        -0.4
+                      ]
+                    },
+                    {
+                      "time": 0.08,
+                      "value": [
+                        0.0264,
+                        0.274,
+                        -0.352
+                      ],
+                      "easingToNext": "EaseIn"
+                    },
+                    {
+                      "time": 0.19,
+                      "value": [
+                        0.0057,
+                        0.0576,
+                        -0.076
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 4,
+                  "targetEntityName": "KonpeitoSky",
+                  "property": "LocalRotation",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        0.08,
+                        0.04,
+                        -0.12
+                      ]
+                    },
+                    {
+                      "time": 0.16,
+                      "value": [
+                        0.38,
+                        -0.58,
+                        0.15
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0,
+                        0,
+                        0
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "targetEntityId": 4,
+                  "targetEntityName": "KonpeitoSky",
+                  "property": "LocalScale",
+                  "easing": "SmoothStep",
+                  "keyframes": [
+                    {
+                      "time": 0,
+                      "value": [
+                        1,
+                        1,
+                        1
+                      ]
+                    },
+                    {
+                      "time": 0.15,
+                      "value": [
+                        1,
+                        1,
+                        1
+                      ]
+                    },
+                    {
+                      "time": 0.2,
+                      "value": [
+                        0.7,
+                        0.7,
+                        0.7
+                      ]
+                    },
+                    {
+                      "time": 0.24,
+                      "value": [
+                        0.035,
+                        0.035,
+                        0.035
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "localId": 2,
+          "type": "MilestoneUpgradePickup",
+          "enabled": true,
+          "pickupRadius": 2.5,
+          "spawnSoundPath": "resources/SE/KonpeitoSpawn.wav",
+          "collectSoundPath": "resources/SE/KonpeitoPickup.wav"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "parentId": 1,
+      "name": "KonpeitoVisuals",
+      "active": true,
+      "locked": false,
+      "folder": false,
+      "transform": {
+        "translate": [
+          0,
+          0,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          2,
+          2,
+          2
+        ]
+      },
+      "components": []
+    },
+    {
+      "id": 2,
+      "parentId": 5,
+      "name": "KonpeitoPink",
+      "active": true,
+      "locked": false,
+      "folder": false,
+      "transform": {
+        "translate": [
+          -0.1,
+          0.3,
+          0.06
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "localId": 1,
+          "type": "MeshRenderer",
+          "enabled": true,
+          "cullMode": "Back",
+          "modelPath": "KonpeitoPink.obj",
+          "environmentReflectionOverride": true,
+          "environmentReflectionIntensity": 0.04,
+          "materialOverrides": []
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "parentId": 5,
+      "name": "KonpeitoYellow",
+      "active": true,
+      "locked": false,
+      "folder": false,
+      "transform": {
+        "translate": [
+          0.1,
+          0.3,
+          0.13
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "localId": 1,
+          "type": "MeshRenderer",
+          "enabled": true,
+          "cullMode": "Back",
+          "modelPath": "KonpeitoYellow.obj",
+          "environmentReflectionOverride": true,
+          "environmentReflectionIntensity": 0.04,
+          "materialOverrides": []
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "parentId": 5,
+      "name": "KonpeitoSky",
+      "active": true,
+      "locked": false,
+      "folder": false,
+      "transform": {
+        "translate": [
+          0.02,
+          0.3,
+          -0.13
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "localId": 1,
+          "type": "MeshRenderer",
+          "enabled": true,
+          "cullMode": "Back",
+          "modelPath": "KonpeitoSky.obj",
+          "environmentReflectionOverride": true,
+          "environmentReflectionIntensity": 0.04,
+          "materialOverrides": []
+        }
+      ]
+    }
+  ]
+}

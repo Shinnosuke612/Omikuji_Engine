@@ -1,5 +1,6 @@
 // 役割: 履歴の原子的な追記、端点保持、CPU容量計数を実装する。
 #include "SceneReplayHistorySystem.h"
+#include "../../../../engine/particle/ParticleManager.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -51,6 +52,16 @@ uint64_t PoseBytes(const Object3d::ReplayPose& p) {
     for (const auto& m : p.materials) n = Add(n, Add(m.textureKey.capacity(), 1));
     return n;
 }
+uint64_t ParticleBytes(const std::shared_ptr<const std::vector<SceneReplayParticleBatch>>& batches) {
+    if (!batches) return 0;
+    uint64_t bytes = Add(sizeof(*batches) + 64, MultiplyBytes(batches->capacity(), sizeof(SceneReplayParticleBatch)));
+    for (const auto& batch : *batches) {
+        bytes = Add(bytes, Add(batch.textureKey.capacity(), 1));
+        bytes = Add(bytes, MultiplyBytes(batch.vertices.capacity(), sizeof(ParticleCommon::VertexData)));
+        bytes = Add(bytes, MultiplyBytes(batch.particles.capacity(), sizeof(SceneReplayParticleValue)));
+    }
+    return bytes;
+}
 }
 
 bool SceneReplayHistorySystem::Start(SceneReplayIdentity identity, float hz, uint64_t mib) {
@@ -79,6 +90,7 @@ uint64_t SceneReplayHistorySystem::CountBytes() const {
         total = Add(total, sizeof(SceneReplayFrame) + 2 * sizeof(void*));
         total = Add(total, MultiplyBytes(f->subjects.capacity(), sizeof(SceneReplaySubject)));
         total = Add(total, MultiplyBytes(f->originSubjects.capacity(), sizeof(SceneReplayOriginSubject)));
+        total = Add(total, ParticleBytes(f->particles));
         for (size_t i = 0; i < f->subjects.size(); ++i) {
             const auto* pose = f->subjects[i].pose.get();
             bool seen = false;
@@ -138,6 +150,7 @@ bool SceneReplayHistorySystem::Commit(SceneReplayFrame frame, bool seal) {
     uint64_t previousId = 0;
     uint64_t actual = Add(sizeof(SceneReplayFrame) + 2 * sizeof(void*), MultiplyBytes(frame.subjects.capacity(), sizeof(SceneReplaySubject)));
     actual = Add(actual, MultiplyBytes(frame.originSubjects.capacity(), sizeof(SceneReplayOriginSubject)));
+    actual = Add(actual, ParticleBytes(frame.particles));
     for (const auto& s : frame.subjects) {
         if (!s.pose || !s.entityId || !s.incarnation || s.entityId == previousId) { Fail("DeathResponse:HistoryPose"); return false; }
         previousId = s.entityId;
@@ -174,6 +187,11 @@ std::pair<const SceneReplayFrame*, const SceneReplayFrame*> SceneReplayHistorySy
 
 const std::list<SceneReplayFrame>* SceneReplayHistorySystem::SealedFrames() const {
     return status_.phase == SceneReplayHistoryPhase::Sealed && !frames_.empty() ? &frames_ : nullptr;
+}
+
+bool SceneReplayHistorySystem::RetainsCapture(uint64_t drawSerial) const noexcept {
+    return drawSerial != 0 && std::any_of(frames_.begin(), frames_.end(),
+        [drawSerial](const auto& frame) { return frame.captureDrawSerial == drawSerial; });
 }
 bool SceneReplayHistorySystem::FitsScratch(uint64_t bytes) const {
     return bytes != overflow && Add(CountBytes(), bytes) <= budget_;
@@ -247,6 +265,7 @@ bool SceneReplayHistorySystem::Evaluate(double seconds, SceneReplayFrame& out) c
             (result.waterTime && !std::isfinite(*result.waterTime))) return false;
         uint64_t actual = Add(sizeof(result), MultiplyBytes(result.subjects.capacity(), sizeof(SceneReplaySubject)));
         actual=Add(actual,MultiplyBytes(result.originSubjects.capacity(),sizeof(SceneReplayOriginSubject)));
+        // 粒子は選択sampleとのshared所有。追加バッファがなく、保持分はCountBytesで計上済み。
         for (const auto& subject : result.subjects) actual=Add(actual, PoseBytes(*subject.pose));
         if (!FitsScratch(Add(actual,scratch))) return false;
         out = std::move(result);

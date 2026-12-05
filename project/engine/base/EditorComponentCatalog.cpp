@@ -28,11 +28,11 @@ namespace {
 		EditorComponentTag::Prefab
 	}};
 
-	constexpr std::array<EditorComponentDefinition, 51> kDefinitions = {{
+	constexpr std::array<EditorComponentDefinition, 58> kDefinitions = {{
 		{
 			"GameFlowDirector", "ゲーム進行", "Game Flow Director",
-			"開始案内、敵出現待ち、カウントダウン、Phaseとクリア時間を設定します。初回戦闘開始をEventへ通知します。",
-			"Configures briefing, enemy preparation, countdown, phases and clear time. Emits the initial battle start event.",
+			"Phase進行または討伐数による強化を設定します。討伐方式では開幕準備後にカウントダウンと開始の合図を出します。「参照・計測・結果」でカウントダウンの文字と演出を指定し、登録したスポーナーの総討伐枠をクリアに必要な討伐数と揃えます。「視野外で分散出現」では地点の初期数を0またはその地点の総討伐枠にします。初期数0の群は戦闘中、各出現点がプレイヤーから指定のXZ距離内かつ主カメラの視野外にあるときに出現します。全体の同時出現上限には準備中の枠も含みます。\n討伐強化は既定で即時三択です。「金平糖を拾得」に切り替える場合はドロップPrefab、強化選択Panel、候補プールを指定し、PlayerのEventTriggerにGameplayのF押下で『金平糖の拾得を要求』だけを登録します。強化に必要な討伐数の間隔で金平糖が落ち、Fで拾うと三択を開きます。設定後に「開始設定を確認」を押してください。",
+			"Configures phased progression or kill milestones. In Kill Milestones, the countdown and start cue follow opening preparation. Assign Countdown Text and Countdown Motion in References, Timer and Result. Set Kills to Clear to the sum of Total Kill Slots on the assigned spawners. In Distributed Offscreen, set each spawner's Initial Count to zero or its full Total Kill Slots. Groups with zero initial enemies appear during combat when all spawn points are within the player's configured XZ distance range and outside the main camera view. The Concurrent Enemy Limit includes reserved slots.\nMilestone upgrades default to Immediate Choices. For Collect Pickup, assign the drop prefab, Upgrade Selection panel, and upgrade pool. On the Player EventTrigger, bind Gameplay / On Key Pressed / F to Request Milestone Upgrade Pickup alone. A pickup drops at each Kills per Upgrade interval and opens the choices when collected with F. Use Check Start Settings after setup.",
 			EditorComponentCategory::EventAndFlow,
 			SceneContext, 43, -1, "",
 			EditorComponentTagBit(EditorComponentTag::Event) | EditorComponentTagBit(EditorComponentTag::Spawn)
@@ -40,24 +40,24 @@ namespace {
 
 		{
 			"UICanvas", "UI画面", "UI Canvas",
-			"制作画面の文字・画像・位置を表示領域いっぱいに拡縮します。",
-			"Stretches the authored text, images and positions to fill the view.",
+			"制作画面の文字・画像・位置を表示領域いっぱいに拡縮します。SceneのInspectorで「UI編集Sceneで開く」を押すと、このUI画面を編集表示できます。",
+			"Stretches the authored text, images and positions to fill the view. Use Open in UI Editing Scene from the Scene Inspector to preview this canvas.",
 			EditorComponentCategory::Rendering,
 			SceneAndPrefabContext, 41, 41, "",
 			EditorComponentTagBit(EditorComponentTag::UI) | EditorComponentTagBit(EditorComponentTag::TwoD)
 		},
 		{
 			"UITransform", "UI配置", "UI Layout",
-			"親の枠を基準に位置・表示枠・基点を編集します。",
-			"Edits position, bounds and pivot relative to the parent UI bounds.",
+			"親の枠を基準に位置・表示枠・基点を編集します。Sceneの画像は「UI編集Sceneで開く」で所属UI画面に移動できます。",
+			"Edits position, bounds and pivot relative to the parent UI bounds. For a scene image, Open in UI Editing Scene takes you to its canvas.",
 			EditorComponentCategory::Rendering,
 			SceneAndPrefabContext, 42, 42, "",
 			EditorComponentTagBit(EditorComponentTag::UI) | EditorComponentTagBit(EditorComponentTag::TwoD)
 		},
 		{
 			"MeshRenderer", "3Dモデル表示", "Mesh Renderer",
-			"3DモデルとMaterialをSceneへ表示します。",
-			"Displays a 3D model and its materials in the scene.",
+			"3Dモデルと材質を表示します。対応する剛体モデルはProjectから破片素材を作成し、元モデルと同じカメラで組み戻しと破壊を試写できます。『飛散初速倍率』は再分割せずに試写・保存でき、1.0が従来値です。別名で保存した素材はこのモデルの『破片素材』で選びます。武器には全モデルを分割した素材を使用します。",
+			"Displays a 3D model and its materials. For a supported rigid model, create a fracture asset from Project and preview reassembly and breakup with the same camera. Preview and save Scatter Speed without splitting again. 1.0 keeps the original speed. Save the asset under a new name and assign it to Fracture Asset on this mesh. Use a whole-model fracture for weapons.",
 			EditorComponentCategory::Rendering,
 			SceneAndPrefabContext, 0, 0, "",
 			EditorComponentTagBit(EditorComponentTag::ThreeD) |
@@ -73,8 +73,8 @@ namespace {
 		},
 		{
 			"SpriteRenderer", "2D画像表示", "Sprite Renderer",
-			"画像を2D空間または画面上へ表示します。",
-			"Displays an image in 2D space or on screen.",
+			"画像を2D空間または画面上へ表示します。UI配置を持つSceneの画像は「UI編集Sceneで開く」で所属UI画面に移動し、選択した画像をWで移動、Rで拡縮できます。",
+			"Displays an image in 2D space or on screen. For a scene image with UI Layout, Open in UI Editing Scene selects it on its canvas. Use W to move and R to scale.",
 			EditorComponentCategory::Rendering,
 			SceneAndPrefabContext, 2, 38, "",
 			EditorComponentTagBit(EditorComponentTag::TwoD) |
@@ -82,8 +82,8 @@ namespace {
 		},
 		{
 			"TextRenderer", "文字表示", "Text Renderer",
-			"日本語を含む文字を画面またはScene内へ表示します。",
-			"Displays text, including Japanese, on screen or in the scene.",
+			"日本語を含む文字を画面またはScene内へ表示します。フォント欄から同梱書体を選ぶか、システム書体名を入力します。TTFをresources/fontに追加してEditorを再起動すると、書体名を選べます。Fira Monoで日本語を含む文字欄はNoto Sans JPで表示します。『輪郭』を有効にして色と幅を文字ごとに設定します。幅は文字画像上のピクセル単位で、小数も指定できます。UI配置の枠は選んだ書体で折返しと収まりを確認してください。",
+			"Displays text, including Japanese, on screen or in the scene. Select a bundled font or enter a system font family. To add a family, place its TTF in resources/font and restart the editor. Text set to Fira Mono that contains Japanese uses Noto Sans JP. Enable Outline and set its color and width per text. Width is in text-image pixels and accepts decimals. Check wrapping and fit in the UI Layout bounds after changing the font.",
 			EditorComponentCategory::Rendering,
 			SceneAndPrefabContext, 3, 39, "",
 			EditorComponentTagBit(EditorComponentTag::TwoD) |
@@ -136,8 +136,8 @@ namespace {
 		},
 		{
 			"ThirdPersonCamera", "三人称カメラ", "Third Person Camera",
-			"対象を追従する三人称Cameraの動作を設定します。",
-			"Configures a third-person camera that follows a target.",
+			"対象を追従する三人称カメラを設定します。「戦闘注視の敵寄り」は攻撃開始時に選ばれた敵への表示上の注視量です。0（既定）はプレイヤー、0.5は中間、1は敵中心です。遮蔽建物の最低表示率は0〜100％（既定50％）です。0％では完全にフェードした棟とその輪郭が消え、100％では建物のフェードと連動する輪郭を無効にします。",
+			"Configures a third-person camera that follows a target. Combat Focus toward Enemy shifts the view toward the enemy selected at attack start. Use 0 (default) for the player, 0.5 for the midpoint, or 1 for the enemy center. Minimum occluding building coverage ranges from 0 to 100% (default 50%). At 0%, fully faded buildings and their outlines disappear. At 100%, building fade and its associated outlines are disabled.",
 			EditorComponentCategory::Camera,
 			SceneContext, 8, -1, "Camera",
 			EditorComponentTagBit(EditorComponentTag::Camera) |
@@ -194,6 +194,34 @@ namespace {
 			EditorComponentTagBit(EditorComponentTag::Player)
 		},
 		{
+			"PickupWeapon", "拾得武器", "Pickup Weapon",
+			"武器別の耐久、HUDアイコンと装備時の姿勢を設定します。",
+			"Sets weapon durability, its HUD icon, and the equipped pose.",
+			EditorComponentCategory::Gameplay, SceneAndPrefabContext, 54, 54, "",
+			EditorComponentTagBit(EditorComponentTag::Combat) | EditorComponentTagBit(EditorComponentTag::Prefab)
+		},
+		{
+			"WeaponPickup", "武器拾得", "Weapon Pickup",
+			"初期武器、装備先、拾得条件、飛来時間、持ち替えスローを設定します。武器が壊れる命中からスローの実秒を数え、その場で次の武器を呼び寄せられます。「入り時間（実秒）」は全体時間に含まれ、0なら即時適用です。スロー中の拾得距離は倍率で調整できます。",
+			"Sets the initial weapon, mount, pickup conditions, flight time and break swap slow motion. The hit that breaks a weapon starts the real-time timer and immediately makes pickup available. Fade-in Time is included in the total duration. Set it to 0 to apply the effect immediately. A separate multiplier adjusts pickup distance during slow motion.",
+			EditorComponentCategory::Gameplay, SceneAndPrefabContext, 55, 55, "PlayerBehavior",
+			EditorComponentTagBit(EditorComponentTag::Player)
+		},
+		{
+			"WeaponSwapPostEffect", "武器持替の画面効果", "Weapon Swap Post Effect",
+			"武器が壊れた瞬間から、武器拾得の持ち替えスロー中だけ主画面の効果を上書きできます。効果ごとに通常値を継承するか選び、上書きの有効を外すとその効果を一時停止できます。キャラクター残像も設定できます。新しい武器の装備または期限で終了します。",
+			"Overrides main-view effects during Weapon Pickup's break swap slow motion. Choose inheritance or an override per effect, and uncheck Enabled in an override to turn that effect off. Character afterimages are optional. Effects last from weapon break until you equip a new weapon or the timer expires.",
+			EditorComponentCategory::Rendering, SceneAndPrefabContext, 57, 57, "WeaponPickup",
+			EditorComponentTagBit(EditorComponentTag::Player)
+		},
+		{
+			"WeaponHud", "武器HUD", "Weapon HUD",
+			"装備の耐久と手ぶら時の拾得案内を既存UIに割り当てます。「選択中のエフェクト」には深度テストが有効で深度書き込みが無効なCPU素材を指定します。正の有限周期のループも使用できます。「素材を編集」でオーラの色・大きさ・動きを調整できます。",
+			"Binds weapon durability and unarmed pickup prompts to existing UI. Selected Weapon Effect uses a CPU asset with depth testing on and depth writes off. Loops may use a positive finite period. Use Edit Effect to adjust the aura's color, size, and motion.",
+			EditorComponentCategory::Rendering, SceneAndPrefabContext, 56, 56, "",
+			EditorComponentTagBit(EditorComponentTag::UI)
+		},
+		{
 			"PlayerMovementBounds", "プレイヤー移動範囲", "Player Movement Bounds",
 			"移動用当たり判定をワールドXZの範囲内に収め、接近時に境界を表示します。",
 			"Contains the movement collider within a world XZ area and reveals the boundary nearby.",
@@ -228,8 +256,8 @@ namespace {
 		},
 		{
 			"Animator", "Animator", "Animator",
-			"Model Animationの再生設定を保持します。",
-			"Stores model animation playback settings.",
+			"モデルの既定クリップと、物理移動に合わせた任意の通常移動を設定します。",
+			"Sets the model's default clip and optional locomotion driven by physical movement.",
 			EditorComponentCategory::Animation,
 			SceneAndPrefabContext, 18, 1, "",
 			EditorComponentTagBit(EditorComponentTag::Animation) |
@@ -265,17 +293,25 @@ namespace {
 		},
 		{
 			"RunUpgrade", "プレイ中の強化定義", "Run Upgrade Definitions",
-			"Playerの強化候補を定義します。フェーズごとの三択から取得し、プレイ終了時に初期化します。",
-			"Defines Player upgrades acquired from phase choices and reset at run end.",
+			"Playerの強化候補を定義します。討伐数やPhase進行による三択から取得し、プレイ終了時に初期化します。飛来攻撃の効果量は、呼び寄せる武器の飛来時の最大倍率です。",
+			"Defines Player upgrades drawn for kill milestones or phases and reset at run end. The Weapon Flight Attack value is the called weapon's maximum scale during flight.",
 			EditorComponentCategory::Gameplay, SceneAndPrefabContext, 49, 49, "",
 			EditorComponentTagBit(EditorComponentTag::Combat) | EditorComponentTagBit(EditorComponentTag::Player)
 		},
 		{
 			"UpgradeSelection", "強化の三択画面", "Upgrade Selection",
-			"対象Player、三つのカード、決定ボタンを接続します。MenuPanelとGamePauseを併用します。",
-			"Connects the Player, three cards and a confirm button using MenuPanel and GamePause.",
+			"対象Player、三つのカード、決定ボタンを接続します。任意の詳細表示スイッチを設定すると、三候補の説明をまとめて表示・非表示にできます。MenuPanelとGamePauseを併用します。",
+			"Connects the Player, three cards, a confirm button and an optional switch to show or hide all three descriptions. Uses MenuPanel and GamePause.",
 			EditorComponentCategory::Gameplay, SceneAndPrefabContext, 50, 50, "",
 			EditorComponentTagBit(EditorComponentTag::UI)
+		},
+		{
+			"Particle", "パーティクル", "Particle",
+			"条件ごとに粒子やレイマーチを再生します。武器ルートでは技の区間とモデル上の位置を指定してCPU粒子を放出できます。武器トレイルの区間・基部・先端は攻撃タイムラインでも編集できます。",
+			"Plays particles or raymarch volumes on selected triggers. Weapon-root rows can emit CPU particles from a model point during a specified attack interval. Edit a weapon trail's interval, base and tip in the attack timeline.",
+			EditorComponentCategory::Rendering,
+			SceneAndPrefabContext, 51, 51, "",
+			EditorComponentTagBit(EditorComponentTag::ThreeD) | EditorComponentTagBit(EditorComponentTag::Combat)
 		},
 		{
 			"Health", "被弾・無敵", "Health",
@@ -328,6 +364,14 @@ namespace {
 			EditorComponentTagBit(EditorComponentTag::UI) | EditorComponentTagBit(EditorComponentTag::Event)
 		},
 		{
+			"GameCameraOptions", "カメラ設定画面", "Camera Options Panel",
+			"設定メニューの6つの操作項目、任意のHP表示項目と状態表示を接続します。感度、反転、HP表示はゲーム内で利用者別に設定します。",
+			"Connects the six camera settings items, an optional HP Display item, and status text. Set sensitivity, inversion and HP display per user in the game.",
+			EditorComponentCategory::EventAndFlow,
+			SceneAndPrefabContext, 58, 58, "MenuPanel",
+			EditorComponentTagBit(EditorComponentTag::UI) | EditorComponentTagBit(EditorComponentTag::Event)
+		},
+		{
 			"GamePause", "ゲーム内ポーズ", "Game Pause",
 			"ゲーム内ポーズ画面とポーズ中のBGM方針を設定します。",
 			"Configures the in-game pause panel and BGM pause policy.",
@@ -337,8 +381,8 @@ namespace {
 		},
 		{
 			"AudioSource", "Audio Source", "Audio Source",
-			"2Dまたは3D Audio ClipのBus、再生開始、Loopを設定します。",
-			"Configures a 2D or 3D audio clip, bus, start playback, and loop.",
+			"2Dまたは3D Audio ClipのBus、再生開始、Loopを設定します。『有効化時に再生』はPlay中に音源が有効になったとき一度再生し、無効化時は既存の停止設定に従います。『ドップラー強度』は非ストリーミングの3D点音源とモノラル変換点音源に適用し、0は基準音程、1は標準の効果です。軌道とカメラを含めた変化はEditor Playで確認します。",
+			"Configures a 2D or 3D audio clip, bus, start playback, and loop. Play on Enable starts playback once when the source becomes active during Play and uses the existing stop setting on disable. Doppler Scale applies to non-streaming 3D point sources and point sources downmixed to mono. 0 keeps the base pitch and 1 uses the standard effect. Check the effect with the actual motion and camera in Editor Play.",
 			EditorComponentCategory::World,
 			SceneAndPrefabContext, 23, 10, "",
 			EditorComponentTagBit(EditorComponentTag::TwoD) |
@@ -438,12 +482,19 @@ namespace {
 		},
 		{
 			"EnemySpawner", "敵の生成", "Enemy Spawner",
-			"Prefabから敵を生成し、最大数と再生成間隔を管理します。",
-			"Spawns enemies from a prefab and controls limits and timing.",
+			"Prefabから敵を生成し、同時上限と再生成間隔を管理します。討伐方式の総討伐枠には初期出現分を含め、総討伐枠の0は未設定です。分散方式で登録する地点は総討伐枠を1〜6体かつ地点の同時上限以下にし、初期数0なら戦闘中、総討伐枠と同じ数なら開幕に出現します。",
+			"Spawns enemies from a prefab and controls the active limit and interval. Total Kill Slots includes opening enemies in kill milestones, and zero slots means unconfigured. In Distributed Offscreen, assign 1–6 slots per spawner within its Max Alive. An Initial Count of zero schedules the group during combat, and a full count places it at the opening.",
 			EditorComponentCategory::Gameplay,
 			SceneContext, 32, -1, "",
 			EditorComponentTagBit(EditorComponentTag::Enemy) |
 			EditorComponentTagBit(EditorComponentTag::Spawn)
+		},
+		{
+			"MilestoneUpgradePickup", "金平糖拾得", "Milestone Upgrade Pickup",
+			"ドロップPrefabのルートに一つ追加します。拾得半径の既定は2.5ワールド単位で、プレイヤーと金平糖の足元から測ります。出現音と拾得音は任意です。三粒の寸法と色はMeshRendererと材質、浮かせる高さは表示子のTransformとPrefabAnimatorで調整します。ルートのPrefabAnimatorには一回再生のSpawnとCollect、ループのIdleを用意します。拾得操作はPlayerのEventTriggerで設定します。",
+			"Add one to the drop prefab root. Pickup Radius defaults to 2.5 world units, measured between the player's feet and the pickup's floor anchor. Spawn and collect sounds are optional. Edit the pieces' size and color with MeshRenderer and materials, and their hover height with visual-child transforms and PrefabAnimator. On the root animator, use one-shot Spawn and Collect clips and a looping Idle. Bind input on the Player EventTrigger.",
+			EditorComponentCategory::Gameplay, PrefabContext, -1, 59, "",
+			EditorComponentTagBit(EditorComponentTag::Prefab) | EditorComponentTagBit(EditorComponentTag::Spawn)
 		},
 		{
 			"Projectile", "飛翔体", "Projectile",
@@ -456,8 +507,8 @@ namespace {
 		},
 		{
 			"AttackSet", "攻撃Set", "Attack Set",
-			"攻撃定義、Hit Window、Effect Eventをまとめて保持します。",
-			"Stores attack definitions, hit windows, and effect events.",
+			"攻撃定義、判定区間、演出、任意の武器専用派生を設定します。プレイヤーエディターの「移動と時間」で剣の空中派生を編集し、技別の「画面揺れ」で発生時刻・強さ・長さを調整します。振り音と任意の命中音は攻撃タイムラインで設定します。",
+			"Sets attacks, hit windows, effects and optional weapon-specific branches. Edit the sword's air branch under Movement and Timing, and use each attack's Screen Shake to set its time, strength and duration. Set swing and optional hit sounds in the attack timeline.",
 			EditorComponentCategory::Animation,
 			PrefabContext, -1, 7, "",
 			EditorComponentTagBit(EditorComponentTag::Combat) |

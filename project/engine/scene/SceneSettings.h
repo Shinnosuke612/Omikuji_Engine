@@ -2,9 +2,22 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "../math/Vector2.h"
+#include "../math/Vector3.h"
 #include "../math/Vector4.h"
+
+// 別の保存済みSceneから表示部分を借りる。描画個体やGPU資源は保存しない。
+struct SceneVisualReference {
+	std::string sourceSceneId;
+	std::vector<uint64_t> rootEntityIds;
+	uint64_t surfaceEntityId = 0;
+	uint64_t shotRootId = 0;
+	// 原本のCube南面上のローカル点。演出の等倍座標系をこの点に置く。
+	Vector3 surfacePoint{0.0f, 0.0f, -1.0f};
+};
 
 // Scene-wide settings that are serialized independently of the entity hierarchy.
 struct SceneLightingSettings {

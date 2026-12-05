@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <utility>
@@ -19,6 +20,8 @@
 #include "../scene/PrefabEditorSession.h"
 #include "../scene/SceneUIEditorView.h"
 #include "../scene/ScenePreparationDiagnostic.h"
+#include "../particle/ParticleEffectEditor.h"
+#include "../3d/ModelFracture.h"
 #include "EditorLocalization.h"
 #include "PlayerCombatEditor.h"
 #include "PlayerCombatPreview.h"
@@ -98,6 +101,14 @@ struct SceneAssetRequest {
 
 struct PrefabPreviewRequest {
 	PlayerCombatPreview::ViewRequest attackView;
+	// Render中だけ借用。現在の編集元で過去の攻撃姿勢を再評価して帯を再構成する。
+	const SceneDocument* weaponTrailSource = nullptr;
+	PlayerCombatEditor::Subject weaponTrailSubject;
+	std::vector<SceneParticleRule> weaponTrailRows;
+	// 攻撃試写だけの比較・素材候補。行の素材パスが一致するときだけ候補を使用する。
+	bool showWeaponTrailVolume = true;
+	std::string weaponTrailDraftPath;
+	std::optional<WeaponTrailEffectDesc> weaponTrailDraft;
 	const SceneDocument* document = nullptr;
 	const SceneDocument* ghostDocument = nullptr;
 	const PrefabAnimationGhost::Frame* animationGhost = nullptr; // 一回のRender中だけ借用。
@@ -246,6 +257,8 @@ struct ProjectLauncherView {
 class ImGuiManager{
 public:
 	static ImGuiManager* GetInstance();
+	// 専用Editorへ渡す現在の表示言語。設定の所有と保存はImGuiManagerに残す。
+	EditorLanguage GetEditorLanguage() const noexcept { return editorLanguage_; }
 	// DirectX初期化前に適用する起動時フルスクリーン設定を読み込む。
 	static bool LoadStartFullscreenSetting();
 
@@ -292,6 +305,8 @@ public:
 	bool TryGetMainDockGameImageEvidence(uint64_t frameSerial, uint64_t expectedSrv,
 		MainDockGameImageEvidence& out) const noexcept;
 	void ClearMainDockGameImageRequirement() noexcept;
+	// Main/分離窓共通。同じFrameにScene画像としてdraw listへ追加したSRVだけを照合する。
+	bool WasSceneImageSubmitted(uint64_t srv) const noexcept { return srv != 0 && submittedSceneImageSrv_ == srv; }
 	void ReportMainDockTransitionIssue(MainDockTransitionIssue, const std::string& supplementaryDetail = {});
 	// Runtimeからの一時表示。Scene/Prefab/Editor設定へ保存しない。
 	void SetPresentedTransitionStatus(const std::string& status, bool active = false, bool requiresMainDock = false) {
@@ -391,18 +406,25 @@ public:
 		const std::string& message
 	);
 	void NotifyEditSceneOpened();
+	void NotifyProgressiveEditOpenFailure() noexcept { progressiveEditOpenFailure_ = true; }
 	void SetModelPreviewTexture(
 		const std::string& modelPath,
 		D3D12_GPU_DESCRIPTOR_HANDLE texture,
 		uint32_t width,
 		uint32_t height
 	);
+	// Gameが描画した専用ターゲットを当該モデルが表示中のフレームだけ借用する。
+	void SetBodyPreviewTexture(const std::string& modelPath, D3D12_GPU_DESCRIPTOR_HANDLE texture);
+	const PlayerCombatEditor::BodyAnimationEditor& GetBodyAnimationEditor() const { return bodyAnimationEditor_; }
 	bool GetModelPreviewRequest(
 		std::string& modelPath,
 		float& yaw,
 		float& pitch,
 		float& zoom
 	) const;
+	// 負の秒は元モデルを表示する。速度の編集では焼き込み形状の所有ポインターは変わらない。
+	std::shared_ptr<const ModelFracture::Asset> GetModelFracturePreview(float& seconds, float& initialSpeedScale) const;
+	void SetModelFracturePreviewFailed(bool failed) { modelFracturePreviewFailed_ = failed; }
 	// Textureと同じRenderのGhost値結果をコピーする。選択時にはSource/Camera/Viewportを再照合する。
 	void SetPrefabPreviewTexture(
 		const std::string& assetPath,
@@ -415,20 +437,17 @@ public:
 		const PrefabAnimationGhost::Result& animationGhost = {}
 	);
 	bool GetPrefabPreviewRequest(PrefabPreviewRequest& request);
+	// 素材の下書きはGameの当該プレビュー描画呼出し中だけ借用する。
+	bool GetParticleEditPreviewRequest(ParticleEditPreviewRequest& request);
+	bool GetExtendedParticleEditPreviewRequest(ExtendedParticleEditPreviewRequest& request);
+	void SetParticleEditPreviewResult(const ParticleEditPreviewResult& result);
+	bool IsParticleEditInputFocused() const { return particleEffectWorkspace_.HasInputFocus(); }
 	// Renderの値応答だけを受け取り、編集元/候補/時刻/Camera serialが一致する時だけ採用。
 	void SetAttackPreviewViewResult(const PlayerCombatPreview::ViewResult& result);
 
 	// Communication with scenes
 	const std::string& GetSelectedProjectFile() const { return selectedProjectFile_; }
 	void ClearSelectedProjectFile() { selectedProjectFile_.clear(); }
-	bool GetRequestLoadParticle(std::string& outPath) {
-		if (requestLoadParticle_) {
-			outPath = particleToLoad_;
-			requestLoadParticle_ = false;
-			return true;
-		}
-		return false;
-	}
 
 private:
 	bool deferredPlatformWindows_ = false, sceneViewRenderable_ = false;
@@ -452,6 +471,7 @@ private:
 	// Editorの対象と時計を置換し、保存Documentと全体表示設定は変更しない。
 	void BindSceneSpatialPreview(uint64_t ownerId, int clipIndex);
 	void DrawSceneSpatialPreviewControls();
+	void DrawSceneVisualReferenceControls();
 	void DrawSceneSpatialPreviewPlayback(const SceneComponent& animator);
 	bool RebuildSceneSpatialPreview();
 	void RefreshSceneSpatialPreviewAfterEdit();
@@ -498,6 +518,7 @@ private:
 	void UpdateSceneSpatialDraftPreview();
 	void CommitSceneSpatialDraft();
 	bool CanSaveSceneSpatialDraft();
+	bool SaveSceneDocument();
 	// 方式変更も正本へ確定するまでcopyだけに適用する。Scene/Prefab共通の候補所有。
 	struct AnimationRotationModeDraft {
 		bool active = false, prefab = false;
@@ -592,22 +613,73 @@ private:
 	// 要求は値で保持し、各Inspectorの構造操作が終わってから既存Undo枠へ適用する。
 	PlayerCombatEditor::DocumentToken MakePlayerCombatToken(const SceneDocument& document, bool prefab) const;
 	void DrawPlayerCombatSection(const SceneDocument& document, uint64_t entityId, bool prefab);
+	void DrawPlayerComboSection(const SceneDocument& document, uint64_t actorId, bool prefab,
+		const PlayerCombatEditor::AttackModel* attack = nullptr, const std::string* fixedState = nullptr);
+	void ApplyPlayerComboRequest();
 	void DrawPlayerCombatFields(const SceneDocument& document, uint64_t entityId,
 		const SceneComponent& component, bool prefab, const std::string* attackName = nullptr);
 	void QueuePlayerCombatRequest(PlayerCombatEditor::Request request, bool prefab);
 	void ApplyPlayerCombatRequests(SceneDocument& document, bool prefab);
 	void DrawPlayerCombatDialogs();
-	void StartPlayerAttackPreview(const SceneDocument& document, const PlayerCombatEditor::Request& request);
+	void StartPlayerAttackPreview(const SceneDocument& document, const PlayerCombatEditor::Request& request,
+		float time = 0, bool inPlayerEditor = false);
+	void OpenPlayerAttackAuthoring(const SceneDocument& document, uint64_t actorId, bool prefab);
+	const SceneDocument* ResolvePlayerEditorSource() const;
+	void DrawPlayerEditorWindow();
+	PlayerCombatEditor::BodyAnimationEditor bodyAnimationEditor_;
+	std::string bodyPreviewModelPath_;
+	D3D12_GPU_DESCRIPTOR_HANDLE bodyPreviewTexture_{};
+	void DrawPlayerEditorAttacks(const SceneDocument& source);
+	bool BeginPlayerWeaponEdits(const SceneDocument& source, uint64_t weapon);
+	bool HasPendingPlayerWeaponSave(const SceneDocument& source) const;
+	void SavePlayerWeaponEdits(bool reflectAll = true);
+	void DrawPlayerWeaponSaveConflict();
+	void DrawAttackBodyClipField(const SceneDocument& source);
+	std::vector<std::string> attackBodyClipChoices_;
+	void RevealAttackAuthoringInspector(bool focus);
+	void DrawAttackMovementFields(const SceneDocument& source);
+	void DrawAttackWeaponPose(const SceneDocument& source);
+	// 空のpropertyは新規クリップ、それ以外は既存クリップの位置／回転キー追加。編集元へUndo一件で反映する。
+	bool CreateWeaponAnimationPart(const PlayerCombatEditor::Request& request, const char* property, const std::string& clipName);
+	PlayerCombatEditor::Request newWeaponClipRequest_;
+	std::string newWeaponClipName_;
+	void DrawAttackPoseTimeline(const SceneDocument& source, float duration);
+	void DrawAttackTrailTimeline(const SceneDocument& source, float duration);
+	void DrawAttackTrailGizmo(float x, float y, float width, float height);
+	bool CommitAttackTrailRule(size_t index, const SceneParticleRule& draft);
+	void DrawAttackPoseGizmo(float x, float y, float width, float height);
+	bool SelectAttackPoseKey(uint64_t weapon, uint64_t animator, const std::string& clip,
+		const char* property, const SceneAnimationKeyframe& key);
+	void CancelAttackPoseGesture();
+	void ApplyAttackAuthoringEdits();
+	bool WriteAttackAuthoringDraft(SceneDocument& target, const PlayerCombatEditor::DocumentToken& original,
+		bool& changed, PlayerCombatEditor::Issue& issue) const;
+	bool AttackAuthoringDraftPending() const;
+	void InvalidateAttackAuthoringSample();
+	void ResetAttackAuthoringDrafts();
+	void FollowAttackAuthoringUndo(const SceneDocument& source, bool prefab);
 	bool RefreshPlayerAttackPreview();
 	void StopPlayerAttackPreview();
-	void DrawPlayerAttackPreview();
+	enum class AttackAudioPreviewCue { Swing, Hit };
+	std::pair<const std::string&, float> GetAttackSwingAudioPreview() const;
+	void PlayAttackAudioPreview(const std::string& path, AttackAudioPreviewCue cue);
+	void StopAttackAudioPreviewPlayback();
+	void ClearAttackAudioPreview();
+	void DrawPlayerAttackPreview(bool detailsBelow = false);
 	void DrawAttackHitBoxEditor();
-	bool DrawAttackHitInspector(bool prefab);
+	bool DrawAttackHitInspector(bool prefab, bool embedded = false);
+	void DrawPlayerAttackWorkspace();
+	void OpenAttackBodyDetails();
 	void SelectAttackHitWindow(size_t index);
+	void DrawPlayerAttackTargets(float x, float y, float width, float height, bool pick);
+	PlayerCombatPreview::ViewResult attackPickResult_;
+	uint64_t attackPickRequestSerial_ = 0;
+	bool scrollToAttackHitRow_ = false;
 	void QueueAttackHitCandidate();
 	void SelectAttackKey(uint64_t id);
 	size_t AttackKeyIndex() const;
 	void DrawAttackTimeline();
+	void ScrubAttackTimelineRow(float left, float width, float duration);
 	void UpdateAttackCamera(float x,float y,float width,float height);
 	void CommitAttackKeyGeometry();
 	bool attackInspector_ = true, attackEditQueued_ = false, attackKeyDragMoved_ = false, attackGizmoWaitRelease_ = false;
@@ -619,12 +691,21 @@ private:
 	uint64_t attackQueuedKey_ = 0;
 	PlayerCombatPreview::ViewState attackView_;
 	PlayerCombatPreview::Fit attackFit_ = PlayerCombatPreview::Fit::All;
-	enum class AttackInput { None, Orbit, Pan, Zoom, Gizmo, Playhead, KeyTime };
+	enum class AttackInput { None, Orbit, Pan, Zoom, Gizmo, Playhead, KeyTime, PoseGizmo, PoseTime, TrailGizmo };
+	struct AttackTrailEdit {
+		PlayerCombatEditor::DocumentToken token;
+		uint64_t selectionSerial = 0;
+		size_t index = 0;
+		bool tip = false;
+	};
+	std::optional<AttackTrailEdit> attackTrailEdit_;
+	bool attackTrailRibbonOnly_ = false;
+	std::optional<SceneParticleRule> attackTrailGesture_;
 	AttackInput attackInput_ = AttackInput::None;
 	int attackCameraButton_ = 1;
 	Vector3 attackPanRight_{},attackPanUp_{};
 	uint32_t attackRenderedWidth_ = 0, attackRenderedHeight_ = 0;
-	float attackPanScale_ = 0, attackTimelineHeight_ = 150, attackTimeStep_ = .01f;
+	float attackPanScale_ = 0, attackTimelineHeight_ = 0, attackTimeStep_ = .01f;
 	float attackImageWidth_ = 0, attackImageHeight_ = 0, attackKeyDragTime_ = 0;
 	float attackKeyDragOrigin_ = 0, attackKeyDragWidth_ = 0;
 	void DrawAttackHitBoxGizmo(float x, float y, float width, float height);
@@ -637,7 +718,9 @@ private:
 	PlayerCombatEditor::HitBoxEditRequest attackHitEdit_, attackHitValid_;
 	PlayerCombatEditor::HitBoxEditModel attackHitModel_;
 	bool attackHitSelected_ = false, attackHitDirty_ = false, attackHitValidInput_ = true;
+	bool attackShowAllHitVolumes_ = false;
 	bool attackHitApply_ = false, attackHitFocus_ = false, attackHitDragging_ = false;
+	static constexpr int kSaveAttackSourceCommand = 4;
 	int attackHitCommand_ = 0, attackHitOperation_ = 0;
 	int attackHitAppliedFrame_ = -1;
 	uint64_t attackHitSerial_ = 0, attackHitSampleSerial_ = 0;
@@ -651,10 +734,66 @@ private:
 	PlayerCombatEditor::DocumentToken attackPreviewToken_, attackPreviewSceneToken_, attackPreviewPrefabToken_;
 	PlayerCombatEditor::Subject attackPreviewSubject_;
 	bool attackPreviewActive_ = false, attackPreviewPlaying_ = false, attackPreviewVisible_ = false;
+	// 攻撃試聴だけのVoiceと素材。Project素材の試聴やゲームのVoiceとは別に片付ける。
+	struct AttackAudioPreviewClip { std::string path; AudioClipPtr clip; };
+	AttackAudioPreviewClip attackSwingPreviewClip_, attackHitPreviewClip_;
+	Audio::PlaybackHandle attackAudioPreviewPlayback_;
+	std::optional<float> attackAudioLastPlaybackTime_;
 	bool attackPreviewHadPrefab_ = false, attackPreviewPreviousWindow_ = false;
+	enum class AttackAuthoringPage { Movement, WeaponPose, HitVolume, Body };
+	AttackAuthoringPage attackAuthoringPage_ = AttackAuthoringPage::Movement;
+	PlayerCombatEditor::Request attackMovementDraft_;
+	bool shiftHitTimesWithWindup_ = false;
+	// タブの対象は未選択の攻撃プレビューから独立し、文書差し替え時にIDを使い回さない。
+	struct PlayerEditorTarget {
+		PlayerCombatEditor::DocumentToken token;
+		uint64_t actor = 0, behavior = 0;
+		std::string name;
+	} playerEditor_;
+	uint64_t playerEditorWeapon_ = 0;
+	// 保存失敗時もSceneの候補と文書版を保持し、原本へ二度書き込まない。
+	struct PlayerWeaponSave {
+		std::unique_ptr<SceneDocument> before;
+		PlayerCombatEditor::DocumentToken token;
+		uint64_t weapon = 0;
+		std::string assetId, prefabPath;
+		PrefabDiskToken prefabDisk, sceneDisk;
+		bool sceneOnly = false;
+		std::unique_ptr<SceneDocument> prefabBefore, diskSceneBefore, retryIntent;
+		std::unique_ptr<SceneDocument> lastSourceIntent, lastSourceDisk;
+		std::unordered_map<std::string, bool> choices;
+		SceneDocument::WeaponEditConflict conflict;
+		bool conflictReflectAll = false;
+		bool sceneNeedsRebase = false;
+	} playerWeaponSave_;
+	int playerEditorFocusFrames_ = 0;
+	// 編集対象・下書きは既存の攻撃Sessionに置き、画面の切替では作り直さない。
+	bool playerEditorExpanded_ = true;
+	bool playerSpecialized_ = false;
+	// 全体時は直接選択で詳細だけを切り替える。
+	bool playerAllTargets_ = true;
+	bool playerSolo_ = false;
+	bool playerCompactDetails_ = false;
+	bool attackPreviewInPlayerEditor_ = false;
+	bool playerEditorPreviewVisible_ = false;
+	uint32_t attackPreviewWidth_ = 768, attackPreviewHeight_ = 432;
+	// キー番地と候補は原本のrevisionにだけ有効。原本や表示コピーへの参照を保持しない。
+	struct AttackPoseDraft {
+		PlayerCombatEditor::DocumentToken token;
+		uint64_t weapon = 0, animator = 0;
+		std::string clip, property;
+		float sourceTime = 0, time = 0;
+		Vector3 value{};
+		bool dirty = false;
+	} attackPoseDraft_, attackPoseGestureStart_;
+	float attackPoseDragTime_ = 0;
+	Matrix4x4 attackPoseParentInverse_{};
+	bool attackAuthoringApply_ = false;
+	std::string attackAuthoringIssue_;
 	float attackPreviewTime_ = 0;
 	float attackPreviewSampleTime_ = 0;
 	uint64_t attackPreviewSelectionSerial_ = 0, attackPreviewDisplaySerial_ = 0;
+	uint64_t attackBodyPreparedSerial_ = 0;
 	std::string attackPreviewKey_;
 	PlayerCombatPreview::Issue attackPreviewIssue_;
 	bool attackPreviewWarningRequested_ = false;
@@ -671,6 +810,8 @@ private:
 		uint64_t returnSerial = 0;
 	};
 	PlayerCombatContext playerCombatContexts_[2];
+	std::unordered_map<ImGuiID, PlayerCombatEditor::ComboEditorSelection> playerComboSelections_;
+	PlayerCombatEditor::Request playerComboRequest_;
 	uint64_t playerCombatSerial_ = 0, playerCombatWarningSerial_ = 0;
 	bool playerCombatWarningRequested_ = false, playerCombatReferenceRequested_ = false;
 	PlayerCombatEditor::Issue playerCombatIssue_;
@@ -853,6 +994,15 @@ private:
 		std::string& selectedType
 	);
 	void DrawProjectWindow();
+	void OpenModelFractureEditor(const std::string& modelPath = {});
+	void OpenSavedModelFracture(const std::string& assetPath);
+	void DrawModelFractureEditor();
+	void SetModelFractureSource(const std::string& modelPath);
+	bool HasUnsavedModelFractureDraft() const noexcept;
+	bool DrawModelFractureAssignment(const SceneDocument&, const SceneEntity&, SceneComponent& meshRenderer);
+	bool DrawModelFractureAssignment(SceneComponent& meshRenderer);
+	void OpenParticleAsset(const std::string& path, bool fromPrefab);
+	void OpenProjectParticleAsset(const std::string& path);
 	void DrawConsoleWindow();
 	void DrawLoadedScenesWindow();
 	void DrawPrefabWindow();
@@ -889,6 +1039,11 @@ private:
 		int originHistoryIndex=-1;
 		uint64_t animationOwner=0;
 		int clip=0; float time=0;
+		// 負値は既存の個別編集からの往復。統合画面からだけ攻撃秒を復帰する。
+		float resumeAttackTime=-1;
+		bool returnToPlayerEditor=false;
+		AttackAuthoringPage attackPage=AttackAuthoringPage::Movement;
+		bool attackAllTargets = true;
 		size_t appliedCount=0, keptCount=0, protectedCount=0;
 	};
 	WeaponRoundTrip weaponRoundTrip_;
@@ -1047,6 +1202,7 @@ private:
 	const std::vector<std::string>& GetCachedModelAssetPaths();
 	const std::vector<std::string>& GetCachedTextureAssetPaths();
 	bool DrawAudioClipAssetField(const char* label, std::string& audioClipPath);
+	bool DrawAnimatorClipField(const SceneEntity& entity, SceneComponent& animator);
 	void RefreshAssetPathCache();
 	void InvalidateProjectCache();
 
@@ -1080,6 +1236,8 @@ private:
 		CascadiaMonoWithJapanese
 	};
 	void DrawSettingsMenu();
+	void DrawAuthoringEditorMenu();
+	void RevealAuthoringComponent(uint64_t entityId, bool prefab, const char* type);
 	void DrawSceneMenu();
 	void DrawSceneSwitchConfirmation();
 	void DrawSceneAssetDialogs();
@@ -1107,6 +1265,7 @@ private:
 	uint32_t sceneViewHeight_ = 1;
 	bool sceneViewFixedAspect_ = true; // Editor設定だけに保存する16:9表示。
 	bool sceneViewHasImage_ = false; // 初期の仮矩形でcursor captureを開始しない。
+	uint64_t submittedSceneImageSrv_ = 0;
 	MainDockGameViewState mainDockGameViewState_ = MainDockGameViewState::Unavailable;
 	MainDockGameImageEvidence mainDockEvidence_;
 	std::string mainDockTransitionIssueText_;
@@ -1169,6 +1328,14 @@ private:
 	double hierarchyAutoOpenStartTime_ = 0.0;
 	char hierarchySearchBuffer_[128] = {};
 	bool revealInspectorRequested_ = false;
+	// メニューで選んだComponentへ同じフレームのInspector描画で移動する。
+	struct AuthoringInspectorReveal {
+		uint64_t entityId = 0;
+		bool prefab = false;
+		std::string component;
+	} authoringInspectorReveal_;
+	bool authoringParticleCreateRequested_ = false;
+	bool authoringPreferPrefab_ = false;
 	EditorSession* editorSession_ = nullptr;
 	PrefabEditorSession* prefabEditorSession_ = nullptr;
 	uint64_t prefabSelectedEntityId_ = 0;
@@ -1195,6 +1362,7 @@ private:
 	std::string prefabNavigationStatus_;
 	SceneCatalog* sceneCatalog_ = nullptr;
 	SceneManager* sceneManager_ = nullptr;
+	bool progressiveEditOpenFailure_ = false;
 	const SceneTemplateRegistry* sceneTemplateRegistry_ = nullptr;
 	std::string requestedSceneId_;
 	std::string pendingSceneId_;
@@ -1273,6 +1441,11 @@ private:
 	std::unordered_set<std::string> projectPreviewLoadAttempted_;
 	bool assetPathCacheDirty_ = true;
 	std::vector<std::string> cachedModelAssetPaths_;
+	std::vector<std::string> cachedAnimatorJsonPaths_;
+	// モーダルを開いた時と明示操作時だけ検証する。空の行名は無効な登録番号を保持する。
+	std::vector<std::string> animatorClipRowNames_;
+	std::string animatorClipInput_, animatorClipWarning_, animatorClipDiagnostic_;
+	bool animatorShowAllJson_ = false;
 	std::vector<std::string> cachedTextureAssetPaths_;
 	std::vector<std::string> cachedAudioAssetPaths_;
 	char audioAssetSearchBuffer_[256] = {};
@@ -1298,6 +1471,31 @@ private:
 	float modelPreviewYaw_ = 0.65f;
 	float modelPreviewPitch_ = 0.25f;
 	float modelPreviewZoom_ = 1.0f;
+	bool modelFractureEditorOpen_ = false;
+	bool modelFractureEditorVisible_ = false;
+	std::string modelFractureSourcePath_;
+	std::string modelFractureSaveName_;
+	std::string modelFractureSavedPath_;
+	std::string modelFractureStatus_;
+	std::string modelFractureDiagnostic_;
+	std::string modelFractureLoadPath_;
+	bool modelFractureDiscardRequested_ = false;
+	bool modelFractureCloseAfterDiscard_ = false;
+	std::string modelFracturePendingSource_;
+	std::string modelFracturePendingAsset_;
+	std::shared_ptr<const Model::PreparedModelData> modelFractureSource_;
+	std::shared_ptr<const ModelFracture::Asset> modelFractureDraft_, modelFractureUndo_, modelFractureSaved_;
+	float modelFractureInitialSpeedScale_ = 1.0f;
+	float modelFractureSavedSpeedScale_ = 1.0f;
+	std::optional<float> modelFractureSpeedUndo_;
+	ModelFracture::Recipe modelFractureRecipe_;
+	bool modelFractureResultVisible_ = true;
+	bool modelFracturePreviewFailed_ = false;
+	float modelFractureSpread_ = 0.0f;
+	float modelFracturePreviewSeconds_ = -1.0f;
+	float modelFractureYaw_ = 0.65f;
+	float modelFracturePitch_ = 0.25f;
+	float modelFractureZoom_ = 1.0f;
 	std::string prefabPreviewRenderedPath_;
 	uint64_t prefabPreviewRenderedRevision_ = 0;
 	D3D12_GPU_DESCRIPTOR_HANDLE prefabPreviewTexture_{};
@@ -1374,6 +1572,5 @@ private:
 	ImVector<ImWchar> editorGlyphRanges_;
 
 	// Particle loading request
-	bool requestLoadParticle_ = false;
-	std::string particleToLoad_ = "";
+	ParticleEffectWorkspace particleEffectWorkspace_;
 };

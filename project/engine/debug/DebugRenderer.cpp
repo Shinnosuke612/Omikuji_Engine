@@ -39,6 +39,20 @@ DebugRenderer* DebugRenderer::GetInstance() {
 	return &instance;
 }
 
+std::unique_ptr<DebugRenderer> DebugRenderer::CreatePreviewRenderer(uint32_t maxVertexCount) const {
+	if (!isInitialized_ || maxVertexCount < 2) return {};
+	auto preview = std::unique_ptr<DebugRenderer>(new DebugRenderer());
+	preview->dxCommon_ = dxCommon_;
+	preview->rootSignature_ = rootSignature_;
+	preview->pipelineState_ = pipelineState_;
+	preview->depthTestedPipelineState_ = depthTestedPipelineState_;
+	preview->solidPipelineState_ = solidPipelineState_;
+	preview->maxVertexCount_ = maxVertexCount;
+	preview->CreateResources();
+	preview->isInitialized_ = true;
+	return preview;
+}
+
 void DebugRenderer::Initialize(
 	DirectXCommon* dxCommon,
 	uint32_t maxVertexCount

@@ -3,6 +3,7 @@
 
 #include "../../../../engine/base/ImGuiManager.h"
 #include "../../../../engine/io/Input.h"
+#include "../../../../engine/particle/ParticleEffectResource.h"
 #include "../../../../engine/particle/ParticleEmitter.h"
 #include "../../../../engine/particle/ParticleManager.h"
 
@@ -23,16 +24,12 @@ void SceneParticleSystem::Initialize(Camera* camera) {
 	particleManager->SetCamera(camera);
 	particleManager->SetGpuParticleEnabled(true);
 
-	if (ParticleEffectResource::Load(kPrimaryEffectPath, primaryEffect_)) {
-		primaryEmitter_ = ParticleEffectResource::CreateEmitter(primaryEffect_);
-		editingEffect_ = primaryEffect_;
-		particleEffectEditor_.Initialize(editingEffect_, kPrimaryEffectPath);
-		editorPreviewEmitter_ =
-			ParticleEffectResource::CreateEmitter(editingEffect_);
+	ParticleEffectDesc effect;
+	if (ParticleEffectResource::Load(kPrimaryEffectPath, effect)) {
+		primaryEmitter_ = ParticleEffectResource::CreateEmitter(effect);
 	}
-	if (ParticleEffectResource::Load(kSecondaryEffectPath, secondaryEffect_)) {
-		secondaryEmitter_ =
-			ParticleEffectResource::CreateEmitter(secondaryEffect_);
+	if (ParticleEffectResource::Load(kSecondaryEffectPath, effect)) {
+		secondaryEmitter_ = ParticleEffectResource::CreateEmitter(effect);
 	}
 }
 
@@ -40,75 +37,37 @@ void SceneParticleSystem::Update(
 	const std::string& sceneId,
 	bool editing
 ) {
-	// Editor PreviewとRuntime Emitterを同じManager更新へ集約し、生成順を揃える。
-	std::string particlePath;
-	ImGuiManager* imguiManager = ImGuiManager::GetInstance();
-	if (imguiManager && imguiManager->GetRequestLoadParticle(particlePath)) {
-		ParticleEffectDesc loadedEffect{};
-		if (ParticleEffectResource::Load(particlePath, loadedEffect)) {
-			editingEffect_ = loadedEffect;
-			particleEffectEditor_.Initialize(editingEffect_, particlePath);
-			delete editorPreviewEmitter_;
-			editorPreviewEmitter_ =
-				ParticleEffectResource::CreateEmitter(editingEffect_);
-		}
-	}
-
 	Input* input = Input::GetInstance();
-	if (editing && input && input->TriggerKey(DIK_SPACE)) {
+	const auto* imgui = ImGuiManager::GetInstance();
+	// 専用タブで入力している間は、旧Scene側の素材切替を発火させない。
+	if (editing && (!imgui || !imgui->IsParticleEditInputFocused()) && input && input->TriggerKey(DIK_SPACE)) {
 		ParticleManager::GetInstance()->CycleSceneParticleAssets(sceneId);
 	}
-	if (editorPreviewEmitter_) {
-		editorPreviewEmitter_->Update();
-	}
+	auto* particles = ParticleManager::GetInstance();
+	constexpr float kNormalParticleStep = 1.0f / 60.0f;
+	const float step = editing ? kNormalParticleStep : particles->GetGameplayParticleStep(kNormalParticleStep);
 	if (primaryEmitter_) {
-		primaryEmitter_->Update();
+		primaryEmitter_->Update(step);
 	}
 	if (secondaryEmitter_) {
-		secondaryEmitter_->Update();
+		secondaryEmitter_->Update(step);
 	}
-	ParticleManager::GetInstance()->UpdateSceneParticles(sceneId);
+	particles->UpdateSceneParticles(sceneId);
 }
 
 void SceneParticleSystem::DrawEditor(const std::string& sceneId) {
 #if defined(_DEBUG) || defined(DEVELOPMENT)
-	particleEffectEditor_.DrawImGui(
-		editingEffect_,
-		editorPreviewEmitter_,
-		"Particle Effect Editor"
-	);
+	// 素材の下書きと専用PreviewはEditorの画面側で管理する。
 	ParticleManager::GetInstance()->DrawSceneParticleImGui(
 		sceneId,
 		"Scene Particles"
 	);
-
-	if (editingEffect_.name == primaryEffect_.name && primaryEmitter_) {
-		primaryEffect_ = editingEffect_;
-		if (ParticleEffectResource::PrepareParticleGroup(primaryEffect_, false)) {
-			ParticleEffectResource::ApplyToEmitter(
-				*primaryEmitter_,
-				primaryEffect_
-			);
-		}
-	} else if (
-		editingEffect_.name == secondaryEffect_.name && secondaryEmitter_
-	) {
-		secondaryEffect_ = editingEffect_;
-		if (ParticleEffectResource::PrepareParticleGroup(secondaryEffect_, false)) {
-			ParticleEffectResource::ApplyToEmitter(
-				*secondaryEmitter_,
-				secondaryEffect_
-			);
-		}
-	}
 #else
 	(void)sceneId;
 #endif
 }
 
 void SceneParticleSystem::Finalize() {
-	delete editorPreviewEmitter_;
-	editorPreviewEmitter_ = nullptr;
 	delete primaryEmitter_;
 	primaryEmitter_ = nullptr;
 	delete secondaryEmitter_;

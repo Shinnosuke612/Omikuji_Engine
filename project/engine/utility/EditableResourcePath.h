@@ -1,4 +1,4 @@
-// 役割: エディタで編集可能なリソースパスの候補を定義する。
+// 役割: 起動時に選んだ素材ルートを、実行時の読込とEditorの保存で共有する。
 #pragma once
 
 #include <Windows.h>
@@ -11,6 +11,22 @@
 #include <utility>
 
 namespace EditableResourcePath {
+
+inline const std::filesystem::path& ExecutableDirectory() {
+	static const auto executableDirectory = [] {
+		std::wstring buffer(MAX_PATH, L'\0');
+		for (;;) {
+			const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+			if (!length) throw std::system_error(GetLastError(), std::system_category(), "GetModuleFileNameW");
+			if (length < buffer.size()) {
+				buffer.resize(length);
+				return std::filesystem::path(buffer).parent_path();
+			}
+			buffer.resize(buffer.size() * 2);
+		}
+	}();
+	return executableDirectory;
+}
 
 inline bool IsProjectRoot(const std::filesystem::path& path) {
 	// 判定対象はSource root（project）。descriptorはその親のGame rootに置く。
@@ -55,44 +71,73 @@ inline std::filesystem::path FindProjectRoot() {
 		return root;
 	}
 
-	wchar_t modulePath[MAX_PATH]{};
-	if (GetModuleFileNameW(nullptr, modulePath, MAX_PATH) != 0) {
-		return FindProjectRootFrom(std::filesystem::path(modulePath).parent_path());
-	}
-	return {};
+	return FindProjectRootFrom(ExecutableDirectory());
+}
+
+namespace Detail {
+	inline std::filesystem::path projectResourceBase;
+}
+
+// WinMainから初期化前に一度だけ呼ぶ。制作元が見つからなければ失敗を返す。
+inline bool UseProjectResources() {
+	Detail::projectResourceBase = FindProjectRoot();
+	return !Detail::projectResourceBase.empty();
+}
+
+inline bool UsesProjectResources() {
+	return !Detail::projectResourceBase.empty();
+}
+
+inline const std::filesystem::path& ResourceBase() {
+	// 通常起動は作業ディレクトリや制作元を探索せず、ビルド時点の素材を使う。
+	return UsesProjectResources() ? Detail::projectResourceBase : ExecutableDirectory();
 }
 
 inline std::filesystem::path Resolve(const std::filesystem::path& requestedPath) {
+	const auto& root = ResourceBase();
 	if (requestedPath.is_absolute()) {
-		const std::filesystem::path root = FindProjectRoot();
-		if (!root.empty()) {
-			std::filesystem::path resourceRelativePath;
-			bool foundResources = false;
-			for (const std::filesystem::path& component : requestedPath) {
-				if (!foundResources && component == "resources") {
-					foundResources = true;
-				}
-				if (foundResources) {
-					resourceRelativePath /= component;
-				}
-			}
-			if (foundResources) {
-				return (root / resourceRelativePath).lexically_normal();
+		const auto normalized = requestedPath.lexically_normal();
+		const auto relative = normalized.lexically_relative(root);
+		if (!relative.empty() && *relative.begin() != L"..") {
+			return normalized;
+		}
+		// 旧データに保存された絶対素材パスも、現在の素材ルートへ付け替える。
+		std::filesystem::path resourceRelativePath;
+		for (const auto& component : normalized.relative_path()) {
+			if (!resourceRelativePath.empty() ||
+				CompareStringOrdinal(component.c_str(), -1, L"resources", -1, TRUE) == CSTR_EQUAL) {
+				resourceRelativePath /= component;
 			}
 		}
-		return requestedPath.lexically_normal();
+		if (!resourceRelativePath.empty()) {
+			return root / resourceRelativePath;
+		}
+		return normalized;
 	}
-
-	const std::filesystem::path root = FindProjectRoot();
-	if (!root.empty()) {
-		return (root / requestedPath).lexically_normal();
-	}
-
-	std::error_code error;
-	return std::filesystem::absolute(requestedPath, error).lexically_normal();
+	return (root / requestedPath).lexically_normal();
 }
 
-// resources配下の論理パスを、開発中はプロジェクト側、配布時は実行側へ解決する。
+// 保存先は制作元。ビルド済み素材の絶対パスも同じ相対位置へ移し、
+// 制作元のない配布環境やルート外の宛先では空を返す。
+inline std::filesystem::path ResolveForSave(const std::filesystem::path& requestedPath) {
+	const auto source = UsesProjectResources() ? ResourceBase() : FindProjectRootFrom(ExecutableDirectory());
+	if (source.empty() || requestedPath.empty()) return {};
+	auto logical = requestedPath.lexically_normal();
+	if (logical.is_absolute()) {
+		const auto fromSource = logical.lexically_relative(source);
+		if (!fromSource.empty() && *fromSource.begin() != L"..") {
+			logical = fromSource;
+		} else {
+			logical = logical.lexically_relative(ResourceBase());
+		}
+	}
+	if (logical.empty() || logical.has_root_path()) return {};
+	if (*logical.begin() != L"resources" &&
+		!(UsesProjectResources() && logical == L"editor_settings.json")) return {};
+	return source / logical;
+}
+
+// resources接頭辞の有無を受け付け、選択中の素材ルートへ解決する。
 inline std::filesystem::path ResolveResource(
 	const std::filesystem::path& requestedPath
 ) {
@@ -104,7 +149,7 @@ inline std::filesystem::path ResolveResource(
 	auto component = normalized.begin();
 	if (
 		component != normalized.end() &&
-		(*component).generic_string() == "resources"
+		CompareStringOrdinal(component->c_str(), -1, L"resources", -1, TRUE) == CSTR_EQUAL
 	) {
 		return Resolve(normalized);
 	}
@@ -140,12 +185,8 @@ inline std::filesystem::path ToWorkingDirectoryRelative(
 }
 
 inline std::filesystem::path ToProjectRelative(const std::filesystem::path& path) {
-	const std::filesystem::path root = FindProjectRoot();
-	if (root.empty()) {
-		return path.lexically_normal();
-	}
 	std::error_code error;
-	const std::filesystem::path relative = std::filesystem::relative(path, root, error);
+	const std::filesystem::path relative = std::filesystem::relative(path, ResourceBase(), error);
 	return error ? path.lexically_normal() : relative.lexically_normal();
 }
 
@@ -190,11 +231,11 @@ inline bool WriteTextAtomically(
 	const std::filesystem::path& requestedPath,
 	const std::string& text
 ) {
-	if (text.empty()) {
+	const auto targetPath = ResolveForSave(requestedPath);
+	if (targetPath.empty() || text.empty()) {
 		return false;
 	}
 
-	const std::filesystem::path targetPath = Resolve(requestedPath);
 	const std::filesystem::path parentPath = targetPath.parent_path();
 	std::error_code error;
 	if (!parentPath.empty()) {

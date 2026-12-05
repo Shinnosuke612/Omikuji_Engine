@@ -5,19 +5,19 @@
       "path": "intermediate/project-files/WeaponHunter.Common.props"
     },
     {
-      "contentHash": "6E5A3F58EE1C6805",
+      "contentHash": "742DE80CC1B3FC5F",
       "path": "intermediate/project-files/WeaponHunter.Engine.vcxproj"
     },
     {
-      "contentHash": "09192CCDCB19C365",
+      "contentHash": "2749505AC6344571",
       "path": "intermediate/project-files/WeaponHunter.Engine.vcxproj.filters"
     },
     {
-      "contentHash": "2CF3FA3EDA579D71",
+      "contentHash": "C6D675E416BA891D",
       "path": "intermediate/project-files/WeaponHunter.Game.vcxproj"
     },
     {
-      "contentHash": "8E2DA743E78B9A69",
+      "contentHash": "B1F8C2795337FE8E",
       "path": "intermediate/project-files/WeaponHunter.Game.vcxproj.filters"
     },
     {
@@ -25,7 +25,7 @@
       "path": "intermediate/project-files/WeaponHunter.sln"
     },
     {
-      "contentHash": "5B11A4859E7CCEA0",
+      "contentHash": "BBEF3FB8951CDA7C",
       "path": "intermediate/project-files/WeaponHunter.vcxproj"
     },
     {
@@ -33,6 +33,6 @@
       "path": "intermediate/project-files/WeaponHunter.vcxproj.filters"
     }
   ],
-  "inputIdentity": "CAE2DBA617F597A7",
+  "inputIdentity": "65CA083E32925A0E",
   "schemaVersion": 1
 }

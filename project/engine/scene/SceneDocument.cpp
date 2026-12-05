@@ -1,12 +1,14 @@
 // 役割: SceneDocumentのJSON入出力、Hierarchy操作、Component検証を実装する。
 #include "SceneDocument.h"
 #include "SceneDocumentRead.h"
+#include "SceneAttackHitGeometryEvaluator.h"
 #include "SceneEnemyChargeEvaluator.h"
 #include "PrefabAssetRegistry.h"
 #include "SceneDocumentMigrator.h"
 #include "SceneEntityQuery.h"
 #include "SceneTransformResolver.h"
 #include "SceneValidator.h"
+#include "../3d/Model.h"
 #include "../math/Matrix4x4.h"
 #include "../utility/EditableResourcePath.h"
 #include "../utility/StringUtility.h"
@@ -20,15 +22,367 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <set>
 #include <system_error>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
 #include <Windows.h>
 
 #include "../../externals/nlohmann/json.hpp"
+
+bool SceneSpearComboSettings::IsValid() const {
+	const auto nonnegative = [](float value) { return std::isfinite(value) && value >= 0.0f; };
+	if (!nonnegative(throwReleaseSeconds) || !nonnegative(suctionMaxHeightDifference)) return false;
+	for (const float value : {throwDistance, throwSpeed, suctionRadius, suctionSpeed,
+		riseHeight, riseSpeed, fallSpeed, floorProbeDistance}) {
+		if (!nonnegative(value) || (enabled && value == 0.0f)) return false;
+	}
+	return true;
+}
+
+namespace {
+	using WeaponSwapGroup = SceneWeaponSwapEffectGroup;
+	constexpr float kFloatMax = (std::numeric_limits<float>::max)();
+	constexpr const char* kWeaponSwapGroupKeys[] = {
+		"bloom", "grayscale", "vignette", "boxBlur", "gaussianBlur", "depthOfField", "motionBlur",
+		"radialBlur", "noise", "dissolve", "outline", "underwater", "waterRefraction", "pixelation", "chromaticAberration"
+	};
+	static_assert(std::size(kWeaponSwapGroupKeys) == static_cast<size_t>(WeaponSwapGroup::Count));
+
+	// 群内の保存・検証・適用で同じメンバーを使う。通常Profileの読込は従来のまま。
+	template<class Visitor>
+	void VisitWeaponSwapEffectFields(WeaponSwapGroup group, Visitor field) {
+		using Settings = ScenePostProcessSettings;
+		switch (group) {
+		case WeaponSwapGroup::Bloom:
+			field("enabled", &Settings::bloomEnabled);
+			field("baseExposure", &Settings::baseExposure, .01f, kFloatMax);
+			field("toneMapMode", &Settings::toneMapMode, 0, 1);
+			field("threshold", &Settings::bloomThreshold, 0.f, kFloatMax);
+			field("softKnee", &Settings::bloomSoftKnee, 0.f, 1.f);
+			field("intensity", &Settings::bloomIntensity, 0.f, kFloatMax);
+			field("blurIterations", &Settings::bloomBlurIterations, 0, 12);
+			field("downsampleScale", &Settings::bloomDownsampleScale, 1, 8);
+			field("blurRadius", &Settings::bloomBlurRadius, 0.f, kFloatMax);
+			break;
+		case WeaponSwapGroup::Grayscale:
+			field("enabled", &Settings::grayscaleEnabled);
+			break;
+		case WeaponSwapGroup::Vignette:
+			field("enabled", &Settings::vignetteEnabled);
+			field("scale", &Settings::vignetteScale, 0.f, 32.f);
+			field("power", &Settings::vignettePower, .05f, 4.f);
+			field("intensity", &Settings::vignetteIntensity, 0.f, 1.f);
+			break;
+		case WeaponSwapGroup::BoxBlur:
+			field("enabled", &Settings::boxBlurEnabled);
+			field("kernelSize", &Settings::boxBlurKernelSize, 3, 5);
+			field("strength", &Settings::boxBlurStrength, 0.f, 1.f);
+			break;
+		case WeaponSwapGroup::GaussianBlur:
+			field("enabled", &Settings::gaussianBlurEnabled);
+			field("kernelSize", &Settings::gaussianBlurKernelSize, 3, 5);
+			field("sigma", &Settings::gaussianBlurSigma, .1f, 5.f);
+			field("strength", &Settings::gaussianBlurStrength, 0.f, 1.f);
+			break;
+		case WeaponSwapGroup::DepthOfField:
+			field("enabled", &Settings::depthOfFieldEnabled);
+			field("focusDistance", &Settings::depthOfFieldFocusDistance, .1f, 200.f);
+			field("focusRange", &Settings::depthOfFieldFocusRange, .1f, 100.f);
+			field("blurStrength", &Settings::depthOfFieldBlurStrength, 0.f, 1.f);
+			field("nearStrength", &Settings::depthOfFieldNearStrength, 0.f, 2.f);
+			field("farStrength", &Settings::depthOfFieldFarStrength, 0.f, 2.f);
+			field("maxRadius", &Settings::depthOfFieldMaxRadius, 0.f, 8.f);
+			break;
+		case WeaponSwapGroup::MotionBlur:
+			field("enabled", &Settings::motionBlurEnabled);
+			field("strength", &Settings::motionBlurStrength, 0.f, 1.f);
+			field("samples", &Settings::motionBlurSamples, 2, 32);
+			field("maxRadius", &Settings::motionBlurMaxRadius, 0.f, 64.f);
+			break;
+		case WeaponSwapGroup::RadialBlur:
+			field("enabled", &Settings::radialBlurEnabled);
+			field("center", &Settings::radialBlurCenter, 0.f, 1.f);
+			field("width", &Settings::radialBlurWidth, 0.f, .1f);
+			field("samples", &Settings::radialBlurSamples, 2, 32);
+			break;
+		case WeaponSwapGroup::Noise:
+			field("enabled", &Settings::noiseEnabled);
+			field("animate", &Settings::noiseAnimate);
+			field("amount", &Settings::noiseAmount, 0.f, 1.f);
+			field("scale", &Settings::noiseScale, .25f, 8.f);
+			field("speed", &Settings::noiseSpeed, 0.f, 10.f);
+			field("seed", &Settings::noiseSeed, -kFloatMax, kFloatMax);
+			break;
+		case WeaponSwapGroup::Dissolve:
+			field("enabled", &Settings::dissolveEnabled);
+			field("maskIndex", &Settings::dissolveMaskIndex, 0, 1);
+			field("threshold", &Settings::dissolveThreshold, 0.f, 1.f);
+			field("edgeWidth", &Settings::dissolveEdgeWidth, .001f, .25f);
+			field("edgeColor", &Settings::dissolveEdgeColor, 0.f, 1.f);
+			break;
+		case WeaponSwapGroup::Outline:
+			field("enabled", &Settings::outlineEnabled);
+			field("luminanceEnabled", &Settings::outlineLuminanceEnabled);
+			field("depthEnabled", &Settings::outlineDepthEnabled);
+			field("luminanceWeight", &Settings::outlineLuminanceWeight, 0.f, 10.f);
+			field("depthWeight", &Settings::outlineDepthWeight, 0.f, 10.f);
+			field("threshold", &Settings::outlineThreshold, 0.f, 2.f);
+			field("softness", &Settings::outlineSoftness, .001f, 1.f);
+			field("thickness", &Settings::outlineThickness, 1.f, 5.f);
+			field("color", &Settings::outlineColor, 0.f, 1.f);
+			break;
+		case WeaponSwapGroup::Underwater:
+			field("enabled", &Settings::underwaterEnabled);
+			field("tintColor", &Settings::underwaterTintColor, 0.f, 1.f);
+			field("intensity", &Settings::underwaterIntensity, 0.f, 1.f);
+			field("fogDensity", &Settings::underwaterFogDensity, 0.f, kFloatMax);
+			field("distortion", &Settings::underwaterDistortion, 0.f, kFloatMax);
+			break;
+		case WeaponSwapGroup::WaterRefraction:
+			field("enabled", &Settings::waterRefractionEnabled);
+			field("tintColor", &Settings::waterRefractionTintColor, 0.f, 1.f);
+			field("strength", &Settings::waterRefractionStrength, 0.f, .12f);
+			field("edgeSoftness", &Settings::waterRefractionEdgeSoftness, 0.f, 2.f);
+			field("tintStrength", &Settings::waterRefractionTintStrength, 0.f, 1.f);
+			break;
+		case WeaponSwapGroup::Pixelation:
+			field("enabled", &Settings::pixelationEnabled);
+			field("blockSize", &Settings::pixelationBlockSize, 1, 64);
+			break;
+		case WeaponSwapGroup::ChromaticAberration:
+			field("enabled", &Settings::chromaticAberrationEnabled);
+			field("center", &Settings::chromaticAberrationCenter, 0.f, 1.f);
+			field("intensity", &Settings::chromaticAberrationIntensity, 0.f, .05f);
+			field("falloff", &Settings::chromaticAberrationFalloff, .01f, 8.f);
+			break;
+		case WeaponSwapGroup::Count:
+			break;
+		}
+	}
+
+	bool WeaponSwapValueInRange(bool) { return true; }
+	bool WeaponSwapValueInRange(float value, float minimum, float maximum) {
+		return std::isfinite(value) && value >= minimum && value <= maximum;
+	}
+	bool WeaponSwapValueInRange(int value, int minimum, int maximum) {
+		return value >= minimum && value <= maximum;
+	}
+	bool WeaponSwapValueInRange(const Vector2& value, float minimum, float maximum) {
+		return WeaponSwapValueInRange(value.x, minimum, maximum) && WeaponSwapValueInRange(value.y, minimum, maximum);
+	}
+	bool WeaponSwapValueInRange(const Vector4& value, float minimum, float maximum) {
+		return WeaponSwapValueInRange(value.x, minimum, maximum) && WeaponSwapValueInRange(value.y, minimum, maximum) &&
+			WeaponSwapValueInRange(value.z, minimum, maximum) && WeaponSwapValueInRange(value.w, minimum, maximum);
+	}
+}
+
+bool SceneWeaponSwapAfterimageSettings::IsValid() const {
+	return std::isfinite(intervalSeconds) && intervalSeconds > 0.0f &&
+		std::isfinite(lifetimeSeconds) && lifetimeSeconds > 0.0f &&
+		WeaponSwapValueInRange(opacity, 0.0f, 1.0f);
+}
+
+bool SceneWeaponSwapPostEffectSettings::Overrides(WeaponSwapGroup group) const {
+	const auto index = static_cast<size_t>(group);
+	return index < overrideGroups.size() && overrideGroups[index];
+}
+
+void SceneWeaponSwapPostEffectSettings::SetOverride(WeaponSwapGroup group, bool enabled) {
+	const auto index = static_cast<size_t>(group);
+	if (index < overrideGroups.size()) overrideGroups[index] = enabled;
+}
+
+void SceneWeaponSwapPostEffectSettings::ApplyTo(ScenePostProcessSettings& destination) const {
+	for (size_t i = 0; i < overrideGroups.size(); ++i) {
+		if (!overrideGroups[i]) continue;
+		VisitWeaponSwapEffectFields(static_cast<WeaponSwapGroup>(i), [&](const char*, auto member, auto...) {
+			destination.*member = values.*member;
+		});
+	}
+}
+
+bool SceneWeaponSwapPostEffectSettings::IsValid() const {
+	const auto isKernel = [](int value) { return value == 3 || value == 5; };
+	if (!afterimage.IsValid() ||
+		(Overrides(WeaponSwapGroup::Grayscale) && !WeaponSwapValueInRange(grayscaleMix, 0.0f, 1.0f)) ||
+		(Overrides(WeaponSwapGroup::BoxBlur) && !isKernel(values.boxBlurKernelSize)) ||
+		(Overrides(WeaponSwapGroup::GaussianBlur) && !isKernel(values.gaussianBlurKernelSize))) return false;
+	bool valid = true;
+	for (size_t i = 0; i < overrideGroups.size(); ++i) {
+		if (!overrideGroups[i]) continue;
+		VisitWeaponSwapEffectFields(static_cast<WeaponSwapGroup>(i), [&](const char*, auto member, auto... limits) {
+			valid = valid && WeaponSwapValueInRange(values.*member, limits...);
+		});
+	}
+	return valid;
+}
+
+bool SceneWeaponBreakSwapSlowSettings::IsValid() const {
+	return std::isfinite(seconds) && seconds >= 0.0f && seconds <= 4.0f &&
+		std::isfinite(scale) && scale > 0.0f && scale <= 1.0f &&
+		std::isfinite(pickupDistanceMultiplier) && pickupDistanceMultiplier > 0.0f &&
+		std::isfinite(fadeInSeconds) && fadeInSeconds >= 0.0f && fadeInSeconds <= seconds;
+}
+
+bool SceneParticleRule::HasValidAttackInterval(float attackDuration) const {
+	return std::isfinite(attackDuration) && std::isfinite(particleAttackTime) &&
+		std::isfinite(particleAttackEndTime) && particleAttackTime >= 0.0f &&
+		particleAttackTime < particleAttackEndTime && particleAttackEndTime <= attackDuration;
+}
+
+bool SceneParticleRule::HasValidTrailPoints() const {
+	const auto finite = [](const Vector3& point) {
+		return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+	};
+	return finite(particleTrailBaseLocal) && finite(particleTrailTipLocal) &&
+		(particleTrailBaseLocal.x != particleTrailTipLocal.x ||
+		 particleTrailBaseLocal.y != particleTrailTipLocal.y ||
+		 particleTrailBaseLocal.z != particleTrailTipLocal.z);
+}
+
+bool SceneParticleRule::AcceptsRaymarchVolume() const {
+	return particleTrigger == "OnPlayStart" || particleTrigger == "OnAttackTime" ||
+		particleTrigger == "OnDamageReceived" || particleTrigger == "OnPlayerDamageReceived" ||
+		particleTrigger == "OnPlayerKnockback" || particleTrigger == "OnMove" || particleTrigger == "OnDeath";
+}
+
+bool SceneAttackCameraShakeSettings::IsValid(float attackDuration) const {
+	return std::isfinite(attackDuration) && std::isfinite(time) && time >= 0.0f && time <= attackDuration &&
+		std::isfinite(strength) && strength > 0.0f && std::isfinite(duration) && duration > 0.0f;
+}
+
+bool SceneAttackDefinition::IsValidSoftLock(float distance, float maxAngleDegrees) {
+	return std::isfinite(distance) && distance >= 0.0f &&
+		std::isfinite(maxAngleDegrees) && maxAngleDegrees >= 0.0f && maxAngleDegrees <= 180.0f;
+}
+
+bool SceneAnimatorLocomotionClip::HasValidReferenceSpeed() const {
+	return std::isfinite(referenceSpeed) && referenceSpeed > 0.0f;
+}
+
+std::vector<std::string> CollectAnimatorLocomotionClipNames(
+	const Model& model, const std::string& modelPath, const std::vector<std::string>& externalPaths
+) {
+	std::vector<std::string> names;
+	if (!model.HasSkinning()) return names;
+	const auto& builtIn = model.GetAnimations();
+	for (const auto& clip : builtIn) {
+		if (!clip.name.empty() && std::count_if(builtIn.begin(), builtIn.end(), [&](const Animation& other) {
+			return other.name == clip.name;
+		}) == 1) {
+			names.push_back(clip.name);
+		}
+	}
+	// Runtimeと同じ順序で素材を登録した場合に使える名前だけを採用する。
+	std::vector<std::string> externalNames;
+	for (const auto& path : externalPaths) {
+		Animation clip;
+		std::string diagnostic;
+		if (BoneClipAsset::LoadForAnimator(path, modelPath, model, externalNames, clip, diagnostic)) {
+			externalNames.push_back(std::move(clip.name));
+		}
+	}
+	names.insert(names.end(), externalNames.begin(), externalNames.end());
+	return names;
+}
+
+bool SceneWeaponBreakHitSettings::IsValid() const {
+	return std::isfinite(damageMultiplier) && damageMultiplier >= 1.0f &&
+		std::isfinite(hitStopAddSeconds) && hitStopAddSeconds >= 0.0f &&
+		std::isfinite(slowScale) && slowScale > 0.0f && slowScale <= 1.0f &&
+		std::isfinite(slowSeconds) && slowSeconds >= 0.0f;
+}
+
+bool ScenePlayerGuardSettings::IsValid() const {
+	for (float value : {parryWindowSeconds, parryRearmSeconds, damageReduction, parryRadius,
+		parryHorizontalSpeed, parryUpwardSpeed, parryHitStopSeconds}) if (!std::isfinite(value) || value < 0.0f) return false;
+	return damageReduction <= 1.0f;
+}
+
+std::string SceneComboBranches::CanonicalInput(const std::string& input) {
+	std::string upper = input;
+	for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+	if (upper.size() == 1 && upper.front() >= 'A' && upper.front() <= 'Z') return upper;
+	if (upper == "ENTER") return "Enter";
+	if (upper == "SPACE") return "Space";
+	if (upper == "ESCAPE") return "Escape";
+	if (upper == "TAB") return "Tab";
+	std::erase_if(upper, [](unsigned char c) { return !std::isalnum(c); });
+	if (upper == "MOUSELEFT" || upper == "LEFTMOUSE" || upper == "LMB") return "Mouse Left";
+	if (upper == "MOUSERIGHT" || upper == "RIGHTMOUSE" || upper == "RMB") return "Mouse Right";
+	if (upper == "MOUSEMIDDLE" || upper == "MIDDLEMOUSE" || upper == "MMB") return "Mouse Middle";
+	return {};
+}
+
+std::string SceneComboBranches::ResolveAttackName(const SceneDocument& document, const SceneEntity& player,
+	const SceneStateDefinition& source, const std::string& nextState) {
+	if (source.actionId != "Builtin.MeleeComboAttack" || nextState.empty() || source.name == nextState) return {};
+	auto uniqueComponent = [](const SceneEntity& entity, const char* type) -> const SceneComponent* {
+		const SceneComponent* result = nullptr;
+		for (const auto& component : entity.components) if (component.type == type) {
+			if (result || !component.enabled) return nullptr;
+			result = &component;
+		}
+		return result;
+	};
+	const auto* machine = uniqueComponent(player, "StateMachine");
+	if (!machine || !uniqueComponent(player, "PlayerBehavior")) return {};
+	const SceneStateDefinition* target = nullptr;
+	for (const auto& state : machine->stateMachineStates) if (state.name == nextState) {
+		if (target) return {};
+		target = &state;
+	}
+	if (!target) return {};
+	const bool melee = target->actionId == "Builtin.MeleeComboAttack";
+	const bool spinStart = target->actionId == "Builtin.SpinStartAttack";
+	if (!melee && !spinStart && target->actionId != "Builtin.SpinLoopAttack") return {};
+	auto parameter = [&](const char* key) -> const SceneStateParameter* {
+		for (const auto& p : target->parameters) if (p.name == key) return &p;
+		return nullptr;
+	};
+	const auto* ref = parameter("AnimationTarget");
+	if (!ref) return {};
+	const auto* owner = document.FindEntity(ref->entityId);
+	if (!owner && !ref->entityName.empty()) {
+		for (const auto& entity : document.GetEntities()) if (entity.name == ref->entityName) {
+			if (owner) return {};
+			owner = &entity;
+		}
+	}
+	const auto* set = owner ? uniqueComponent(*owner, "AttackSet") : nullptr;
+	if (!set) return {};
+	const auto* name = parameter("AttackName");
+	if (!name && melee) name = parameter("Animation");
+	const std::string attack = name ? name->stringValue : melee ? "" : spinStart ? "SpinStart" : "SpinLoop";
+	if (attack.empty() || std::count_if(set->attackDefinitions.begin(), set->attackDefinitions.end(),
+		[&](const auto& definition) { return definition.name == attack; }) != 1) return {};
+	return attack;
+}
+
+std::string SceneComboBranches::RowIssue(const SceneDocument& document, const SceneEntity& player,
+	const SceneStateDefinition& source, size_t index) {
+	if (index >= source.comboBranches.size()) return "MissingRow";
+	const auto& row = source.comboBranches[index];
+	if (row.triggerMode != "Press" && row.triggerMode != "Hold") return "InvalidTriggerMode";
+	if (!std::isfinite(row.holdSeconds) || row.holdSeconds < 0.0f ||
+		(row.triggerMode == "Hold" && row.holdSeconds == 0.0f)) return "InvalidHoldSeconds";
+	const auto input = CanonicalInput(row.input);
+	if (input.empty()) return "InvalidInput";
+	if (row.direction != "Any" && row.direction != "Forward" && row.direction != "Back" &&
+		row.direction != "Left" && row.direction != "Right") return "InvalidDirection";
+	for (const auto& other : source.comboBranches) {
+		if (&other != &row && other.triggerMode == row.triggerMode &&
+			other.direction == row.direction && CanonicalInput(other.input) == input)
+			return "DuplicateCondition";
+	}
+	return ResolveAttackName(document, player, source, row.nextState).empty() ? "InvalidTarget" : "";
+}
 
 namespace {
 	uint64_t AllocateContentGeneration() {
@@ -568,6 +922,121 @@ namespace {
 		settings.waterRefractionTintStrength =
 			std::clamp(settings.waterRefractionTintStrength, 0.0f, 1.0f);
 		return settings;
+	}
+
+	[[noreturn]] void RejectWeaponSwapSettings(const json& value) {
+		throw json::type_error::create(302, "WeaponSwapPostEffect:Settings", &value);
+	}
+
+	template<class T>
+	T ReadWeaponSwapField(const json& value) {
+		if constexpr (std::is_same_v<T, bool>) {
+			if (!value.is_boolean()) RejectWeaponSwapSettings(value);
+			return value.get<bool>();
+		} else if constexpr (std::is_same_v<T, int>) {
+			if (!value.is_number_integer()) RejectWeaponSwapSettings(value);
+			const double number = value.get<double>();
+			if (number < (std::numeric_limits<int>::min)() || number > (std::numeric_limits<int>::max)())
+				RejectWeaponSwapSettings(value);
+			return value.get<int>();
+		} else if constexpr (std::is_same_v<T, float>) {
+			if (!value.is_number()) RejectWeaponSwapSettings(value);
+			const double number = value.get<double>();
+			if (!std::isfinite(number) || std::abs(number) > kFloatMax) RejectWeaponSwapSettings(value);
+			return static_cast<float>(number);
+		} else {
+			constexpr size_t count = std::is_same_v<T, Vector2> ? 2 : 4;
+			if (!value.is_array() || value.size() != count) RejectWeaponSwapSettings(value);
+			for (const auto& part : value) ReadWeaponSwapField<float>(part);
+			return JsonToVector(value, T{});
+		}
+	}
+
+	template<class T>
+	void ReadWeaponSwapFieldIfPresent(const json& object, const char* key, T& destination, size_t& fieldsRead) {
+		const auto field = object.find(key);
+		if (field == object.end()) return;
+		destination = ReadWeaponSwapField<T>(*field);
+		++fieldsRead;
+	}
+
+	void ReadLegacyWeaponSwapOverrides(const json& source, SceneWeaponSwapPostEffectSettings& effect) {
+		auto& values = effect.values;
+		values.grayscaleEnabled = true;
+		values.gaussianBlurEnabled = true;
+		values.gaussianBlurStrength = 0.30f;
+		size_t ignored = 0;
+		ReadWeaponSwapFieldIfPresent(source, "grayscaleEnabled", values.grayscaleEnabled, ignored);
+		ReadWeaponSwapFieldIfPresent(source, "gaussianBlurEnabled", values.gaussianBlurEnabled, ignored);
+		ReadWeaponSwapFieldIfPresent(source, "gaussianBlurKernelSize", values.gaussianBlurKernelSize, ignored);
+		ReadWeaponSwapFieldIfPresent(source, "gaussianBlurSigma", values.gaussianBlurSigma, ignored);
+		ReadWeaponSwapFieldIfPresent(source, "gaussianBlurStrength", values.gaussianBlurStrength, ignored);
+		// 旧保存は非表示のGaussian値も検証していた。検証後にONかつ強度ありだけを移行する。
+		effect.SetOverride(WeaponSwapGroup::GaussianBlur, true);
+		if (!effect.IsValid()) RejectWeaponSwapSettings(source);
+		effect.SetOverride(WeaponSwapGroup::Grayscale, values.grayscaleEnabled);
+		effect.SetOverride(WeaponSwapGroup::GaussianBlur, values.gaussianBlurEnabled && values.gaussianBlurStrength > 0.0f);
+	}
+
+	SceneWeaponSwapPostEffectSettings WeaponSwapPostEffectFromJson(const json& source) {
+		SceneWeaponSwapPostEffectSettings effect;
+		if (const auto overrides = source.find("overrides"); overrides != source.end()) {
+			if (!overrides->is_object()) RejectWeaponSwapSettings(*overrides);
+			size_t groupsRead = 0;
+			for (size_t i = 0; i < std::size(kWeaponSwapGroupKeys); ++i) {
+				const auto block = overrides->find(kWeaponSwapGroupKeys[i]);
+				if (block == overrides->end()) continue;
+				if (!block->is_object()) RejectWeaponSwapSettings(*block);
+				const auto group = static_cast<WeaponSwapGroup>(i);
+				effect.SetOverride(group, true);
+				size_t fieldsRead = 0;
+				VisitWeaponSwapEffectFields(group, [&](const char* key, auto member, auto...) {
+					ReadWeaponSwapFieldIfPresent(*block, key, effect.values.*member, fieldsRead);
+				});
+				if (group == WeaponSwapGroup::Grayscale)
+					ReadWeaponSwapFieldIfPresent(*block, "mix", effect.grayscaleMix, fieldsRead);
+				if (fieldsRead != block->size()) RejectWeaponSwapSettings(*block);
+				++groupsRead;
+			}
+			if (groupsRead != overrides->size()) RejectWeaponSwapSettings(*overrides);
+		} else {
+			ReadLegacyWeaponSwapOverrides(source, effect);
+		}
+		if (const auto block = source.find("afterimage"); block != source.end()) {
+			if (!block->is_object()) RejectWeaponSwapSettings(*block);
+			size_t fieldsRead = 0;
+			ReadWeaponSwapFieldIfPresent(*block, "enabled", effect.afterimage.enabled, fieldsRead);
+			ReadWeaponSwapFieldIfPresent(*block, "intervalSeconds", effect.afterimage.intervalSeconds, fieldsRead);
+			ReadWeaponSwapFieldIfPresent(*block, "lifetimeSeconds", effect.afterimage.lifetimeSeconds, fieldsRead);
+			ReadWeaponSwapFieldIfPresent(*block, "opacity", effect.afterimage.opacity, fieldsRead);
+			if (fieldsRead != block->size()) RejectWeaponSwapSettings(*block);
+		}
+		if (!effect.IsValid()) RejectWeaponSwapSettings(source);
+		return effect;
+	}
+
+	void WriteWeaponSwapPostEffect(json& destination, const SceneWeaponSwapPostEffectSettings& effect) {
+		json overrides = json::object();
+		for (size_t i = 0; i < std::size(kWeaponSwapGroupKeys); ++i) {
+			const auto group = static_cast<WeaponSwapGroup>(i);
+			if (!effect.Overrides(group)) continue;
+			auto& block = overrides[kWeaponSwapGroupKeys[i]];
+			VisitWeaponSwapEffectFields(group, [&](const char* key, auto member, auto...) {
+				const auto& field = effect.values.*member;
+				using T = std::decay_t<decltype(field)>;
+				if constexpr (std::is_same_v<T, Vector2> || std::is_same_v<T, Vector4>)
+					block[key] = VectorToJson(field);
+				else block[key] = field;
+			});
+			if (group == WeaponSwapGroup::Grayscale) block["mix"] = effect.grayscaleMix;
+		}
+		// 空でも明示して、再読込時に旧5項目の移行を再発動させない。
+		destination["overrides"] = std::move(overrides);
+		const auto& afterimage = effect.afterimage;
+		if (afterimage != SceneWeaponSwapAfterimageSettings{}) {
+			destination["afterimage"] = {{"enabled", afterimage.enabled}, {"intervalSeconds", afterimage.intervalSeconds},
+				{"lifetimeSeconds", afterimage.lifetimeSeconds}, {"opacity", afterimage.opacity}};
+		}
 	}
 
 	json DebugSettingsToJson(const SceneDebugSettings& settings) {
@@ -1288,6 +1757,14 @@ namespace {
 				{ "actionId", state.actionId },
 				{ "parameters", std::move(parameters) }
 			});
+			for (const auto& row : state.comboBranches) {
+				result.back()["comboBranches"].push_back({
+					{"input", row.input}, {"direction", row.direction}, {"nextState", row.nextState}
+				});
+				auto& saved = result.back()["comboBranches"].back();
+				if (row.triggerMode != "Press") saved["triggerMode"] = row.triggerMode;
+				if (row.holdSeconds != 0.0f) saved["holdSeconds"] = row.holdSeconds;
+			}
 		}
 		return result;
 	}
@@ -1357,6 +1834,18 @@ namespace {
 					for (const auto& key : window.geometryTrack.keys) {
 						json value = {{"time",key.time},{"offset",VectorToJson(key.offset)},{"interpolation",key.interpolation}};
 						if (window.geometryTrack.shape != "Sphere") value["halfSize"] = VectorToJson(key.halfSize);
+						if (window.geometryTrack.shape == "Box") {
+							Quaternion rotation;
+							if (!SceneAttackHitGeometryEvaluator::TryNormalizeRotation(key.rotation, rotation)) {
+								// 修復前のUndo/保存でも無効区間を再有効化しない。JSONで表せる不正値は原形を残す。
+								const auto& q = key.rotation;
+								const bool finite = std::isfinite(q.x) && std::isfinite(q.y) &&
+									std::isfinite(q.z) && std::isfinite(q.w);
+								value["rotation"] = finite ? QuaternionToJson(q) : json::array({0, 0, 0, 0});
+							} else if (rotation.x != 0 || rotation.y != 0 || rotation.z != 0) {
+								value["rotation"] = QuaternionToJson(rotation);
+							}
+						}
 						if (window.geometryTrack.shape != "Box") value["radius"] = key.radius;
 						keys.push_back(std::move(value));
 					}
@@ -1401,6 +1890,24 @@ namespace {
 				{ "hitWindows", std::move(windows) },
 				{ "effectEvents", std::move(effects) }
 			});
+			if (!attack.bodyAnimation.empty()) result.back()["bodyAnimation"] = attack.bodyAnimation;
+			const auto& axisScale = attack.sphereAxisScale;
+			if (axisScale.x != 1.0f || axisScale.y != 1.0f || axisScale.z != 1.0f)
+				result.back()["sphereAxisScale"] = VectorToJson(axisScale);
+			if (attack.softLockEnabled || attack.softLockDistance != 0.0f || attack.softLockMaxAngleDegrees != 0.0f) {
+				result.back()["softLockEnabled"] = attack.softLockEnabled;
+				result.back()["softLockDistance"] = attack.softLockDistance;
+				result.back()["softLockMaxAngleDegrees"] = attack.softLockMaxAngleDegrees;
+			}
+			if (!attack.swingAudioClipPath.empty()) {
+				result.back()["swingAudioClipPath"] = attack.swingAudioClipPath;
+				result.back()["swingAudioTime"] = attack.swingAudioTime;
+			}
+			if (!attack.hitAudioClipPath.empty()) result.back()["hitAudioClipPath"] = attack.hitAudioClipPath;
+			if (attack.cameraShake) {
+				const auto& shake = *attack.cameraShake;
+				result.back()["cameraShake"] = {{"time", shake.time}, {"strength", shake.strength}, {"duration", shake.duration}};
+			}
 		}
 		return result;
 	}
@@ -1448,6 +1955,7 @@ namespace {
 			{ "enabled", component.enabled }
 		};
 		if (component.type == "MeshRenderer") {
+			if (!component.fractureAssetPath.empty()) result["fractureAssetPath"] = component.fractureAssetPath;
 			result["modelPath"] = component.modelPath;
 			result["cullMode"] = component.meshCullMode;
 			result["environmentReflectionOverride"] =
@@ -1591,6 +2099,35 @@ namespace {
 				phases.push_back({ { "id", phase.id }, { "label", phase.label }, { "waves", std::move(waves) }, {"upgradePool", std::move(pool)} });
 			}
 			result["phases"] = std::move(phases);
+			if (component.gameFlowClearKillCount != 0) result["clearKillCount"] = component.gameFlowClearKillCount;
+			if (component.gameFlowProgressionMode != "Phases" || component.gameFlowKillsPerUpgrade != 10 ||
+				!component.gameFlowMilestoneUpgradePool.empty() || !component.gameFlowOpeningSpawnerEntityIds.empty()) {
+				result["progressionMode"] = component.gameFlowProgressionMode;
+				result["killsPerUpgrade"] = component.gameFlowKillsPerUpgrade;
+				result["openingSpawnerEntityIds"] = component.gameFlowOpeningSpawnerEntityIds;
+				json pool = json::array();
+				for (const auto& entry : component.gameFlowMilestoneUpgradePool)
+					pool.push_back({{"id", entry.id}, {"weight", entry.weight}});
+				result["milestoneUpgradePool"] = std::move(pool);
+			}
+			if (component.gameFlowMilestoneSpawnPolicy != "OpeningPreparation" ||
+				component.gameFlowMilestoneSpawnMinDistance != 18.0f || component.gameFlowMilestoneSpawnMaxDistance != 58.0f ||
+				component.gameFlowMilestoneConcurrentEnemyLimit != 12) {
+				result["milestoneSpawnPolicy"] = component.gameFlowMilestoneSpawnPolicy;
+				result["milestoneSpawnMinDistance"] = component.gameFlowMilestoneSpawnMinDistance;
+				result["milestoneSpawnMaxDistance"] = component.gameFlowMilestoneSpawnMaxDistance;
+				result["milestoneConcurrentEnemyLimit"] = component.gameFlowMilestoneConcurrentEnemyLimit;
+			}
+			if (component.gameFlowMilestoneUpgradeMode != "Immediate")
+				result["milestoneUpgradeMode"] = component.gameFlowMilestoneUpgradeMode;
+			if (!component.gameFlowMilestoneUpgradePrefabPath.empty())
+				result["milestoneUpgradePrefabPath"] = component.gameFlowMilestoneUpgradePrefabPath;
+		} else if (component.type == "MilestoneUpgradePickup") {
+			result["pickupRadius"] = component.milestonePickupRadius;
+			if (!component.milestonePickupSpawnSoundPath.empty())
+				result["spawnSoundPath"] = component.milestonePickupSpawnSoundPath;
+			if (!component.milestonePickupCollectSoundPath.empty())
+				result["collectSoundPath"] = component.milestonePickupCollectSoundPath;
 		} else if (component.type == "Camera") {
 			result["isMain"] = component.cameraIsMain;
 			result["fovY"] = component.cameraFovY;
@@ -1651,6 +2188,9 @@ namespace {
 			result["maxPitch"] = component.thirdPersonMaxPitch;
 			result["occlusionMargin"] = component.thirdPersonOcclusionMargin;
 			result["occlusionMask"] = component.thirdPersonOcclusionMask;
+			result["buildingFadeMinimumCoverage"] = component.thirdPersonBuildingFadeMinimumCoverage;
+			if (component.thirdPersonCombatFocusWeight > 0.0f)
+				result["combatFocusWeight"] = component.thirdPersonCombatFocusWeight;
 			result["occlusionPullInSmoothTime"] =
 				component.thirdPersonOcclusionPullInSmoothTime;
 			result["occlusionRecoverySmoothTime"] =
@@ -1670,9 +2210,25 @@ namespace {
 			result["loop"] = component.animatorLoop;
 			result["speed"] = component.animatorSpeed;
 			result["defaultClip"] = component.animatorDefaultClip;
+			if (!component.animatorBoneClipPaths.empty()) {
+				result["boneClips"] = component.animatorBoneClipPaths;
+			}
 			result["transitionDuration"] =
 				component.animatorTransitionDuration;
 			result["blendCurve"] = component.animatorBlendCurve;
+			const auto& move = component.animatorLocomotion;
+			if (move != SceneAnimatorLocomotionSettings{}) {
+				const auto clipJson = [](const SceneAnimatorLocomotionClip& clip) {
+					return json{{"clip", clip.clip}, {"referenceSpeed", clip.referenceSpeed}};
+				};
+				result["locomotion"] = {
+					{"enabled", move.enabled},
+					{"motionOwnerEntityId", move.motionOwnerEntityId},
+					{"idleClip", move.idleClip},
+					{"walk", clipJson(move.walk)}, {"run", clipJson(move.run)}, {"back", clipJson(move.back)},
+					{"strafeLeft", clipJson(move.strafeLeft)}, {"strafeRight", clipJson(move.strafeRight)}
+				};
+			}
 		} else if (component.type == "AudioSource") {
 			result["clipPath"] = component.audioClipPath;
 			result["spatialMode"] = component.audioSpatialMode;
@@ -1684,6 +2240,8 @@ namespace {
 			result["pitch"] = component.audioPitch;
 			result["loop"] = component.audioLoop;
 			result["playOnStart"] = component.audioPlayOnStart;
+			if (component.audioPlayOnEnable) result["playOnEnable"] = true;
+			if (component.audioDopplerScale != 0.0f) result["dopplerScale"] = component.audioDopplerScale;
 			result["stopOnDisable"] = component.audioStopOnDisable;
 			result["decompressOnLoad"] = component.audioDecompressOnLoad;
 			result["streamFromDisk"] = component.audioStreamFromDisk;
@@ -1729,12 +2287,64 @@ namespace {
 			result["boundaryY"] = bounds.boundaryY;
 			result["lineWidth"] = bounds.lineWidth;
 			result["color"] = VectorToJson(bounds.color);
+		} else if (component.type == "PickupWeapon") {
+			result["displayName"] = component.pickupWeaponDisplayName;
+			result["maxDurability"] = component.pickupWeaponMaxDurability;
+			const auto& breakHit = component.pickupWeaponBreakHit;
+			if (breakHit != SceneWeaponBreakHitSettings{}) {
+				result["breakHit"] = {
+					{"enabled", breakHit.enabled},
+					{"damageMultiplier", breakHit.damageMultiplier},
+					{"hitStopAddSeconds", breakHit.hitStopAddSeconds},
+					{"slowScale", breakHit.slowScale},
+					{"slowSeconds", breakHit.slowSeconds},
+					{"particleEffectPath", breakHit.particleEffectPath}
+				};
+			}
+			result["iconTexturePath"] = component.pickupWeaponIconTexturePath;
+			result["mountTranslation"] = VectorToJson(component.pickupWeaponMountTranslation);
+			result["mountRotation"] = VectorToJson(component.pickupWeaponMountRotation);
+			result["mountScale"] = VectorToJson(component.pickupWeaponMountScale);
+		} else if (component.type == "WeaponSwapPostEffect") {
+			WriteWeaponSwapPostEffect(result, component.weaponSwapPostEffect);
+		} else if (component.type == "WeaponPickup") {
+			result["initialWeaponEntityId"] = component.weaponPickupInitialWeaponEntityId;
+			result["mountEntityId"] = component.weaponPickupMountEntityId;
+			result["pickupDistance"] = component.weaponPickupDistance;
+			result["viewHalfAngleDegrees"] = component.weaponPickupViewHalfAngleDegrees;
+			result["maxHeightDifference"] = component.weaponPickupMaxHeightDifference;
+			result["pullSeconds"] = component.weaponPickupPullSeconds;
+			const auto& swapSlow = component.weaponPickupBreakSwapSlow;
+			if (swapSlow != SceneWeaponBreakSwapSlowSettings{}) {
+				result["breakSwapSlow"] = {{"seconds", swapSlow.seconds}, {"scale", swapSlow.scale},
+					{"pickupDistanceMultiplier", swapSlow.pickupDistanceMultiplier}, {"fadeInSeconds", swapSlow.fadeInSeconds}};
+			}
+		} else if (component.type == "WeaponHud") {
+			result["weaponIconEntityId"] = component.weaponHudWeaponIconEntityId;
+			result["durabilityMeterEntityId"] = component.weaponHudDurabilityMeterEntityId;
+			result["lastHitTextEntityId"] = component.weaponHudLastHitTextEntityId;
+			result["pickupPromptEntityId"] = component.weaponHudPickupPromptEntityId;
+			result["candidateMarkerEntityId"] = component.weaponHudCandidateMarkerEntityId;
+			if (!component.weaponHudSelectionEffectPath.empty())
+				result["selectionEffectPath"] = component.weaponHudSelectionEffectPath;
 		} else if (component.type == "PlayerBehavior") {
+			const auto& guard = component.playerGuard;
+			if (!(guard == ScenePlayerGuardSettings{})) result["guard"] = {
+				{"enabled", guard.enabled},
+				{"parryWindowSeconds", guard.parryWindowSeconds},
+				{"parryRearmSeconds", guard.parryRearmSeconds},
+				{"damageReduction", guard.damageReduction},
+				{"parryRadius", guard.parryRadius},
+				{"parryHorizontalSpeed", guard.parryHorizontalSpeed},
+				{"parryUpwardSpeed", guard.parryUpwardSpeed},
+				{"parryHitStopSeconds", guard.parryHitStopSeconds},
+			};
 			result["moveSpeed"] = component.playerMoveSpeed;
 			result["jumpVelocity"] = component.playerJumpVelocity;
 			result["turnResponsiveness"] = component.playerTurnResponsiveness;
 			result["dashMultiplier"] = component.playerDashMultiplier;
 			result["cameraRelativeMove"] = component.playerCameraRelativeMove;
+			if (component.playerBodyFacingMode != "CameraDirection") result["bodyFacingMode"] = component.playerBodyFacingMode;
 			result["allowJump"] = component.playerAllowJump;
 		} else if (component.type == "AgentBehavior") {
 			result["behaviorName"] = component.agentBehaviorName;
@@ -1914,6 +2524,7 @@ namespace {
 		} else if (component.type == "UpgradeSelection") {
 			result["playerEntityId"] = component.upgradePlayerEntityId;
 			result["confirmItemEntityId"] = component.upgradeConfirmItemEntityId;
+			if (component.upgradeDetailsItemEntityId) result["detailsItemEntityId"] = component.upgradeDetailsItemEntityId;
 			result["slots"] = json::array();
 			for (const auto& slot : component.upgradeSlots) result["slots"].push_back({
 				{"itemEntityId", slot.itemEntityId}, {"summaryTextEntityId", slot.summaryTextEntityId},
@@ -1933,6 +2544,50 @@ namespace {
 			result["prefix"] = component.statTextPrefix;
 			result["suffix"] = component.statTextSuffix;
 			result["decimalPlaces"] = component.statTextDecimalPlaces;
+		} else if (component.type == "Particle") {
+			auto& rules = result["particleRules"] = json::array();
+			for (const auto& rule : component.particleRules) {
+				json fields = {
+					{"particleTrigger", rule.particleTrigger},
+					{"particleEffectPath", rule.particleEffectPath},
+					{"particleSpawnOffset", VectorToJson(rule.particleSpawnOffset)}
+				};
+				if (rule.particleFollowSourceTranslation) fields["particleFollowSourceTranslation"] = true;
+				if (rule.particleMoveVelocityMode != "Material") fields["particleMoveVelocityMode"] = rule.particleMoveVelocityMode;
+				if (rule.particleKnockbackVelocityMultiplier.has_value()) {
+					fields["particleKnockbackVelocityMultiplier"] = *rule.particleKnockbackVelocityMultiplier;
+				}
+				if (rule.particleEmissionMode != "Once" || rule.particleDurationSeconds != 0.0f) {
+					fields["particleEmissionMode"] = rule.particleEmissionMode;
+					fields["particleDurationSeconds"] = rule.particleDurationSeconds;
+				}
+				if (rule.particleTrigger == "OnMove" || rule.particleMovementSource != "All" ||
+					rule.particleMovementMode != "OnStart" || rule.particleMovementCooldownSeconds != 0.1f) {
+					fields["particleMovementSource"] = rule.particleMovementSource;
+					fields["particleMovementMode"] = rule.particleMovementMode;
+					fields["particleMovementCooldownSeconds"] = rule.particleMovementCooldownSeconds;
+				}
+				const bool equippedAttackInterval = rule.particleTrigger == "OnEquippedAttackInterval";
+				const bool equippedAttackEmission = rule.particleTrigger == "WhileEquippedAttackEmit";
+				if (rule.particleTrigger == "OnAttackTime" || equippedAttackInterval || equippedAttackEmission ||
+					!rule.particleAttackName.empty() || rule.particleAttackTime != 0.0f) {
+					fields["particleAttackName"] = rule.particleAttackName;
+					fields["particleAttackTime"] = rule.particleAttackTime;
+				}
+				if (equippedAttackInterval || equippedAttackEmission)
+					fields["particleAttackEndTime"] = rule.particleAttackEndTime;
+				if (equippedAttackEmission && rule.particleAttackAnchor != "WeaponModel")
+					fields["particleAttackAnchor"] = rule.particleAttackAnchor;
+				if (equippedAttackInterval) {
+					fields["particleTrailBaseLocal"] = VectorToJson(rule.particleTrailBaseLocal);
+					fields["particleTrailTipLocal"] = VectorToJson(rule.particleTrailTipLocal);
+				}
+				if (rule.particleSpawnEntityId || !rule.particleSpawnEntityName.empty()) {
+					fields["particleSpawnEntityId"] = rule.particleSpawnEntityId;
+					fields["particleSpawnEntityName"] = rule.particleSpawnEntityName;
+				}
+				rules.push_back(std::move(fields));
+			}
 		} else if (component.type == "Health") {
 			result["statsEntityId"] = component.healthStatsEntityId;
 			result["statsEntityName"] = component.healthStatsEntityName;
@@ -1964,6 +2619,15 @@ namespace {
 			result["selectionMarkerEntityId"] = component.menuSelectionMarkerEntityId;
 			result["selectedTextColorEnabled"] = component.menuSelectedTextColorEnabled;
 			result["selectedTextColor"] = VectorToJson(component.menuSelectedTextColor);
+		} else if (component.type == "GameCameraOptions") {
+			result["sensitivityItemId"] = component.cameraOptionsSensitivityItemId;
+			result["invertPitchItemId"] = component.cameraOptionsInvertPitchItemId;
+			result["invertYawItemId"] = component.cameraOptionsInvertYawItemId;
+			result["defaultsItemId"] = component.cameraOptionsDefaultsItemId;
+			result["applyItemId"] = component.cameraOptionsApplyItemId;
+			result["backItemId"] = component.cameraOptionsBackItemId;
+			result["statusTextId"] = component.cameraOptionsStatusTextId;
+			if (component.cameraOptionsHpDisplayItemId) result["hpDisplayItemId"] = component.cameraOptionsHpDisplayItemId;
 		} else if (component.type == "GamePause") {
 			result["pausePanelEntityId"] = component.gamePausePanelEntityId;
 			result["pauseBgm"] = component.gamePauseBgm;
@@ -1983,6 +2647,27 @@ namespace {
 			);
 		} else if (component.type == "AttackSet") {
 			result["attacks"] = AttackDefinitionsToJson(component.attackDefinitions);
+			const auto& sword = component.attackSetSwordBackflip;
+			if (sword != SceneSwordBackflipSettings{}) {
+				result["swordBackflip"] = {
+					{"enabled", sword.enabled}, {"anchorAttackName", sword.anchorAttackName},
+					{"launchAttackName", sword.launchAttackName}, {"diveStateName", sword.diveStateName},
+					{"diveAttackName", sword.diveAttackName}, {"launchTime", sword.launchTime},
+					{"launchUpwardSpeed", sword.launchUpwardSpeed}, {"inputStartTime", sword.inputStartTime},
+					{"inputEndTime", sword.inputEndTime}, {"diveSpeed", sword.diveSpeed},
+					{"impactWindowIndex", sword.impactWindowIndex}
+				};
+			}
+			const auto& spear = component.attackSetSpearCombo;
+			if (spear != SceneSpearComboSettings{}) {
+				result["spearCombo"] = {
+					{"enabled", spear.enabled}, {"throwReleaseSeconds", spear.throwReleaseSeconds},
+					{"throwDistance", spear.throwDistance}, {"throwSpeed", spear.throwSpeed},
+					{"suctionRadius", spear.suctionRadius}, {"suctionMaxHeightDifference", spear.suctionMaxHeightDifference},
+					{"suctionSpeed", spear.suctionSpeed}, {"riseHeight", spear.riseHeight},
+					{"riseSpeed", spear.riseSpeed}, {"fallSpeed", spear.fallSpeed}, {"floorProbeDistance", spear.floorProbeDistance}
+				};
+			}
 		} else if (component.type == "StateMachine") {
 			result["initialState"] = component.stateMachineInitialState;
 			result["resetOnDisable"] = component.stateMachineResetOnDisable;
@@ -2070,6 +2755,7 @@ namespace {
 				{"aimOffset", VectorToJson(charge.aimOffset)},
 				{"chargeOffset", VectorToJson(charge.chargeOffset)}
 			};
+			if (!charge.bodyAnimation.empty()) result["charge"]["bodyAnimation"] = charge.bodyAnimation;
 			const auto& interruption = component.enemyInterruption;
 			json overrides = json::array();
 			for (size_t i = 0; i < 3; ++i) overrides.push_back({{"enabled", interruption.overrideEnabled[i]}, {"rule", EnemyRuleToJson(interruption.overrides[i])}});
@@ -2109,6 +2795,8 @@ namespace {
 		} else if (component.type == "EnemySpawner") {
 			result["prefabPath"] = component.enemySpawnerPrefabPath;
 			result["initialCount"] = component.enemySpawnerInitialCount;
+			if (component.enemySpawnerMilestoneTotalCount != 0)
+				result["milestoneTotalCount"] = component.enemySpawnerMilestoneTotalCount;
 			result["maxAlive"] = component.enemySpawnerMaxAlive;
 			result["interval"] = component.enemySpawnerInterval;
 			result["radius"] = component.enemySpawnerRadius;
@@ -2453,6 +3141,13 @@ namespace {
 			SceneStateDefinition state{};
 			state.name = stateValue.value("name", state.name);
 			state.actionId = stateValue.value("actionId", state.actionId);
+			if (const auto rows = stateValue.find("comboBranches"); rows != stateValue.end()) {
+				for (const auto& row : rows->get_ref<const json::array_t&>()) {
+					state.comboBranches.push_back({row.value("input", std::string{}),
+						row.value("direction", std::string{}), row.value("nextState", std::string{}),
+						row.value("triggerMode", std::string("Press")), row.value("holdSeconds", 0.0f)});
+				}
+			}
 			if (const auto parameters = stateValue.find("parameters");
 				parameters != stateValue.end() && parameters->is_array()) {
 				for (const json& parameterValue : *parameters) {
@@ -2494,6 +3189,7 @@ namespace {
 			SceneAttackDefinition attack{};
 			attack.name = value.value("name", attack.name);
 			attack.animation = value.value("animation", attack.animation);
+			attack.bodyAnimation = value.value("bodyAnimation", std::string{});
 			attack.animationTargetEntityId = value.value("animationTargetEntityId", attack.animationTargetEntityId);
 			attack.animationTargetEntityName = value.value("animationTargetEntityName", attack.animationTargetEntityName);
 			attack.hitBoxEntityId = value.value("hitBoxEntityId", attack.hitBoxEntityId);
@@ -2507,6 +3203,7 @@ namespace {
 			attack.facingMode = value.value("facingMode", attack.facingMode);
 			if (
 				attack.facingMode != "InputDirection" &&
+				attack.facingMode != "InputDirectionAtStart" &&
 				attack.facingMode != "TargetDirection" &&
 				attack.facingMode != "RotateByAngle"
 			) {
@@ -2521,6 +3218,38 @@ namespace {
 			attack.facingRotateAngle = value.value(
 				"facingRotateAngle", attack.facingRotateAngle
 			);
+			attack.softLockEnabled = value.value("softLockEnabled", attack.softLockEnabled);
+			if (const auto clip = value.find("swingAudioClipPath"); clip != value.end() && clip->is_string())
+				attack.swingAudioClipPath = clip->get<std::string>();
+			if (const auto time = value.find("swingAudioTime"); time != value.end()) {
+				const double seconds = time->is_number() ? time->get<double>() : -1.0;
+				attack.swingAudioTime = std::isfinite(seconds) && seconds >= 0.0 &&
+					seconds <= (std::numeric_limits<float>::max)() ? static_cast<float>(seconds) : -1.0f;
+			}
+			if (const auto clip = value.find("hitAudioClipPath"); clip != value.end() && clip->is_string())
+				attack.hitAudioClipPath = clip->get<std::string>();
+			if (const auto shake = value.find("cameraShake"); shake != value.end() && shake->is_object()) {
+				// 壊れた任意演出が攻撃定義全体の読込を止めないよう、変換前に表現できる値だけを読む。
+				const auto readFinite = [&](const char* key, float& result) {
+					const auto field = shake->find(key);
+					if (field == shake->end() || !field->is_number()) return false;
+					const double number = field->get<double>();
+					if (!std::isfinite(number) || std::abs(number) > (std::numeric_limits<float>::max)()) return false;
+					result = static_cast<float>(number);
+					return true;
+				};
+				SceneAttackCameraShakeSettings settings;
+				if (readFinite("time", settings.time) && readFinite("strength", settings.strength) &&
+					readFinite("duration", settings.duration)) attack.cameraShake = settings;
+			}
+			attack.softLockDistance = value.value("softLockDistance", attack.softLockDistance);
+			attack.softLockMaxAngleDegrees = value.value("softLockMaxAngleDegrees", attack.softLockMaxAngleDegrees);
+			if (const auto axes = value.find("sphereAxisScale"); axes != value.end()) {
+				if (!axes->is_array() || axes->size() != 3 ||
+					!std::all_of(axes->begin(), axes->end(), [](const json& v) { return v.is_number(); }))
+					throw json::type_error::create(302, "AttackSet:SpearComboAxisScale", &*axes);
+				attack.sphereAxisScale = JsonToVector(*axes, Vector3{1.0f, 1.0f, 1.0f});
+			}
 			attack.loopEnabled = value.value("loopEnabled", attack.loopEnabled);
 			attack.loopMaxCount = (std::max)(
 				value.value("loopMaxCount", attack.loopMaxCount), 0
@@ -2591,6 +3320,13 @@ namespace {
 								key.time = value.at("time").get<float>();
 								key.offset = vector("offset");
 								if (window.geometryTrack.shape == "Box" || value.contains("halfSize")) key.halfSize = vector("halfSize");
+								if (window.geometryTrack.shape == "Box" && value.contains("rotation")) {
+									const auto& rotation = value.at("rotation");
+									require(rotation.is_array() && rotation.size() == 4);
+									for (const auto& n : rotation) require(n.is_number());
+									key.rotation = {rotation[0].get<float>(), rotation[1].get<float>(),
+										rotation[2].get<float>(), rotation[3].get<float>()};
+								}
 								if (window.geometryTrack.shape == "Sphere" || value.contains("radius")) {
 									require(value.contains("radius") && value.at("radius").is_number());
 									key.radius = value.at("radius").get<float>();
@@ -2695,8 +3431,11 @@ namespace {
 		component.gameFlowRemainingTextEntityId = RemapEntityId(component.gameFlowRemainingTextEntityId, idMap, preserveUnmappedIds);
 		component.gameFlowResultRootEntityId = RemapEntityId(component.gameFlowResultRootEntityId, idMap, preserveUnmappedIds);
 		component.gameFlowUpgradeSelectionPanelEntityId = RemapEntityId(component.gameFlowUpgradeSelectionPanelEntityId, idMap, preserveUnmappedIds);
+		for (auto& spawnerId : component.gameFlowOpeningSpawnerEntityIds)
+			spawnerId = RemapEntityId(spawnerId, idMap, preserveUnmappedIds);
 		component.upgradePlayerEntityId = RemapEntityId(component.upgradePlayerEntityId, idMap, preserveUnmappedIds);
 		component.upgradeConfirmItemEntityId = RemapEntityId(component.upgradeConfirmItemEntityId, idMap, preserveUnmappedIds);
+		component.upgradeDetailsItemEntityId = RemapEntityId(component.upgradeDetailsItemEntityId, idMap, preserveUnmappedIds);
 		for (auto& slot : component.upgradeSlots) for (auto* id : {&slot.itemEntityId, &slot.summaryTextEntityId,
 			&slot.detailRootEntityId, &slot.titleTextEntityId, &slot.descriptionTextEntityId, &slot.selectedMarkerEntityId})
 			*id = RemapEntityId(*id, idMap, preserveUnmappedIds);
@@ -2724,9 +3463,22 @@ namespace {
 				preserveUnmappedIds
 			);
 		}
+		auto& move = component.animatorLocomotion;
+		if (move.motionOwnerEntityId != 0) {
+			move.motionOwnerEntityId = RemapEntityId(move.motionOwnerEntityId, idMap, preserveUnmappedIds);
+			// 再マップできなかった参照を自分を指す有効設定に変えない。
+			if (move.motionOwnerEntityId == 0) move.enabled = false;
+		}
 		component.hitBoxOwnerEntityId = RemapEntityId(
 			component.hitBoxOwnerEntityId, idMap, preserveUnmappedIds
 		);
+		component.weaponPickupInitialWeaponEntityId = RemapEntityId(component.weaponPickupInitialWeaponEntityId, idMap, preserveUnmappedIds);
+		component.weaponPickupMountEntityId = RemapEntityId(component.weaponPickupMountEntityId, idMap, preserveUnmappedIds);
+		component.weaponHudWeaponIconEntityId = RemapEntityId(component.weaponHudWeaponIconEntityId, idMap, preserveUnmappedIds);
+		component.weaponHudDurabilityMeterEntityId = RemapEntityId(component.weaponHudDurabilityMeterEntityId, idMap, preserveUnmappedIds);
+		component.weaponHudLastHitTextEntityId = RemapEntityId(component.weaponHudLastHitTextEntityId, idMap, preserveUnmappedIds);
+		component.weaponHudPickupPromptEntityId = RemapEntityId(component.weaponHudPickupPromptEntityId, idMap, preserveUnmappedIds);
+		component.weaponHudCandidateMarkerEntityId = RemapEntityId(component.weaponHudCandidateMarkerEntityId, idMap, preserveUnmappedIds);
 		component.statTextStatsEntityId = RemapEntityId(component.statTextStatsEntityId, idMap, preserveUnmappedIds);
 		component.healthStatsEntityId = RemapEntityId(component.healthStatsEntityId, idMap, preserveUnmappedIds);
 		component.hurtBoxStatsEntityId = RemapEntityId(
@@ -2752,6 +3504,10 @@ namespace {
 		component.projectileHomingTargetEntityId = RemapEntityId(
 			component.projectileHomingTargetEntityId, idMap, preserveUnmappedIds
 		);
+		// 発生元の参照はPrefab化・展開・複製で他のコンポーネント参照と同じID空間へ移す。
+		for (auto& rule : component.particleRules) {
+			rule.particleSpawnEntityId = RemapEntityId(rule.particleSpawnEntityId, idMap, preserveUnmappedIds);
+		}
 		for (SceneEventBinding& binding : component.eventBindings) {
 			binding.targetEntityId = RemapEntityId(
 				binding.targetEntityId, idMap, preserveUnmappedIds
@@ -2770,6 +3526,14 @@ namespace {
 		component.menuCancelItemEntityId = RemapEntityId(component.menuCancelItemEntityId, idMap, preserveUnmappedIds);
 		component.menuLabelEntityId = RemapEntityId(component.menuLabelEntityId, idMap, preserveUnmappedIds);
 		component.menuSelectionMarkerEntityId = RemapEntityId(component.menuSelectionMarkerEntityId, idMap, preserveUnmappedIds);
+		component.cameraOptionsSensitivityItemId = RemapEntityId(component.cameraOptionsSensitivityItemId, idMap, preserveUnmappedIds);
+		component.cameraOptionsInvertPitchItemId = RemapEntityId(component.cameraOptionsInvertPitchItemId, idMap, preserveUnmappedIds);
+		component.cameraOptionsInvertYawItemId = RemapEntityId(component.cameraOptionsInvertYawItemId, idMap, preserveUnmappedIds);
+		component.cameraOptionsDefaultsItemId = RemapEntityId(component.cameraOptionsDefaultsItemId, idMap, preserveUnmappedIds);
+		component.cameraOptionsApplyItemId = RemapEntityId(component.cameraOptionsApplyItemId, idMap, preserveUnmappedIds);
+		component.cameraOptionsBackItemId = RemapEntityId(component.cameraOptionsBackItemId, idMap, preserveUnmappedIds);
+		component.cameraOptionsStatusTextId = RemapEntityId(component.cameraOptionsStatusTextId, idMap, preserveUnmappedIds);
+		component.cameraOptionsHpDisplayItemId = RemapEntityId(component.cameraOptionsHpDisplayItemId, idMap, preserveUnmappedIds);
 		component.gamePausePanelEntityId = RemapEntityId(component.gamePausePanelEntityId, idMap, preserveUnmappedIds);
 		for (ScenePrefabAnimationClip& clip : component.prefabAnimationClips) {
 			for (SceneAnimationTrack& track : clip.tracks) {
@@ -2875,6 +3639,10 @@ namespace {
 				component.enabled = value.value("enabled", true);
 				ReadUIFields(value, component);
 				component.modelPath = value.value("modelPath", std::string{});
+				if (component.type == "MeshRenderer") {
+					const auto asset = value.find("fractureAssetPath");
+					if (asset != value.end() && asset->is_string()) component.fractureAssetPath = asset->get<std::string>();
+				}
 				component.meshCullMode = value.value(
 					"cullMode",
 					component.meshCullMode
@@ -3119,6 +3887,23 @@ namespace {
 						}
 					}
 				}
+				if (component.type == "MilestoneUpgradePickup") {
+					if (const auto radius = value.find("pickupRadius"); radius != value.end()) {
+						const double parsed = radius->is_number() ? radius->get<double>() : 0.0;
+						if (!std::isfinite(parsed) || parsed <= 0.0 || parsed > (std::numeric_limits<float>::max)() ||
+							static_cast<float>(parsed) <= 0.0f)
+							throw json::type_error::create(302, "FlowPreparation:MilestonePickupRadius", &*radius);
+						component.milestonePickupRadius = static_cast<float>(parsed);
+					}
+					const auto readSound = [&](const char* key, std::string& target) {
+						if (const auto sound = value.find(key); sound != value.end()) {
+							if (!sound->is_string()) throw json::type_error::create(302, "FlowPreparation:MilestonePickupSound", &*sound);
+							target = sound->get<std::string>();
+						}
+					};
+					readSound("spawnSoundPath", component.milestonePickupSpawnSoundPath);
+					readSound("collectSoundPath", component.milestonePickupCollectSoundPath);
+				}
 				if (component.type == "GameFlowDirector") {
 					component.gameFlowAutoStart = value.value("autoStart", component.gameFlowAutoStart);
 					component.gameFlowStartSequence = value.value("startSequence", component.gameFlowStartSequence);
@@ -3146,6 +3931,65 @@ namespace {
 					component.gameFlowUpgradeSelectionPanelEntityId = value.value("upgradeSelectionPanelEntityId", uint64_t{});
 					component.gameFlowResultTimeTextEntityId = value.value("resultTimeTextEntityId", uint64_t{});
 					component.gameFlowResultMotionClipId = value.value("resultMotionClipId", std::string{});
+					component.gameFlowProgressionMode = value.value("progressionMode", component.gameFlowProgressionMode);
+					if (const auto mode = value.find("milestoneUpgradeMode"); mode != value.end()) {
+						if (!mode->is_string()) throw json::type_error::create(302, "FlowPreparation:MilestoneUpgradeMode", &*mode);
+						component.gameFlowMilestoneUpgradeMode = mode->get<std::string>();
+					}
+					if (const auto prefab = value.find("milestoneUpgradePrefabPath"); prefab != value.end()) {
+						if (!prefab->is_string()) throw json::type_error::create(302, "FlowPreparation:MilestonePickupPrefab", &*prefab);
+						component.gameFlowMilestoneUpgradePrefabPath = prefab->get<std::string>();
+					}
+					if (const auto policy = value.find("milestoneSpawnPolicy"); policy != value.end()) {
+						if (!policy->is_string()) throw json::type_error::create(302, "FlowPreparation:MilestoneSpawnPolicy", &*policy);
+						component.gameFlowMilestoneSpawnPolicy = policy->get<std::string>();
+					}
+					const auto readSpawnDistance = [&](const char* key, float& target) {
+						const auto distance = value.find(key);
+						if (distance == value.end()) return;
+						if (!distance->is_number()) throw json::type_error::create(302, "FlowPreparation:MilestoneSpawnDistance", &*distance);
+						const double parsed = distance->get<double>();
+						if (!std::isfinite(parsed) || std::abs(parsed) > (std::numeric_limits<float>::max)())
+							throw json::type_error::create(302, "FlowPreparation:MilestoneSpawnDistance", &*distance);
+						target = static_cast<float>(parsed);
+					};
+					readSpawnDistance("milestoneSpawnMinDistance", component.gameFlowMilestoneSpawnMinDistance);
+					readSpawnDistance("milestoneSpawnMaxDistance", component.gameFlowMilestoneSpawnMaxDistance);
+					if (const auto limit = value.find("milestoneConcurrentEnemyLimit"); limit != value.end()) {
+						if (!limit->is_number_integer() || limit->get<double>() < (std::numeric_limits<int>::min)() ||
+							limit->get<double>() > (std::numeric_limits<int>::max)())
+							throw json::type_error::create(302, "FlowPreparation:MilestoneConcurrentEnemyLimit", &*limit);
+						component.gameFlowMilestoneConcurrentEnemyLimit = limit->get<int>();
+					}
+					if (const auto count = value.find("clearKillCount"); count != value.end()) {
+						if (!count->is_number_integer() || count->get<double>() < 0.0 ||
+							count->get<double>() > (std::numeric_limits<int>::max)())
+							throw json::type_error::create(302, "FlowPreparation:ClearKillCount", &*count);
+						component.gameFlowClearKillCount = count->get<int>();
+					}
+					if (const auto count = value.find("killsPerUpgrade"); count != value.end()) {
+						if (!count->is_number_integer() || count->get<double>() < (std::numeric_limits<int>::min)() ||
+							count->get<double>() > (std::numeric_limits<int>::max)())
+							throw json::type_error::create(302, "FlowPreparation:MilestoneInterval", &*count);
+						component.gameFlowKillsPerUpgrade = count->get<int>();
+					}
+					if (const auto ids = value.find("openingSpawnerEntityIds"); ids != value.end()) {
+						if (!ids->is_array()) throw json::type_error::create(302, "FlowPreparation:OpeningSpawner", &*ids);
+						for (const auto& id : *ids) {
+							if (!id.is_number_unsigned() && (!id.is_number_integer() || id.get<int64_t>() < 0))
+								throw json::type_error::create(302, "FlowPreparation:OpeningSpawner", &id);
+							component.gameFlowOpeningSpawnerEntityIds.push_back(id.get<uint64_t>());
+						}
+					}
+					if (const auto pool = value.find("milestoneUpgradePool"); pool != value.end()) {
+						if (!pool->is_array()) throw json::type_error::create(302, "UpgradeSelection:Pool", &*pool);
+						for (const auto& row : *pool) {
+							if (!row.is_object() || (row.contains("weight") && !row.at("weight").is_number()))
+								throw json::type_error::create(302, "UpgradeSelection:Pool", &row);
+							component.gameFlowMilestoneUpgradePool.push_back({
+								row.value("id", std::string{}), row.value("weight", 1.0f)});
+						}
+					}
 					component.gameFlowPhases.clear();
 					if (const auto phases = value.find("phases"); phases != value.end() && phases->is_array()) {
 						for (const json& sourcePhase : *phases) {
@@ -3387,6 +4231,10 @@ namespace {
 					"maxPitch",
 					component.thirdPersonMaxPitch
 				);
+				if (const auto weight = value.find("combatFocusWeight"); weight != value.end() && weight->is_number()) {
+					const double number = weight->get<double>();
+					if (std::isfinite(number)) component.thirdPersonCombatFocusWeight = static_cast<float>(std::clamp(number, 0.0, 1.0));
+				}
 				component.thirdPersonOcclusionMargin = value.value(
 					"occlusionMargin",
 					component.thirdPersonOcclusionMargin
@@ -3395,6 +4243,15 @@ namespace {
 					"occlusionMask",
 					component.thirdPersonOcclusionMask
 				);
+				if (const auto coverage = value.find("buildingFadeMinimumCoverage");
+					coverage != value.end() && coverage->is_number()) {
+					// floatへ変換する前に丸め、有限の大きなJSON数値も端の値として扱う。
+					const double number = coverage->get<double>();
+					if (std::isfinite(number)) {
+						component.thirdPersonBuildingFadeMinimumCoverage =
+							static_cast<float>(std::clamp(number, 0.0, 1.0));
+					}
+				}
 				component.thirdPersonOcclusionPullInSmoothTime = (std::max)(
 					value.value(
 						"occlusionPullInSmoothTime",
@@ -3448,6 +4305,12 @@ namespace {
 					component.thirdPersonInvertPitch
 				);
 				if (component.type == "Animator") {
+					if (value.contains("boneClips") && value.at("boneClips").is_array()) {
+						for (const auto& path : value.at("boneClips")) {
+							// 不正な要素も欠番として残し、後続の既定クリップ番号を維持する。
+							component.animatorBoneClipPaths.push_back(path.is_string() ? path.get<std::string>() : std::string{});
+						}
+					}
 					component.animatorPlayOnStart = value.value(
 						"playOnStart",
 						component.animatorPlayOnStart
@@ -3480,6 +4343,34 @@ namespace {
 					);
 					if (component.animatorBlendCurve != "Linear") {
 						component.animatorBlendCurve = "SmoothStep";
+					}
+					if (const auto fields = value.find("locomotion"); fields != value.end()) {
+						if (!fields->is_object()) throw json::type_error::create(302, "Animator:LocomotionObject", &*fields);
+						auto& move = component.animatorLocomotion;
+						move.enabled = fields->value("enabled", move.enabled);
+						move.idleClip = fields->value("idleClip", move.idleClip);
+						if (const auto ref = fields->find("motionOwnerEntityId"); ref != fields->end()) {
+							if (!ref->is_number_unsigned() && (!ref->is_number_integer() || *ref < 0))
+								throw json::type_error::create(302, "Animator:LocomotionOwner", &*ref);
+							move.motionOwnerEntityId = ref->get<uint64_t>();
+						}
+						const auto readClip = [&](const char* key, SceneAnimatorLocomotionClip& clip) {
+							const auto row = fields->find(key);
+							if (row == fields->end()) return;
+							if (!row->is_object()) throw json::type_error::create(302, "Animator:LocomotionClip", &*row);
+							clip.clip = row->value("clip", clip.clip);
+							if (const auto speed = row->find("referenceSpeed"); speed != row->end()) {
+								if (!speed->is_number()) throw json::type_error::create(302, "Animator:LocomotionSpeed", &*speed);
+								clip.referenceSpeed = speed->get<float>();
+								if (!clip.HasValidReferenceSpeed())
+									throw json::type_error::create(302, "Animator:LocomotionSpeed", &*speed);
+							}
+						};
+						readClip("walk", move.walk);
+						readClip("run", move.run);
+						readClip("back", move.back);
+						readClip("strafeLeft", move.strafeLeft);
+						readClip("strafeRight", move.strafeRight);
 					}
 				}
 				component.physicsBodyType = value.value(
@@ -3602,6 +4493,18 @@ namespace {
 						64
 					);
 				}
+				if (component.type == "PlayerBehavior" && value.contains("guard")) {
+					const auto& saved = value.at("guard");
+					auto& guard = component.playerGuard;
+					guard.enabled = saved.value("enabled", guard.enabled);
+					guard.parryWindowSeconds = saved.value("parryWindowSeconds", guard.parryWindowSeconds);
+					guard.parryRearmSeconds = saved.value("parryRearmSeconds", guard.parryRearmSeconds);
+					guard.damageReduction = saved.value("damageReduction", guard.damageReduction);
+					guard.parryRadius = saved.value("parryRadius", guard.parryRadius);
+					guard.parryHorizontalSpeed = saved.value("parryHorizontalSpeed", guard.parryHorizontalSpeed);
+					guard.parryUpwardSpeed = saved.value("parryUpwardSpeed", guard.parryUpwardSpeed);
+					guard.parryHitStopSeconds = saved.value("parryHitStopSeconds", guard.parryHitStopSeconds);
+				}
 				component.playerMoveSpeed = value.value(
 					"moveSpeed",
 					component.playerMoveSpeed
@@ -3618,6 +4521,8 @@ namespace {
 					"dashMultiplier",
 					component.playerDashMultiplier
 				);
+				if (component.type == "PlayerBehavior")
+					component.playerBodyFacingMode = value.value("bodyFacingMode", component.playerBodyFacingMode);
 				component.playerCameraRelativeMove = value.value(
 					"cameraRelativeMove",
 					component.playerCameraRelativeMove
@@ -4152,6 +5057,7 @@ namespace {
 				if (component.type == "UpgradeSelection") {
 					component.upgradePlayerEntityId = value.value("playerEntityId", uint64_t{});
 					component.upgradeConfirmItemEntityId = value.value("confirmItemEntityId", uint64_t{});
+					component.upgradeDetailsItemEntityId = ReadMenuEntityId(value, "detailsItemEntityId", 0);
 					if (value.contains("slots")) {
 						const auto& slots = value.at("slots");
 						if (!slots.is_array() || slots.size() != 3) throw json::type_error::create(302, "Upgrade slots must contain three objects", &slots);
@@ -4200,6 +5106,110 @@ namespace {
 						component.runUpgradeEntries.push_back(std::move(entry));
 					}
 				}
+				const auto readWeaponEntityId = [&](const char* key) -> uint64_t {
+					const auto field = value.find(key);
+					if (field == value.end()) return 0;
+					if (!field->is_number_unsigned() && (!field->is_number_integer() || field->get<int64_t>() < 0))
+						throw json::type_error::create(302, std::string("WeaponReference: ") + key, &*field);
+					return field->get<uint64_t>();
+				};
+				const auto readWeaponNumber = [&](const char* key, float fallback) {
+					const auto field = value.find(key);
+					if (field == value.end()) return fallback;
+					if (!field->is_number()) throw json::type_error::create(302, std::string("WeaponNumber: ") + key, &*field);
+					const float number = field->get<float>();
+					if (!std::isfinite(number)) throw json::type_error::create(302, std::string("WeaponNumber: ") + key, &value);
+					return number;
+				};
+				const auto readWeaponDurability = [&]() -> int32_t {
+					const auto field = value.find("maxDurability");
+					if (field == value.end()) return component.pickupWeaponMaxDurability;
+					if (!field->is_number_integer() || *field < 1 || *field > (std::numeric_limits<int32_t>::max)())
+						throw json::type_error::create(302, "PickupWeapon:InvalidDurability", &*field);
+					return field->get<int32_t>();
+				};
+				const auto readWeaponVector = [&](const char* key) {
+					const auto& field = value.at(key);
+					if (!field.is_array() || field.size() != 3 ||
+						!std::all_of(field.begin(), field.end(), [](const json& item) {
+							return item.is_number() && std::isfinite(item.get<float>());
+						}))
+						throw json::type_error::create(302, std::string("WeaponVector: ") + key, &field);
+					return JsonToVector(field, Vector3{});
+				};
+				if (component.type == "PickupWeapon") {
+					component.pickupWeaponDisplayName = value.value("displayName", component.pickupWeaponDisplayName);
+					component.pickupWeaponMaxDurability = readWeaponDurability();
+					if (const auto fields = value.find("breakHit"); fields != value.end()) {
+						if (!fields->is_object()) throw json::type_error::create(302, "PickupWeapon:InvalidBreakHit", &*fields);
+						auto& settings = component.pickupWeaponBreakHit;
+						const auto readNumber = [&](const char* key, float fallback) {
+							const auto field = fields->find(key);
+							if (field == fields->end()) return fallback;
+							if (!field->is_number()) throw json::type_error::create(302, "PickupWeapon:InvalidBreakHit", &*field);
+							return field->get<float>();
+						};
+						settings.enabled = fields->value("enabled", settings.enabled);
+						settings.damageMultiplier = readNumber("damageMultiplier", settings.damageMultiplier);
+						settings.hitStopAddSeconds = readNumber("hitStopAddSeconds", settings.hitStopAddSeconds);
+						settings.slowScale = readNumber("slowScale", settings.slowScale);
+						settings.slowSeconds = readNumber("slowSeconds", settings.slowSeconds);
+						settings.particleEffectPath = fields->value("particleEffectPath", settings.particleEffectPath);
+						if (!settings.IsValid()) throw json::type_error::create(302, "PickupWeapon:InvalidBreakHit", &*fields);
+					}
+					component.pickupWeaponIconTexturePath = value.value("iconTexturePath", component.pickupWeaponIconTexturePath);
+					if (value.contains("mountTranslation")) component.pickupWeaponMountTranslation = readWeaponVector("mountTranslation");
+					if (value.contains("mountRotation")) component.pickupWeaponMountRotation = readWeaponVector("mountRotation");
+					if (value.contains("mountScale")) component.pickupWeaponMountScale = readWeaponVector("mountScale");
+					const auto& scale = component.pickupWeaponMountScale;
+					if (scale.x <= 0.0f || scale.y <= 0.0f || scale.z <= 0.0f)
+						throw json::type_error::create(302, "PickupWeapon:InvalidScale", &value);
+				}
+				if (component.type == "WeaponSwapPostEffect")
+					component.weaponSwapPostEffect = WeaponSwapPostEffectFromJson(value);
+				if (component.type == "WeaponPickup") {
+					component.weaponPickupInitialWeaponEntityId = readWeaponEntityId("initialWeaponEntityId");
+					component.weaponPickupMountEntityId = readWeaponEntityId("mountEntityId");
+					component.weaponPickupDistance = readWeaponNumber("pickupDistance", component.weaponPickupDistance);
+					component.weaponPickupViewHalfAngleDegrees = readWeaponNumber("viewHalfAngleDegrees", component.weaponPickupViewHalfAngleDegrees);
+					component.weaponPickupMaxHeightDifference = readWeaponNumber("maxHeightDifference", component.weaponPickupMaxHeightDifference);
+					component.weaponPickupPullSeconds = readWeaponNumber("pullSeconds", component.weaponPickupPullSeconds);
+					if (const auto fields = value.find("breakSwapSlow"); fields != value.end()) {
+						if (!fields->is_object())
+							throw json::type_error::create(302, "WeaponPickup:BreakSwapSlow", &*fields);
+						auto& slow = component.weaponPickupBreakSwapSlow;
+						for (const auto* key : {"seconds", "scale", "pickupDistanceMultiplier"}) {
+							if (fields->contains(key) && !fields->at(key).is_number())
+								throw json::type_error::create(302, "WeaponPickup:BreakSwapSlow", &fields->at(key));
+						}
+						slow.seconds = fields->value("seconds", slow.seconds);
+						slow.scale = fields->value("scale", slow.scale);
+						slow.pickupDistanceMultiplier = fields->value("pickupDistanceMultiplier", slow.pickupDistanceMultiplier);
+						if (const auto fade = fields->find("fadeInSeconds"); fade != fields->end() && fade->is_number()) {
+							const double seconds = fade->get<double>();
+							// 任意の入り時間だけを既定値に戻し、従来の設定値や読込診断を維持する。
+							if (seconds >= 0.0 && seconds <= 4.0 && static_cast<float>(seconds) <= slow.seconds)
+								slow.fadeInSeconds = static_cast<float>(seconds);
+						}
+						if (!slow.IsValid())
+							throw json::type_error::create(302, "WeaponPickup:BreakSwapSlow", &*fields);
+					}
+					if (component.weaponPickupDistance <= 0.0f || component.weaponPickupViewHalfAngleDegrees <= 0.0f ||
+						component.weaponPickupViewHalfAngleDegrees >= 90.0f || component.weaponPickupMaxHeightDifference < 0.0f ||
+						component.weaponPickupPullSeconds <= 0.0f)
+						throw json::type_error::create(302, "WeaponPickup:InvalidRange", &value);
+				}
+				if (component.type == "WeaponHud") {
+					component.weaponHudWeaponIconEntityId = readWeaponEntityId("weaponIconEntityId");
+					component.weaponHudDurabilityMeterEntityId = readWeaponEntityId("durabilityMeterEntityId");
+					component.weaponHudLastHitTextEntityId = readWeaponEntityId("lastHitTextEntityId");
+					component.weaponHudPickupPromptEntityId = readWeaponEntityId("pickupPromptEntityId");
+					component.weaponHudCandidateMarkerEntityId = readWeaponEntityId("candidateMarkerEntityId");
+					if (const auto path = value.find("selectionEffectPath"); path != value.end()) {
+						if (!path->is_string()) throw json::type_error::create(302, "WeaponHud:SelectionEffect", &*path);
+						component.weaponHudSelectionEffectPath = path->get<std::string>();
+					}
+				}
 				if (component.type == "StatTextDisplay") {
 					component.statTextStatsEntityId = value.value("statsEntityId", uint64_t{0});
 					component.statTextStatsEntityName = value.value("statsEntityName", std::string{});
@@ -4208,6 +5218,105 @@ namespace {
 					component.statTextPrefix = value.value("prefix", std::string{"HP "});
 					component.statTextSuffix = value.value("suffix", std::string{});
 					component.statTextDecimalPlaces = value.value("decimalPlaces", 0);
+				}
+				if (component.type == "Particle") {
+					const auto appendRule = [&](const json& fields) {
+						SceneParticleRule rule;
+						rule.particleTrigger = fields.value("particleTrigger", rule.particleTrigger);
+						if (const auto follow = fields.find("particleFollowSourceTranslation"); follow != fields.end() && follow->is_boolean()) {
+							rule.particleFollowSourceTranslation = follow->get<bool>();
+						}
+						if (const auto mode = fields.find("particleMoveVelocityMode"); mode != fields.end()) {
+							rule.particleMoveVelocityMode = mode->is_string() ? mode->get<std::string>() : std::string{};
+						}
+						if (const auto mode = fields.find("particleEmissionMode"); mode != fields.end()) {
+							rule.particleEmissionMode = mode->is_string() ? mode->get<std::string>() : std::string{};
+						}
+						if (const auto seconds = fields.find("particleDurationSeconds"); seconds != fields.end() && seconds->is_number()) {
+							const double value = seconds->get<double>();
+							if (std::isfinite(value) && std::abs(value) <= (std::numeric_limits<float>::max)()) rule.particleDurationSeconds = static_cast<float>(value);
+						}
+						if (const auto source = fields.find("particleMovementSource"); source != fields.end()) {
+							rule.particleMovementSource = source->is_string() ? source->get<std::string>() : std::string{};
+						}
+						if (const auto mode = fields.find("particleMovementMode"); mode != fields.end()) {
+							rule.particleMovementMode = mode->is_string() ? mode->get<std::string>() : std::string{};
+						}
+						if (const auto seconds = fields.find("particleMovementCooldownSeconds"); seconds != fields.end()) {
+							// 欠落時は既定値。不正な保存値は警告・修正できるよう無効値を残す。
+							const double value = seconds->is_number() ? seconds->get<double>() : 0.0;
+							rule.particleMovementCooldownSeconds = value > 0.0 && value <= (std::numeric_limits<float>::max)()
+								? static_cast<float>(value) : 0.0f;
+						}
+						const bool trail = rule.particleTrigger == "OnEquippedAttackInterval";
+						const bool equippedAttackEmission = rule.particleTrigger == "WhileEquippedAttackEmit";
+						const auto validNumber = [](const json& value) {
+							return value.is_number() && std::isfinite(value.get<double>()) &&
+								std::abs(value.get<double>()) <= (std::numeric_limits<float>::max)();
+						};
+						const auto validPoint = [&](const json& point) {
+							return point.is_array() && point.size() == 3 &&
+								std::all_of(point.begin(), point.end(), validNumber);
+						};
+						if (equippedAttackEmission) {
+							if (const auto path = fields.find("particleEffectPath"); path != fields.end() && path->is_string())
+								rule.particleEffectPath = path->get<std::string>();
+							if (const auto attack = fields.find("particleAttackName"); attack != fields.end() && attack->is_string())
+								rule.particleAttackName = attack->get<std::string>();
+						} else {
+							rule.particleEffectPath = fields.value("particleEffectPath", rule.particleEffectPath);
+							rule.particleAttackName = fields.value("particleAttackName", rule.particleAttackName);
+						}
+						if (trail || equippedAttackEmission) {
+							// 欠落・不正は空区間または同一点として残す。既存行とScene全体は開ける。
+							const auto begin = fields.find("particleAttackTime");
+							const auto end = fields.find("particleAttackEndTime");
+							if (begin != fields.end() && end != fields.end() && validNumber(*begin) && validNumber(*end)) {
+								rule.particleAttackTime = begin->get<float>();
+								rule.particleAttackEndTime = end->get<float>();
+							}
+							if (trail) {
+								const auto base = fields.find("particleTrailBaseLocal");
+								const auto tip = fields.find("particleTrailTipLocal");
+								if (base != fields.end() && tip != fields.end() && validPoint(*base) && validPoint(*tip)) {
+									rule.particleTrailBaseLocal = JsonToVector(*base, Vector3{});
+									rule.particleTrailTipLocal = JsonToVector(*tip, Vector3{});
+								}
+							} else if (const auto anchor = fields.find("particleAttackAnchor"); anchor != fields.end()) {
+								rule.particleAttackAnchor = anchor->is_string() ? anchor->get<std::string>() : std::string{};
+							}
+						} else rule.particleAttackTime = fields.value("particleAttackTime", rule.particleAttackTime);
+						if (const auto multiplier = fields.find("particleKnockbackVelocityMultiplier"); multiplier != fields.end()) {
+							// 不正な値は未指定（旧動作）と区別し、Inspectorで修正できるようにする。
+							const double factor = multiplier->is_number() ? multiplier->get<double>() : -1.0;
+							rule.particleKnockbackVelocityMultiplier = factor >= 0.0 && factor <= (std::numeric_limits<float>::max)()
+								? static_cast<float>(factor) : -1.0f;
+						}
+						if (equippedAttackEmission) {
+							if (const auto id = fields.find("particleSpawnEntityId"); id != fields.end() && id->is_number_unsigned())
+								rule.particleSpawnEntityId = id->get<uint64_t>();
+							if (const auto name = fields.find("particleSpawnEntityName"); name != fields.end() && name->is_string())
+								rule.particleSpawnEntityName = name->get<std::string>();
+						} else {
+							rule.particleSpawnEntityId = fields.value("particleSpawnEntityId", rule.particleSpawnEntityId);
+							rule.particleSpawnEntityName = fields.value("particleSpawnEntityName", rule.particleSpawnEntityName);
+						}
+						if (const auto offset = fields.find("particleSpawnOffset"); offset != fields.end()) {
+							if (equippedAttackEmission && !validPoint(*offset)) {
+								// 不正な点を原点で放出しないよう、この行の区間だけを無効にする。
+								rule.particleAttackEndTime = rule.particleAttackTime;
+							} else rule.particleSpawnOffset = JsonToVector(*offset, rule.particleSpawnOffset);
+						}
+						component.particleRules.push_back(std::move(rule));
+					};
+					// 新配列を優先し、明示的な空配列と旧形式の既定一行を区別する。
+					if (value.contains("particleRules")) {
+						for (const auto& rule : value.at("particleRules").get_ref<const json::array_t&>()) {
+							appendRule(rule);
+						}
+					} else {
+						appendRule(value);
+					}
 				}
 				if (component.type == "Health") {
 					component.healthStatsEntityId = value.value("statsEntityId", uint64_t{0});
@@ -4272,6 +5381,16 @@ namespace {
 						component.menuSelectedTextColor = JsonToVector(value.at("selectedTextColor"), component.menuSelectedTextColor);
 					}
 				}
+				if (component.type == "GameCameraOptions") {
+					component.cameraOptionsSensitivityItemId = ReadMenuEntityId(value, "sensitivityItemId", component.cameraOptionsSensitivityItemId);
+					component.cameraOptionsInvertPitchItemId = ReadMenuEntityId(value, "invertPitchItemId", component.cameraOptionsInvertPitchItemId);
+					component.cameraOptionsInvertYawItemId = ReadMenuEntityId(value, "invertYawItemId", component.cameraOptionsInvertYawItemId);
+					component.cameraOptionsDefaultsItemId = ReadMenuEntityId(value, "defaultsItemId", component.cameraOptionsDefaultsItemId);
+					component.cameraOptionsApplyItemId = ReadMenuEntityId(value, "applyItemId", component.cameraOptionsApplyItemId);
+					component.cameraOptionsBackItemId = ReadMenuEntityId(value, "backItemId", component.cameraOptionsBackItemId);
+					component.cameraOptionsStatusTextId = ReadMenuEntityId(value, "statusTextId", component.cameraOptionsStatusTextId);
+					component.cameraOptionsHpDisplayItemId = ReadMenuEntityId(value, "hpDisplayItemId", 0);
+				}
 				if (component.type == "GamePause") {
 					component.gamePausePanelEntityId = ReadMenuEntityId(value, "pausePanelEntityId", component.gamePausePanelEntityId);
 					component.gamePauseBgm = value.value("pauseBgm", component.gamePauseBgm);
@@ -4287,6 +5406,13 @@ namespace {
 					component.audioPitch = (std::max)(value.value("pitch", component.audioPitch), 0.01f);
 					component.audioLoop = value.value("loop", component.audioLoop);
 					component.audioPlayOnStart = value.value("playOnStart", component.audioPlayOnStart);
+					component.audioPlayOnEnable = value.value("playOnEnable", component.audioPlayOnEnable);
+					if (const auto scale = value.find("dopplerScale"); scale != value.end()) {
+						const double parsed = scale->is_number() ? scale->get<double>() : -1.0;
+						if (!std::isfinite(parsed) || parsed < 0.0 || parsed > 1.0)
+							throw json::type_error::create(302, "AudioSource:DopplerScale", &*scale);
+						component.audioDopplerScale = static_cast<float>(parsed);
+					}
 					component.audioStopOnDisable = value.value("stopOnDisable", component.audioStopOnDisable);
 					component.audioDecompressOnLoad = value.value("decompressOnLoad", component.audioDecompressOnLoad);
 					component.audioStreamFromDisk = value.value("streamFromDisk", component.audioStreamFromDisk);
@@ -4422,8 +5548,58 @@ namespace {
 						"statsEntityName", component.hurtBoxStatsEntityName
 					);
 				}
-				if (component.type == "AttackSet" && value.contains("attacks")) {
-					ReadAttackDefinitions(value.at("attacks"), component.attackDefinitions);
+				if (component.type == "AttackSet") {
+					if (value.contains("attacks")) ReadAttackDefinitions(value.at("attacks"), component.attackDefinitions);
+					if (const auto fields = value.find("swordBackflip"); fields != value.end()) {
+						if (!fields->is_object())
+							throw json::type_error::create(302, "AttackSet:SwordBackflip", &*fields);
+						for (const auto* key : {"launchTime", "launchUpwardSpeed", "inputStartTime", "inputEndTime", "diveSpeed"}) {
+							const auto number = fields->find(key);
+							if (number == fields->end()) continue;
+							if (!number->is_number() || !std::isfinite(number->get<double>()) ||
+								std::abs(number->get<double>()) > (std::numeric_limits<float>::max)())
+								throw json::type_error::create(302, "AttackSet:SwordBackflipTiming", &*number);
+						}
+						auto& sword = component.attackSetSwordBackflip;
+						sword.enabled = fields->value("enabled", sword.enabled);
+						sword.anchorAttackName = fields->value("anchorAttackName", sword.anchorAttackName);
+						sword.launchAttackName = fields->value("launchAttackName", sword.launchAttackName);
+						sword.diveStateName = fields->value("diveStateName", sword.diveStateName);
+						sword.diveAttackName = fields->value("diveAttackName", sword.diveAttackName);
+						sword.launchTime = fields->value("launchTime", sword.launchTime);
+						sword.launchUpwardSpeed = fields->value("launchUpwardSpeed", sword.launchUpwardSpeed);
+						sword.inputStartTime = fields->value("inputStartTime", sword.inputStartTime);
+						sword.inputEndTime = fields->value("inputEndTime", sword.inputEndTime);
+						sword.diveSpeed = fields->value("diveSpeed", sword.diveSpeed);
+						if (const auto index = fields->find("impactWindowIndex"); index != fields->end()) {
+							if (!index->is_number_integer() || index->get<uint64_t>() > (std::numeric_limits<uint32_t>::max)())
+								throw json::type_error::create(302, "AttackSet:SwordBackflipImpact", &*index);
+							sword.impactWindowIndex = index->get<uint32_t>();
+						}
+					}
+					if (const auto fields = value.find("spearCombo"); fields != value.end()) {
+						if (!fields->is_object())
+							throw json::type_error::create(302, "AttackSet:SpearComboValues", &*fields);
+						auto& spear = component.attackSetSpearCombo;
+						for (const auto* key : {"throwReleaseSeconds", "throwDistance", "throwSpeed", "suctionRadius",
+							"suctionMaxHeightDifference", "suctionSpeed", "riseHeight", "riseSpeed", "fallSpeed", "floorProbeDistance"}) {
+							if (fields->contains(key) && !fields->at(key).is_number())
+								throw json::type_error::create(302, "AttackSet:SpearComboValues", &fields->at(key));
+						}
+						spear.enabled = fields->value("enabled", spear.enabled);
+						spear.throwReleaseSeconds = fields->value("throwReleaseSeconds", spear.throwReleaseSeconds);
+						spear.throwDistance = fields->value("throwDistance", spear.throwDistance);
+						spear.throwSpeed = fields->value("throwSpeed", spear.throwSpeed);
+						spear.suctionRadius = fields->value("suctionRadius", spear.suctionRadius);
+						spear.suctionMaxHeightDifference = fields->value("suctionMaxHeightDifference", spear.suctionMaxHeightDifference);
+						spear.suctionSpeed = fields->value("suctionSpeed", spear.suctionSpeed);
+						spear.riseHeight = fields->value("riseHeight", spear.riseHeight);
+						spear.riseSpeed = fields->value("riseSpeed", spear.riseSpeed);
+						spear.fallSpeed = fields->value("fallSpeed", spear.fallSpeed);
+						spear.floorProbeDistance = fields->value("floorProbeDistance", spear.floorProbeDistance);
+						if (!spear.IsValid())
+							throw json::type_error::create(302, "AttackSet:SpearComboValues", &*fields);
+					}
 				}
 				if (component.type == "HitReaction") {
 					component.hitReactionKnockbackMultiplier = value.value(
@@ -4505,6 +5681,7 @@ namespace {
 						charge.startDistance = source.value("startDistance", 0.0f);
 						charge.movementEasing = source.value("movementEasing", charge.movementEasing);
 						charge.poseEnabled = source.value("poseEnabled", true);
+						charge.bodyAnimation = source.value("bodyAnimation", charge.bodyAnimation);
 						charge.aimSeconds = source.value("aimSeconds", charge.aimSeconds);
 						charge.lockedSeconds = source.value("lockedSeconds", charge.lockedSeconds);
 						charge.speed = source.value("speed", charge.speed);
@@ -4681,6 +5858,12 @@ namespace {
 					component.enemySpawnerInitialCount = value.value(
 						"initialCount", component.enemySpawnerInitialCount
 					);
+					if (const auto count = value.find("milestoneTotalCount"); count != value.end()) {
+						if (!count->is_number_integer() || count->get<double>() < 0.0 ||
+							count->get<double>() > (std::numeric_limits<int>::max)())
+							throw json::type_error::create(302, "FlowPreparation:MilestoneSpawnerTotal", &*count);
+						component.enemySpawnerMilestoneTotalCount = count->get<int>();
+					}
 					component.enemySpawnerMaxAlive = value.value(
 						"maxAlive", component.enemySpawnerMaxAlive
 					);
@@ -5477,7 +6660,7 @@ namespace {
 		return false;
 	}
 
-	bool ApplyJsonPropertyPatch(json& target, const json& patch) {
+	bool ApplyJsonPropertyPatch(json& target, const json& patch, bool* ambiguousParticleRule = nullptr) {
 		if (!patch.is_array()) {
 			return false;
 		}
@@ -5490,8 +6673,17 @@ namespace {
 				) {
 					return false;
 				}
-				const std::string path =
+				std::string path =
 					operation.at("path").get<std::string>();
+				if (ambiguousParticleRule && target.value("type", "") == "Particle" &&
+					(path == "/particleTrigger" || path == "/particleEffectPath" || path == "/particleSpawnOffset")) {
+					// 旧Variantの変更先は継承元が一行の場合だけ一意に決まる。
+					if (target.at("particleRules").size() != 1) {
+						*ambiguousParticleRule = true;
+						return false;
+					}
+					path.insert(0, "/particleRules/0");
+				}
 				if (operation.value("remove", false)) {
 					if (!RemoveJsonProperty(target, path)) {
 						return false;
@@ -5510,6 +6702,55 @@ namespace {
 		catch (const json::exception&) {
 			return false;
 		}
+		return true;
+	}
+
+	bool ApplyWeaponSwapVariantPatch(json& target, const json& patch,
+		const SceneWeaponSwapPostEffectSettings& base) {
+		if (!patch.is_array()) return false;
+		json currentPatch = json::array();
+		json legacyPatch = json::array();
+		bool legacyGrayscale = false, legacyGaussian = false;
+		bool currentGrayscale = false, currentGaussian = false;
+		for (const auto& operation : patch) {
+			if (!operation.is_object() || !operation.contains("path") || !operation.at("path").is_string()) return false;
+			const auto& path = operation.at("path").get_ref<const std::string&>();
+			const bool grayscale = path == "/grayscaleEnabled";
+			const bool gaussian = path == "/gaussianBlurEnabled" || path == "/gaussianBlurKernelSize" ||
+				path == "/gaussianBlurSigma" || path == "/gaussianBlurStrength";
+			if (grayscale || gaussian) {
+				legacyGrayscale |= grayscale;
+				legacyGaussian |= gaussian;
+				legacyPatch.push_back(operation);
+				continue;
+			}
+			currentGrayscale |= path == "/overrides" || path == "/overrides/grayscale" || path.starts_with("/overrides/grayscale/");
+			currentGaussian |= path == "/overrides" || path == "/overrides/gaussianBlur" || path.starts_with("/overrides/gaussianBlur/");
+			currentPatch.push_back(operation);
+		}
+		if (!ApplyJsonPropertyPatch(target, currentPatch)) return false;
+		if (legacyPatch.empty()) return true;
+
+		// Baseはすでに新形式。旧Variantの差分は旧値の一時コピーへ適用し、該当群だけを移行する。
+		const auto& values = base.values;
+		json legacy{
+			{"grayscaleEnabled", values.grayscaleEnabled},
+			{"gaussianBlurEnabled", values.gaussianBlurEnabled},
+			{"gaussianBlurKernelSize", values.gaussianBlurKernelSize},
+			{"gaussianBlurSigma", values.gaussianBlurSigma},
+			{"gaussianBlurStrength", values.gaussianBlurStrength},
+		};
+		if (!ApplyJsonPropertyPatch(legacy, legacyPatch)) return false;
+		json migrated = json::object();
+		WriteWeaponSwapPostEffect(migrated, WeaponSwapPostEffectFromJson(legacy));
+		const auto mergeGroup = [&](const char* name) {
+			auto& overrides = target.at("overrides");
+			const auto& migratedOverrides = migrated.at("overrides");
+			if (const auto block = migratedOverrides.find(name); block != migratedOverrides.end()) overrides[name] = *block;
+			else overrides.erase(name);
+		};
+		if (legacyGrayscale && !currentGrayscale) mergeGroup("grayscale");
+		if (legacyGaussian && !currentGaussian) mergeGroup("gaussianBlur");
 		return true;
 	}
 
@@ -5595,10 +6836,12 @@ bool SceneComponent::IsValidThirdPersonZoomRange(float minimum, float maximum) {
 const char* SceneRunUpgradeDefinition::ValidationIssue() const {
 	if (id.empty()) return "RunUpgrade:Id";
 	if (effect != "Heal" && effect != "Damage" && effect != "MoveSpeed" &&
-		effect != "AttackRange" && effect != "Knockback" && effect != "Recovery") return "RunUpgrade:Effect";
+		effect != "AttackRange" && effect != "Knockback" && effect != "Recovery" && effect != kWeaponFlightAttackEffect) return "RunUpgrade:Effect";
 	if (!std::isfinite(value)) return "RunUpgrade:Finite";
 	if (effect == "Heal") return value > 0 ? "" : "RunUpgrade:Heal";
 	if (effect == "Recovery") return value > 0 && value < 1 ? "" : "RunUpgrade:Recovery";
+	if (effect == kWeaponFlightAttackEffect)
+		return value > 1.0f && value <= kMaxWeaponFlightAttackScale ? "" : "RunUpgrade:FlightAttackScale";
 	return value > 1 ? "" : "RunUpgrade:Multiplier";
 }
 
@@ -5634,6 +6877,18 @@ std::unique_ptr<SceneDocument> SceneDocument::CloneForRuntimeDetach() const {
 	return clone;
 }
 
+void SceneDocument::SetVisualReference(std::optional<SceneVisualReference> reference) {
+	visualReference_ = std::move(reference);
+	SetResolvedVisualBackground({}, {});
+	MarkDirty();
+}
+
+void SceneDocument::SetResolvedVisualBackground(std::shared_ptr<const SceneDocument> background,
+	const QuaternionTransform& surfaceFrame) {
+	resolvedVisualBackground_ = std::move(background);
+	visualSurfaceFrame_ = resolvedVisualBackground_ ? surfaceFrame : QuaternionTransform{};
+}
+
 void SceneDocument::Clear(const std::string& sceneName) {
 	contentGeneration_.Renew();
 	sceneName_ = sceneName;
@@ -5646,6 +6901,8 @@ void SceneDocument::Clear(const std::string& sceneName) {
 	lightingSettings_ = {};
 	postProcessSettings_ = {};
 	debugSettings_ = {};
+	visualReference_.reset();
+	SetResolvedVisualBackground({}, {});
 	nextId_ = 1;
 	dirty_ = false;
 	revision_ = 0;
@@ -5695,6 +6952,7 @@ bool SceneDocument::Save(const std::string& filePath) {
 	root["lighting"] = LightingSettingsToJson(lightingSettings_);
 	root["postProcess"] = PostProcessToJson(postProcessSettings_);
 	root["debug"] = DebugSettingsToJson(debugSettings_);
+	if (!isPrefabDocument) WriteSceneVisualReference(root, visualReference_);
 	root["teams"] = json::array();
 	for (const SceneTeamSettings& team : teams_) {
 		root["teams"].push_back(TeamToJson(team));
@@ -5982,7 +7240,11 @@ bool SceneDocument::Save(const std::string& filePath) {
 		};
 	}
 
-	const std::filesystem::path target = StringUtility::ToPath(filePath);
+	const auto target = EditableResourcePath::ResolveForSave(StringUtility::ToPath(filePath));
+	if (target.empty()) {
+		lastSaveError_ = "Project resource save location is unavailable.";
+		return false;
+	}
 	std::filesystem::path temporary = target;
 	temporary += L".tmp";
 	std::filesystem::path backup = target;
@@ -6624,6 +7886,20 @@ uint64_t SceneDocument::InstantiatePrefab(
 	return rootId;
 }
 
+const SceneEntity* SceneDocument::FindAnimatorMotionOwner(
+	const SceneEntity& visual, uint64_t ownerId, bool editingPrefab
+) const {
+	const auto* owner = ownerId ? FindEntity(ownerId) : &visual;
+	if (!owner || owner->folder || !SceneEntityQuery::FindEnabledComponent(*owner, "PhysicsBody")) return nullptr;
+	if (!ownerId) return owner;
+	if (ownerId == visual.id || !IsDescendantOf(visual.id, ownerId)) return nullptr;
+	const uint64_t root = visual.prefabInstanceRootId;
+	if (root != 0) {
+		return owner->prefabInstanceRootId == root && FindPrefabInstanceRoot(visual.id) == root ? owner : nullptr;
+	}
+	return editingPrefab && owner->prefabInstanceRootId == 0 ? owner : nullptr;
+}
+
 uint64_t SceneDocument::FindPrefabInstanceRoot(uint64_t entityId) const {
 	const SceneEntity* entity = FindEntity(entityId);
 	if (!entity) {
@@ -7099,7 +8375,7 @@ namespace {
 	}
 
 	bool RefreshSupported(const std::string& type) {
-		return type == "PrefabAnimator" || type == "AttackSet" || type == "MeshRenderer" ||
+		return type == "PrefabAnimator" || type == "AttackSet" || type == "Particle" || type == "MeshRenderer" ||
 			type == "OBBCollider" || type == "SphereCollider";
 	}
 
@@ -7145,6 +8421,8 @@ namespace {
 				for (auto& window : attack.hitWindows) reference(window.hitBoxEntityId,window.hitBoxEntityName);
 				for (auto& effect : attack.effectEvents) reference(effect.spawnEntityId,effect.spawnEntityName);
 			}
+		} else if (component.type == "Particle") {
+			for (auto& rule : component.particleRules) reference(rule.particleSpawnEntityId, rule.particleSpawnEntityName);
 		}
 		if (protection == RefreshProtection::None) RemapComponentEntityReferences(component,mapping);
 		return protection;
@@ -7352,6 +8630,381 @@ bool SceneDocument::CreatePrefabValueRefreshCandidate(const SceneDocument& basel
 	}
 	// 原本のDirty/Undoはここでは変えない。全ての検証/patchが成功してからだけ候補を公開する。
 	output=std::move(candidate); changed=any; return true;
+}
+
+namespace {
+	using WeaponIdMap = std::unordered_map<uint64_t, uint64_t>;
+
+	bool WeaponAttackComponent(const SceneComponent& component) {
+		return component.type == "AttackSet" || component.type == "PrefabAnimator" ||
+			component.type == "HitBox" || component.type == "OBBCollider";
+	}
+
+	WeaponIdMap WeaponEntityLinks(const SceneDocument& document, uint64_t root, const std::string& assetId) {
+		WeaponIdMap links;
+		if (!assetId.empty() && document.GetAssetId() == assetId) {
+			for (const auto& entity : document.GetEntities())
+				if (!entity.runtimeOnly) links.emplace(entity.id, entity.id);
+		} else {
+			for (const auto& entity : document.GetEntities()) {
+				const auto* link = FindPrefabLink(entity, root);
+				if (!entity.runtimeOnly && link && link->assetId == assetId &&
+					(!link->localId || !links.emplace(link->localId, entity.id).second)) return {};
+			}
+		}
+		if (std::none_of(links.begin(), links.end(), [root](const auto& entry) { return entry.second == root; })) return {};
+		return links;
+	}
+
+	// 外部参照は残したまま比較し、実際に書き換える参照だけを拒否対象にする。
+	void TranslateWeaponReferences(json& value, const SceneDocument& source, const SceneDocument& target,
+		const WeaponIdMap& sourceToTarget) {
+		if (value.is_array()) {
+			for (auto& item : value) TranslateWeaponReferences(item, source, target, sourceToTarget);
+		} else if (value.is_object()) {
+			for (const char* prefix : {"animationTarget", "hitBox", "facingTarget", "spawn", "target"}) {
+				const std::string idKey = std::string(prefix) + "EntityId";
+				const std::string nameKey = std::string(prefix) + "EntityName";
+				if (!value.contains(idKey) || !value.contains(nameKey)) continue;
+				auto id = value.at(idKey).get<uint64_t>();
+				const auto name = value.at(nameKey).get<std::string>();
+				if (!id && name.empty()) continue;
+				if (!id) {
+					for (const auto& [from, to] : sourceToTarget) {
+						const auto* entity = source.FindEntity(from);
+						if (!entity || entity->name != name) continue;
+						if (id) { id = 0; break; }
+						id = from;
+					}
+				}
+				const auto found = sourceToTarget.find(id);
+				if (found == sourceToTarget.end()) value[idKey] = {{"externalWeaponReference", id}, {"referenceName", name}};
+				else {
+					value[idKey] = found->second;
+					value[nameKey] = target.FindEntity(found->second)->name;
+				}
+			}
+			for (auto& item : value) TranslateWeaponReferences(item, source, target, sourceToTarget);
+		}
+	}
+
+	bool HasExternalWeaponReference(const json& value) {
+		if (value.is_object() && value.contains("externalWeaponReference")) return true;
+		if (!value.is_structured()) return false;
+		return std::any_of(value.begin(), value.end(), HasExternalWeaponReference);
+	}
+
+	json WeaponArrayIdentity(const json& value, const std::string& field) {
+		if (field == "attacks" || field == "clips") return value.at("name");
+		if (field == "tracks") return json::array({value.at("targetEntityId"), value.at("property")});
+		if (field == "hitWindows") return value.at("hitBoxEntityId");
+		if (field == "effectEvents") return json::array({value.at("time"), value.at("spawnEntityId"), value.at("particleEffectPath")});
+		return value.at("time");
+	}
+
+	struct WeaponMergeReview {
+		const std::unordered_map<std::string, bool>& choices;
+		SceneDocument::WeaponEditConflict& conflict;
+		std::string scope;
+		const std::set<std::string>& equalIntents;
+		bool previewUseEdit;
+
+		bool ContainsIntent(const std::string& path) const {
+			const auto it = equalIntents.lower_bound(path);
+			if (it == equalIntents.end() || !it->starts_with(path)) return false;
+			return it->size() == path.size() || (*it)[path.size()] == '/' || (*it)[path.size()] == ' ';
+		}
+
+		// 解消は確認時の値にだけ有効。再読込でどれかが変われば改めて選択を求める。
+		int Decide(const std::string& path, const json& before, const json& latest, const json& after, bool canApply = true) const {
+			const auto original = before.dump();
+			const auto current = latest.dump();
+			const auto edited = after.dump();
+			const auto key = json::array({scope, path, original, current, edited, canApply}).dump();
+			if (const auto choice = choices.find(key); choice != choices.end() && (!choice->second || canApply))
+				return choice->second || (previewUseEdit && canApply) ? 1 : 0;
+			conflict = {scope + " / " + path, original, current, edited, key, canApply};
+			return -1;
+		}
+	};
+
+	bool MergeWeaponValue(const json& before, const json& after, json& target, const std::string& field,
+		const std::string& path, const WeaponMergeReview* review, std::set<std::string>* equalIntents = nullptr);
+
+	bool MergeWeaponArray(const json& before, const json& after, json& target, const std::string& field,
+		const std::string& path, const WeaponMergeReview* review, std::set<std::string>* equalIntents) {
+		const bool windows = field == "hitWindows";
+		const auto index = [&](const json& entries, std::map<json, size_t>& result, std::map<json, size_t>& occurrences) {
+			for (size_t i = 0; i < entries.size(); ++i) {
+				auto id = WeaponArrayIdentity(entries[i], field);
+				if (windows) {
+					const size_t ordinal = occurrences[id]++;
+					id = json::array({id, ordinal});
+				}
+				if (!result.emplace(std::move(id), i).second) return false;
+			}
+			return true;
+		};
+		const auto ambiguous = [&] {
+			return review && review->Decide(path, before, target, after, false) == 0;
+		};
+		std::map<json, size_t> oldIds, newIds, targetIds, oldCounts, newCounts, targetCounts;
+		if (!index(before, oldIds, oldCounts) || !index(after, newIds, newCounts) ||
+			!index(target, targetIds, targetCounts)) return ambiguous();
+
+		// Windowは同じBox内の配列順が判定優先順。キー移動は旧時刻と新時刻で照合する。
+		const bool timeKeys = field == "keys" || field == "keyframes";
+		const auto sortKeys = [&] {
+			if (timeKeys) std::stable_sort(target.begin(), target.end(), [](const auto& a, const auto& b) {
+				return a.at("time") < b.at("time");
+			});
+		};
+		if (timeKeys && before.size() == after.size() && before.size() > 1) {
+			const double delta = after[0].at("time").get<double>() - before[0].at("time").get<double>();
+			bool uniformShift = delta != 0.0;
+			for (size_t i = 0; i < before.size() && uniformShift; ++i) {
+				auto oldKey = before[i];
+				oldKey["time"] = after[i].at("time");
+				uniformShift = oldKey == after[i] &&
+					std::abs(after[i].at("time").get<double>() - before[i].at("time").get<double>() - delta) < 0.00001;
+			}
+			if (uniformShift) {
+				const auto allPresent = [&](const auto& ids) {
+					return std::all_of(ids.begin(), ids.end(), [&](const auto& item) { return targetIds.contains(item.first); });
+				};
+				const auto noExtraTimes = [&](const auto& excluded, const auto& allowed) {
+					return std::none_of(excluded.begin(), excluded.end(), [&](const auto& item) {
+						return targetIds.contains(item.first) && !allowed.contains(item.first);
+					});
+				};
+				if (review && allPresent(newIds) && noExtraTimes(oldIds, newIds)) return true;
+				if (!allPresent(oldIds) || !noExtraTimes(newIds, oldIds)) return ambiguous();
+				for (size_t i = 0; i < before.size(); ++i)
+					target[targetIds.at(before[i].at("time"))]["time"] = after[i].at("time");
+				sortKeys();
+				return true;
+			}
+		}
+		std::vector<std::pair<json, size_t>> removed, added;
+		for (const auto& [id, i] : oldIds) if (!newIds.contains(id)) removed.emplace_back(id, i);
+		for (const auto& [id, i] : newIds) if (!oldIds.contains(id)) added.emplace_back(id, i);
+		const bool pairedMoves = (timeKeys || windows || field == "effectEvents") &&
+			!removed.empty() && removed.size() == added.size() && (timeKeys || removed.size() == 1);
+		if (pairedMoves && removed.size() > 1) {
+			const double delta = added.front().first.get<double>() - removed.front().first.get<double>();
+			for (size_t i = 1; i < removed.size(); ++i)
+				if (std::abs(added[i].first.get<double>() - removed[i].first.get<double>() - delta) > 0.00001)
+					return ambiguous();
+		}
+		for (const auto& [id, i] : oldIds) {
+			const auto next = newIds.find(id);
+			const auto itemPath = path + " [" + id.dump() + "]";
+			if (next == newIds.end() || (before[i] == after[next->second] && (!review || !review->ContainsIntent(itemPath)))) continue;
+			const auto existing = targetIds.find(id);
+			if (windows && oldCounts.at(id.at(0)) != targetCounts[id.at(0)]) return ambiguous();
+			if (existing == targetIds.end()) {
+				if (!review) return false;
+				const auto choice = review->Decide(itemPath, before[i], nullptr, after[next->second], false);
+				if (choice < 0) return false;
+				continue;
+			}
+			if (!MergeWeaponValue(before[i], after[next->second], target[existing->second], {}, itemPath, review, equalIntents)) return false;
+		}
+		if (pairedMoves) {
+			for (size_t i = 0; i < removed.size(); ++i) {
+				const auto existing = targetIds.find(removed[i].first);
+				const auto moved = targetIds.find(added[i].first);
+				const auto itemPath = path + " [" + removed[i].first.dump() + "]";
+				if (existing == targetIds.end() || moved != targetIds.end()) {
+					if (!review || existing != targetIds.end() || moved == targetIds.end()) return ambiguous();
+					if (!MergeWeaponValue(before[removed[i].second], after[added[i].second], target[moved->second],
+						{}, itemPath, review, equalIntents)) return false;
+				} else if (!MergeWeaponValue(before[removed[i].second], after[added[i].second], target[existing->second],
+					{}, itemPath, review, equalIntents)) return false;
+			}
+		} else {
+			std::vector<size_t> erase;
+			for (const auto& [id, i] : removed) {
+				const auto existing = targetIds.find(id);
+				if (existing == targetIds.end()) {
+					if (review) continue;
+					return false;
+				}
+				if (review && target[existing->second] != before[i]) {
+					const auto choice = review->Decide(path + " [" + id.dump() + "]", before[i], target[existing->second], nullptr);
+					if (choice < 0) return false;
+					if (!choice) continue;
+				}
+				erase.push_back(existing->second);
+			}
+			std::sort(added.begin(), added.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+			for (const auto& [id, i] : added) {
+				if (HasExternalWeaponReference(after[i])) return false;
+				const auto existing = targetIds.find(id);
+				if (existing == targetIds.end()) target.push_back(after[i]);
+				else if (!review) {
+					if (target[existing->second] != after[i]) return false;
+					if (equalIntents) equalIntents->insert(path + " [" + id.dump() + "]");
+				} else if (target[existing->second] != after[i]) {
+					const auto choice = review->Decide(path + " [" + id.dump() + "]", nullptr, target[existing->second], after[i]);
+					if (choice < 0) return false;
+					if (choice) target[existing->second] = after[i];
+				}
+			}
+			std::sort(erase.rbegin(), erase.rend());
+			for (size_t i : erase) target.erase(target.begin() + i);
+		}
+		sortKeys();
+		return true;
+	}
+
+	bool MergeWeaponValue(const json& before, const json& after, json& target, const std::string& field,
+		const std::string& path, const WeaponMergeReview* review, std::set<std::string>* equalIntents) {
+		if (review && target == after) return true;
+		if (before == after) {
+			if (!review || !review->ContainsIntent(path)) return true;
+			if (review->equalIntents.contains(path)) {
+				const auto choice = review->Decide(path, before, target, after);
+				if (choice < 0) return false;
+				if (choice) target = after;
+				return true;
+			}
+		}
+		if (after.is_object() && (before.is_object() || before.is_null()) &&
+			(target.is_object() || (!review && target.is_null()) || (before.is_null() && target.is_null()))) {
+			if (after.contains("externalWeaponReference")) return false;
+			if (target.is_null()) target = json::object();
+			if (before.is_object()) for (auto i = before.begin(); i != before.end(); ++i) {
+				if (after.contains(i.key()) || !target.contains(i.key())) continue;
+				if (review && target.at(i.key()) != i.value()) {
+					const auto choice = review->Decide(path + "/" + i.key(), i.value(), target.at(i.key()), nullptr);
+					if (choice < 0) return false;
+					if (!choice) continue;
+				}
+				target.erase(i.key());
+			}
+			for (auto i = after.begin(); i != after.end(); ++i) {
+				const auto old = before.is_object() ? before.find(i.key()) : before.end();
+				const auto itemPath = path + "/" + i.key();
+				if (old != before.end() && *old == i.value() && (!review || !review->ContainsIntent(itemPath))) continue;
+				auto value = target.contains(i.key()) ? target.at(i.key()) : json();
+				if (!MergeWeaponValue(old == before.end() ? json() : *old, i.value(), value, i.key(),
+					itemPath, review, equalIntents)) return false;
+				if (!value.is_null() || target.contains(i.key())) target[i.key()] = std::move(value);
+			}
+			return true;
+		}
+		if (before.is_array() && after.is_array() && target.is_array() &&
+			(field == "attacks" || field == "clips" || field == "tracks" || field == "hitWindows" ||
+				field == "effectEvents" || field == "keys" || field == "keyframes"))
+			return MergeWeaponArray(before, after, target, field, path, review, equalIntents);
+		if (HasExternalWeaponReference(after)) return false;
+		if (review && target != before) {
+			const auto choice = review->Decide(path, before, target, after);
+			if (choice < 0) return false;
+			if (!choice) return true;
+		}
+		target = after;
+		return true;
+	}
+
+}
+
+bool SceneDocument::HasWeaponAttackEdits(const SceneDocument& before, uint64_t root, const std::string& assetId) const {
+	const auto links = WeaponEntityLinks(*this, root, assetId);
+	if (links.empty() || links != WeaponEntityLinks(before, root, assetId)) return true;
+	for (const auto& [local, id] : links) {
+		const auto* oldEntity = before.FindEntity(id);
+		const auto* newEntity = FindEntity(id);
+		if (std::count_if(oldEntity->components.begin(), oldEntity->components.end(), WeaponAttackComponent) !=
+			std::count_if(newEntity->components.begin(), newEntity->components.end(), WeaponAttackComponent)) return true;
+		for (const auto& component : newEntity->components) {
+			if (!WeaponAttackComponent(component)) continue;
+			const auto* oldComponent = FindComponentByLocalId(*oldEntity, component.localId);
+			if (!oldComponent || ComponentToJson(*oldComponent) != ComponentToJson(component)) return true;
+		}
+	}
+	return false;
+}
+
+bool SceneDocument::ReflectWeaponAttackEdits(const SceneDocument& before, const SceneDocument& after,
+	uint64_t editedRoot, uint64_t targetRoot, const std::string& assetId, const SceneDocument& targetBefore,
+	uint64_t targetBeforeRoot, const std::string& destinationName, const std::unordered_map<std::string, bool>& choices,
+	WeaponEditConflict& conflict, bool& changed, std::string& failure, bool previewUseEdit) {
+	changed = false;
+	failure = {};
+	conflict = {};
+	const auto sourceLinks = WeaponEntityLinks(after, editedRoot, assetId);
+	const auto targetLinks = WeaponEntityLinks(*this, targetRoot, assetId);
+	const auto startingLinks = WeaponEntityLinks(targetBefore, targetBeforeRoot, assetId);
+	const auto reject = [&](uint64_t id, const std::string& field) {
+		failure = "#" + std::to_string(id) + " / " + field;
+		return false;
+	};
+	if (sourceLinks.empty() || targetLinks.empty() || startingLinks.empty() ||
+		sourceLinks != WeaponEntityLinks(before, editedRoot, assetId))
+		return reject(targetRoot, "Prefab Link");
+	WeaponIdMap startingToLatest;
+	for (const auto& [local, id] : startingLinks)
+		if (const auto current = targetLinks.find(local); current != targetLinks.end())
+			startingToLatest.emplace(id, current->second);
+	WeaponIdMap sourceToTarget;
+	for (const auto& [local, id] : sourceLinks)
+		if (const auto found = targetLinks.find(local); found != targetLinks.end())
+			sourceToTarget.emplace(id, found->second);
+	if (!sourceToTarget.contains(editedRoot) || sourceToTarget.at(editedRoot) != targetRoot)
+		return reject(targetRoot, "Prefab Link");
+
+	struct Replacement { SceneComponent* target; SceneComponent value; };
+	std::vector<Replacement> replacements;
+	for (const auto& [local, id] : sourceLinks) {
+		const auto* oldEntity = before.FindEntity(id);
+		const auto* newEntity = after.FindEntity(id);
+		if (!oldEntity || !newEntity) return reject(id, "Prefab Link");
+		if (std::count_if(oldEntity->components.begin(), oldEntity->components.end(), WeaponAttackComponent) !=
+			std::count_if(newEntity->components.begin(), newEntity->components.end(), WeaponAttackComponent))
+			return reject(id, "Components");
+		for (const auto& component : newEntity->components) {
+			if (!WeaponAttackComponent(component)) continue;
+			const auto* oldComponent = FindComponentByLocalId(*oldEntity, component.localId);
+			if (!oldComponent || oldComponent->type != component.type) return reject(id, component.type);
+			auto oldValue = ComponentToJson(*oldComponent);
+			auto newValue = ComponentToJson(component);
+			if (oldValue == newValue) continue;
+			const auto targetId = sourceToTarget.find(id);
+			auto* entity = targetId == sourceToTarget.end() ? nullptr : FindEntity(targetId->second);
+			auto* destination = entity ? FindComponentByLocalId(*entity, component.localId) : nullptr;
+			if (!destination || entity->locked || destination->type != component.type)
+				return reject(entity ? entity->id : targetRoot, component.type);
+			try {
+				TranslateWeaponReferences(oldValue, before, *this, sourceToTarget);
+				TranslateWeaponReferences(newValue, after, *this, sourceToTarget);
+				const auto start = startingLinks.find(local);
+				const auto* originalEntity = start == startingLinks.end() ? nullptr : targetBefore.FindEntity(start->second);
+				const auto* originalComponent = originalEntity ? FindComponentByLocalId(*originalEntity, component.localId) : nullptr;
+				if (!originalComponent || originalComponent->type != component.type) return reject(entity->id, component.type);
+				auto startingValue = ComponentToJson(*originalComponent);
+				TranslateWeaponReferences(startingValue, targetBefore, *this, startingToLatest);
+				auto desired = startingValue;
+				// 配置ごとの元値に作業差分を重ね、それから最新値との競合を判定する。
+				std::set<std::string> equalIntents;
+				if (!MergeWeaponValue(oldValue, newValue, desired, {}, {}, nullptr, &equalIntents)) return reject(entity->id, component.type);
+				auto merged = ComponentToJson(*destination);
+				const auto original = merged;
+				const WeaponMergeReview review{choices, conflict,
+					destinationName + " / #" + std::to_string(entity->id) + " / " + component.type, equalIntents, previewUseEdit};
+				if (!MergeWeaponValue(startingValue, desired, merged, {}, {}, &review)) return reject(entity->id, component.type);
+				if (merged == original) continue;
+				SceneComponent replacement;
+				if (!ComponentFromJson(merged, replacement) || ComponentToJson(replacement) != merged)
+					return reject(entity->id, component.type);
+				replacements.push_back({destination, std::move(replacement)});
+			} catch (const json::exception&) { return reject(entity->id, component.type); }
+		}
+	}
+	for (auto& replacement : replacements) *replacement.target = std::move(replacement.value);
+	changed = !replacements.empty();
+	return true;
 }
 
 bool SceneDocument::ApplyPrefabPropertyOverride(
@@ -9280,6 +10933,9 @@ bool SceneDocument::AddComponent(uint64_t id, const std::string& type) {
 		return true;
 	}
 	SceneComponent component{ type, true };
+	if (type == "Particle") {
+		component.particleRules.emplace_back();
+	}
 	if (variantBaseAssetId_.empty()) {
 		component.localId = NextComponentLocalId(*entity);
 	} else {
@@ -9765,6 +11421,7 @@ bool SceneDocument::LoadReadCandidate(const SceneDocumentRead& candidate) {
 
 bool SceneDocument::ApplyReadCandidate(const SceneDocumentRead& candidate) {
 	const std::string& filePath = candidate.SourcePath();
+	std::optional<SceneVisualReference> visualReference;
 	bool migrated = false;
 	try {
 		json root = candidate.CopyRoot();
@@ -9827,6 +11484,8 @@ bool SceneDocument::ApplyReadCandidate(const SceneDocumentRead& candidate) {
 			const std::shared_ptr<const SceneDocument> baseSnapshot =
 				std::make_shared<SceneDocument>(base);
 			*this = std::move(base);
+			visualReference_.reset();
+			SetResolvedVisualBackground({}, {});
 			assetId_ = root.value("assetId", std::string{});
 			if (assetId_.empty()) {
 				assetId_ = PrefabAssetRegistry::CreateAssetId();
@@ -10020,12 +11679,15 @@ bool SceneDocument::ApplyReadCandidate(const SceneDocumentRead& candidate) {
 								return false;
 							}
 							json componentJson = ComponentToJson(*component);
-							if (!ApplyJsonPropertyPatch(
-								componentJson,
-								componentOverride.at("properties")
-							)) {
-								lastLoadError_ =
-									"Prefab Variant contains invalid Component properties";
+							bool ambiguousParticleRule = false;
+							const auto& properties = componentOverride.at("properties");
+							const bool applied = component->type == "WeaponSwapPostEffect"
+								? ApplyWeaponSwapVariantPatch(componentJson, properties, component->weaponSwapPostEffect)
+								: ApplyJsonPropertyPatch(componentJson, properties, &ambiguousParticleRule);
+							if (!applied) {
+								lastLoadError_ = ambiguousParticleRule
+									? "Particle:AmbiguousLegacyVariantOverride"
+									: "Prefab Variant contains invalid Component properties";
 								return false;
 							}
 							SceneComponent replacement{};
@@ -10157,6 +11819,17 @@ bool SceneDocument::ApplyReadCandidate(const SceneDocumentRead& candidate) {
 			}
 		}
 
+		// Prefabとその復旧用バックアップにはSceneの参照設定を持ち込まない。
+		const bool prefab = IsPrefabDocumentPath(filePath) ||
+			(filePath.ends_with(".bak") && IsPrefabDocumentPath(filePath.substr(0, filePath.size() - 4)));
+		if (!prefab) {
+			try {
+				visualReference = ReadSceneVisualReference(root);
+			} catch (const std::exception& exception) {
+				lastLoadError_ = std::string("SceneVisualReference: ") + exception.what();
+				return false;
+			}
+		}
 		sceneName_ = root.value("sceneName", std::string{});
 		assetId_ = root.value("assetId", std::string{});
 		variantBaseAssetId_.clear();
@@ -10397,6 +12070,8 @@ bool SceneDocument::ApplyReadCandidate(const SceneDocumentRead& candidate) {
 	}
 	RebuildNextId();
 	ValidateHierarchy();
+	visualReference_ = std::move(visualReference);
+	SetResolvedVisualBackground({}, {});
 	dirty_ = migrated;
 	if (migrated) {
 		++revision_;

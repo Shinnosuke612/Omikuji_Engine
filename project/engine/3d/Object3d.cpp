@@ -9,6 +9,7 @@
 #include "Camera.h"
 #include "SrvManager.h"
 #include "../debug/DebugRenderer.h"
+#include "../utility/Logger.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -56,11 +57,6 @@ bool Object3d::BeginPreparedInitialize(Object3dCommon& common, Camera& candidate
 		diagnostic = "Object3d requires an unused instance, a device and a published environment cube.";
 		return false;
 	}
-	if (preparedModel && preparedModel->HasSkinning()) {
-		preparedStage_ = -2;
-		diagnostic = "Prepared Object3d does not support skinned models.";
-		return false;
-	}
 	try {
 		const size_t count = preparedModel ? preparedModel->GetMaterialSlots().size() : 0;
 		preparedResources_.resize(3 + count);
@@ -88,7 +84,7 @@ RuntimePrepareStep Object3d::StepPreparedInitialize(SceneRuntimePrepareBudget& r
 	if (preparedStage_ == 6) return Step::Ready;
 	if (preparedStage_ <= 0) {
 		diagnostic = "Object3d preparation was not started or failed.";
-		return preparedStage_ == -2 ? Step::Unsupported : Step::Failed;
+		return Step::Failed;
 	}
 	if (!remaining.maxCopyBytes) return Step::Pending;
 	// preparedResources_ owns buffers; existing draw fields are borrowed aliases.
@@ -143,6 +139,16 @@ RuntimePrepareStep Object3d::StepPreparedInitialize(SceneRuntimePrepareBudget& r
 		try {
 			animationPlayer_.SetAnimations(model ? &model->GetAnimations() : nullptr);
 			skeleton_ = model ? CreateSkeleton(model->GetRootNode()) : Skeleton{};
+			if (model && model->HasSkinning()) {
+				// 頂点は公開済みModelから借り、変形用バッファは個体ごとに描画開始前に揃える。
+				auto cluster = std::make_unique<SkinCluster>();
+				if (!cluster->TryInitializeReplay(object3dCommon->GetDxCommon(), SrvManager::GetInstance(), skeleton_, *model)) {
+					preparedStage_ = -1;
+					diagnostic = "Failed to initialize skinning resources for the prepared Object3d.";
+					return Step::Failed;
+				}
+				skinCluster_ = std::move(cluster);
+			}
 		} catch (const std::exception&) {
 			preparedStage_ = -1;
 			diagnostic = "Failed to initialize the prepared Object3d animation state.";
@@ -165,6 +171,7 @@ void Object3d::UpdateAnimation(float deltaTime) {
 	if (replayPoseActive_) return;
 	if (
 		deltaTime > 0.0f &&
+		!locomotionPose_ &&
 		animationPlayer_.IsEnabled() &&
 		animationPlayer_.IsPlaying()
 	) {
@@ -248,9 +255,18 @@ void Object3d::UpdateInternal() {
 }
 
 void Object3d::SetModel(Model* model) {
+	attackBodyClip_.reset();
+	ClearLocomotionPose();
 	replayPoseActive_ = false;
 	this->model = model;
+#if defined(DEVELOPMENT)
+	{
+		EnemySpawnTrace::Timer allocation(EnemySpawnTrace::Stage::GpuAllocate);
+#endif
 	CreateMaterialResources();
+#if defined(DEVELOPMENT)
+	}
+#endif
 	animationPlayer_.SetAnimations(
 		model ? &model->GetAnimations() : nullptr
 	);
@@ -282,7 +298,11 @@ void Object3d::UpdateAnimationPose() {
 	}
 
 	const Animation* animation = animationPlayer_.GetCurrentAnimation();
-	if (animationPlayer_.IsEnabled() && animation) {
+	if (const Animation* attack = attackBodyClip_ ? animationPlayer_.GetClip(*attackBodyClip_) : nullptr) {
+		ApplyAnimation(skeleton_, *attack, attackBodyTime_);
+	} else if (ApplyLocomotionPose(skeleton_)) {
+		// 通常移動は既存Animatorの再生設定から独立した下位サンプル。
+	} else if (animationPlayer_.IsEnabled() && animation) {
 		if (const Animation* previous =
 			animationPlayer_.GetPreviousAnimation()) {
 			ApplyAnimationBlend(
@@ -312,6 +332,20 @@ void Object3d::UpdateAnimationPose() {
 	animationPoseDirty_ = false;
 }
 
+bool Object3d::ApplyEditorSkinPose(const Model& expectedModel, const Skeleton& pose) {
+	if (model != &expectedModel || !skinCluster_ || !skinCluster_->IsValid() ||
+		!pose.IsValid() || pose.joints.size() != skeleton_.joints.size()) return false;
+	for (size_t i = 0; i < pose.joints.size(); ++i) {
+		const Joint& joint = pose.joints[i];
+		if (joint.name != skeleton_.joints[i].name || joint.parent != skeleton_.joints[i].parent) return false;
+		for (const auto& row : joint.skeletonSpaceMatrix.m)
+			for (float value : row) if (!std::isfinite(value)) return false;
+	}
+	skinCluster_->Update(pose);
+	skinningDispatchPending_ = true;
+	return true;
+}
+
 void Object3d::DispatchSkinningIfNeeded() {
 	if (
 		!skinningDispatchPending_ ||
@@ -337,6 +371,45 @@ void Object3d::DrawWithCoverage(float coverage) {
 	DrawInternal(false, std::clamp(coverage, 0.0f, 1.0f));
 }
 
+bool Object3d::HasVendingGlassSubset() const {
+	return model && (!skinCluster_ || !skinCluster_->IsValid()) && model->HasVendingGlass();
+}
+
+void Object3d::DrawWithoutVendingGlass() {
+	DrawInternal(false, 1.0f, {}, false, MainMaterialPass::WithoutGlass);
+}
+
+void Object3d::DrawVendingGlass() {
+	DrawInternal(false, 1.0f, {}, false, MainMaterialPass::GlassOnly);
+}
+
+bool Object3d::TryGetFadeSortDepth(const Matrix4x4& view, bool glass, float& depth) const {
+	if (!model || (glass && !object3dCommon->HasVendingGlassPipeline(cullMode_))) return false;
+	Vector3 minimum{}, maximum{};
+	const bool hasBounds = glass ? model->GetVendingGlassLocalBounds(minimum, maximum) :
+		model->GetLocalBounds(minimum, maximum);
+	if (!hasBounds) return false;
+	const Vector3 center{
+		(minimum.x + maximum.x) * 0.5f,
+		(minimum.y + maximum.y) * 0.5f,
+		(minimum.z + maximum.z) * 0.5f,
+	};
+	// 頂点描画に使うワールド行列で、境界中心を主カメラのビュー空間へ変換する。
+	const Matrix4x4& world = transformationMatrixData->World;
+	const Vector3 worldCenter{
+		center.x * world.m[0][0] + center.y * world.m[1][0] + center.z * world.m[2][0] + world.m[3][0],
+		center.x * world.m[0][1] + center.y * world.m[1][1] + center.z * world.m[2][1] + world.m[3][1],
+		center.x * world.m[0][2] + center.y * world.m[1][2] + center.z * world.m[2][2] + world.m[3][2],
+	};
+	depth = worldCenter.x * view.m[0][2] + worldCenter.y * view.m[1][2] +
+		worldCenter.z * view.m[2][2] + view.m[3][2];
+	return std::isfinite(depth);
+}
+
+void Object3d::DrawForOcclusion(Object3dCommon::OcclusionPass pass, bool tag, float coverage) {
+	DrawInternal(false, coverage, pass, tag);
+}
+
 void Object3d::DrawEditorGhost() {
 #if defined(_DEBUG) || defined(DEVELOPMENT)
 	if (!model || model->HasSkinning()) return;
@@ -344,20 +417,31 @@ void Object3d::DrawEditorGhost() {
 #endif
 }
 
-void Object3d::DrawInternal(bool editorGhost, float coverage) {
+void Object3d::DrawAfterimage(const Camera& view, float opacity) {
+	if (!replayPoseActive_ || !object3dCommon->HasAfterimagePipeline(cullMode_) ||
+		!std::isfinite(opacity) || opacity <= 0.0f) return;
+	transformationMatrixData->WVP = Multiply(transformationMatrixData->World, view.GetViewProjectionMatrix());
+	cameraData->worldPosition = view.GetTranslate();
+	DrawInternal(false, 1.0f, {}, false, MainMaterialPass::Normal, (std::min)(opacity, 1.0f));
+}
+
+void Object3d::DrawInternal(bool editorGhost, float coverage,
+	std::optional<Object3dCommon::OcclusionPass> occlusion, bool tag, MainMaterialPass materialPass, float afterimageOpacity) {
 	if (!model) {
 		return;
 	}
 
 	auto* commandList = object3dCommon->GetDxCommon()->GetCommandList();
+	using Pass = Object3dCommon::OcclusionPass;
 	if (editorGhost) {
 		object3dCommon->SetEditorGhostRenderState(cullMode_);
-	} else if (skinCluster_ && skinCluster_->IsValid()) {
-		DispatchSkinningIfNeeded();
-		object3dCommon->SetCommonRenderState(cullMode_);
-	}
-	else {
-		object3dCommon->SetCommonRenderState(cullMode_);
+	} else {
+		if (!occlusion || *occlusion == Pass::MainColor || *occlusion == Pass::FadeLayer) {
+			if (skinCluster_ && skinCluster_->IsValid()) DispatchSkinningIfNeeded();
+		}
+		if (afterimageOpacity > 0.0f) object3dCommon->SetAfterimageRenderState(cullMode_, afterimageOpacity);
+		else if (occlusion) object3dCommon->SetOcclusionRenderState(cullMode_, *occlusion, tag);
+		else object3dCommon->SetCommonRenderState(cullMode_);
 	}
 
 	// 署名の設定後にコマンドへ値を記録し、監視ビューと材質CBを共有したままにする。
@@ -383,10 +467,24 @@ void Object3d::DrawInternal(bool editorGhost, float coverage) {
 		);
 	}
 	else {
-		model->DrawWithMaterialSlots(
-			materialResourcesForDraw_,
-			materialTexturesForDraw_
-		);
+		using Subset = Model::MaterialSubset;
+		// 色と補助深度で同じ材質分割を使い、建物の窓は通常材質のまま提出する。
+		const bool splitVendingGlass = !editorGhost && afterimageOpacity == 0.0f &&
+			(!occlusion || *occlusion != Pass::BuildingDepth) &&
+			HasVendingGlassSubset() && object3dCommon->HasVendingGlassPipeline(cullMode_);
+		if (materialPass != MainMaterialPass::GlassOnly) {
+			model->DrawWithMaterialSlots(materialResourcesForDraw_, materialTexturesForDraw_, nullptr,
+				splitVendingGlass ? Subset::WithoutVendingGlass : Subset::All);
+		}
+		if (splitVendingGlass && materialPass != MainMaterialPass::WithoutGlass &&
+			(!occlusion || *occlusion == Pass::MainColor)) {
+			// ルート署名を替えず、自販機本体と手前の不透明物が作った深度に対して合成する。
+			object3dCommon->SetVendingGlassPipeline(cullMode_);
+			model->DrawWithMaterialSlots(materialResourcesForDraw_, materialTexturesForDraw_,
+				nullptr, Subset::VendingGlassOnly);
+			if (occlusion) object3dCommon->SetOcclusionRenderState(cullMode_, *occlusion, tag);
+			else object3dCommon->SetCommonRenderState(cullMode_);
+		}
 	}
 }
 
@@ -502,6 +600,9 @@ void Object3d::DrawSkeletonDebug(
 }
 
 void Object3d::SetModel(const std::string& filePath){
+#if defined(DEVELOPMENT)
+	EnemySpawnTrace::Timer setModel(EnemySpawnTrace::Stage::SetModel);
+#endif
 //モデルを検索してセットする
 	SetModel(ModelManager::GetInstance()->FindModel(filePath));
 }
@@ -514,16 +615,175 @@ float Object3d::GetAnimationDuration() const {
 	return animationPlayer_.GetDuration();
 }
 
+void Object3d::SetAnimatorBoneClips(const std::string& modelPath, const std::vector<std::string>& paths) {
+	attackBodyClip_.reset();
+	ClearLocomotionPose();
+	std::vector<Animation> clips(paths.size());
+	std::vector<std::string> names;
+	for (size_t i = 0; i < paths.size(); ++i) {
+		std::string diagnostic;
+		if (model && BoneClipAsset::LoadForAnimator(paths[i], modelPath, *model, names, clips[i], diagnostic)) {
+			names.push_back(clips[i].name);
+		} else {
+			// 空スロットを残すので壊れた素材の後続クリップも同じ番号で再生できる。
+			Logger::Log("Animator [" + modelPath + "] " + paths[i] + ": " +
+				(model ? diagnostic : "No model is available.") + "\n");
+		}
+	}
+	animationPlayer_.SetAnimations(model ? &model->GetAnimations() : nullptr, std::move(clips));
+	animationPoseDirty_ = true;
+}
+
+bool Object3d::SampleAttackBody(const std::string* clipName, float time, bool normalizedTime) {
+	std::optional<size_t> selected;
+	float seconds = time;
+	if (clipName && !clipName->empty() && model && model->HasSkinning() && std::isfinite(time)) {
+		for (size_t index = 0; index < GetAnimationClipCount(); ++index) {
+			if (GetAnimationClipName(index) == *clipName) {
+				selected = index;
+				const float duration = animationPlayer_.GetClip(index)->duration;
+				seconds = normalizedTime ? std::clamp(time, 0.0f, 1.0f) * duration : std::clamp(time, 0.0f, duration);
+				break;
+			}
+		}
+	}
+	if (selected) CancelWeaponBreakLocomotionReturn();
+	if (attackBodyClip_ != selected || (selected && attackBodyTime_ != seconds)) {
+		attackBodyClip_ = selected;
+		attackBodyTime_ = seconds;
+		animationPoseDirty_ = true;
+	}
+	if (selected) locomotionReturn_ = LocomotionSample{*selected, seconds, 0.0f};
+	return selected.has_value();
+}
+
+void Object3d::BeginWeaponBreakLocomotionReturn() {
+	if (!attackBodyClip_) return;
+	const LocomotionSample source{*attackBodyClip_, attackBodyTime_, 0.0f};
+	ClearLocomotionPose();
+	SampleAttackBody(nullptr, 0.0f);
+	locomotionReturn_ = source;
+	weaponBreakLocomotionReturn_ = true;
+}
+
+void Object3d::CancelWeaponBreakLocomotionReturn() {
+	if (weaponBreakLocomotionReturn_) ClearLocomotionPose();
+}
+
+bool Object3d::AdvanceLocomotionPose(size_t clipIndex, float rate, float deltaTime, float transitionDuration) {
+	const auto* clip = animationPlayer_.GetClip(clipIndex);
+	if (!model || !model->HasSkinning() || !animationPlayer_.IsEnabled() || !clip || !clip->IsValid() ||
+		!std::isfinite(clip->duration) || clip->duration <= 0.0f ||
+		!std::isfinite(rate) || rate <= 0.0f || !std::isfinite(deltaTime) || deltaTime <= 0.0f) return false;
+	if (!locomotionPose_ || locomotionPose_->clip != clipIndex) {
+		locomotionFrom_ = locomotionPose_ ? locomotionPose_ : locomotionReturn_;
+		if (!locomotionFrom_ && animationPlayer_.GetCurrentAnimation())
+			locomotionFrom_ = LocomotionSample{animationPlayer_.GetCurrentClipIndex(), animationPlayer_.GetTime(), 0.0f};
+		locomotionBlendElapsed_ = 0.0f;
+		locomotionBlendDuration_ = std::isfinite(transitionDuration) ? (std::max)(transitionDuration, 0.0f) : 0.0f;
+		locomotionPose_ = LocomotionSample{clipIndex, 0.0f, rate};
+		locomotionReturn_.reset();
+	}
+	locomotionPose_->rate = rate;
+	locomotionPose_->seconds = std::fmod(locomotionPose_->seconds + deltaTime * rate, clip->duration);
+	locomotionBlendElapsed_ += deltaTime;
+	if (locomotionBlendElapsed_ >= locomotionBlendDuration_) {
+		locomotionFrom_.reset();
+		weaponBreakLocomotionReturn_ = false;
+	}
+	else if (locomotionFrom_ && locomotionFrom_->rate > 0.0f) {
+		const auto* from = animationPlayer_.GetClip(locomotionFrom_->clip);
+		if (from && from->duration > 0.0f)
+			locomotionFrom_->seconds = std::fmod(locomotionFrom_->seconds + deltaTime * locomotionFrom_->rate, from->duration);
+	}
+	animationPoseDirty_ = true;
+	return true;
+}
+
+bool Object3d::ClearLocomotionPose(bool preserveReturnPose) {
+	const bool changed = locomotionPose_.has_value() || (weaponBreakLocomotionReturn_ && !preserveReturnPose);
+	animationPoseDirty_ |= changed;
+	locomotionPose_.reset();
+	locomotionFrom_.reset();
+	if (!preserveReturnPose) {
+		locomotionReturn_.reset();
+		weaponBreakLocomotionReturn_ = false;
+	}
+	return changed;
+}
+
+bool Object3d::ApplyLocomotionPose(Skeleton& pose, float extraTime) const {
+	if (!animationPlayer_.IsEnabled()) return false;
+	if (!locomotionPose_) {
+		// HitStop中は通常移動の更新が来ないため、Blend元の時刻を進めず描画する。
+		if (!weaponBreakLocomotionReturn_ || !locomotionReturn_) return false;
+		const auto* clip = animationPlayer_.GetClip(locomotionReturn_->clip);
+		if (!clip || !clip->IsValid()) return false;
+		ApplyAnimation(pose, *clip, locomotionReturn_->seconds);
+		return true;
+	}
+	const auto& sample = *locomotionPose_;
+	const auto* clip = animationPlayer_.GetClip(sample.clip);
+	if (!clip || !clip->IsValid() || clip->duration <= 0.0f) return false;
+	const float seconds = std::fmod(sample.seconds + extraTime * sample.rate, clip->duration);
+	if (locomotionFrom_ && locomotionBlendDuration_ > 0.0f) {
+		const auto& source = *locomotionFrom_;
+		const auto* from = animationPlayer_.GetClip(source.clip);
+		if (from && from->IsValid()) {
+			const float fromSeconds = source.rate > 0.0f && from->duration > 0.0f ?
+				std::fmod(source.seconds + extraTime * source.rate, from->duration) : source.seconds;
+			float weight = std::clamp((locomotionBlendElapsed_ + extraTime) / locomotionBlendDuration_, 0.0f, 1.0f);
+			if (animationPlayer_.GetBlendCurve() == AnimationBlendCurve::SmoothStep)
+				weight = weight * weight * (3.0f - 2.0f * weight);
+			ApplyAnimationBlend(pose, *from, fromSeconds, *clip, seconds, weight);
+			return true;
+		}
+	}
+	ApplyAnimation(pose, *clip, seconds);
+	return true;
+}
+
+bool Object3d::SampleJointLocalForContact(const std::string& joint, const std::string& attackClip,
+	float attackTime, float deltaTime, Matrix4x4& result) const {
+	if (!model || !skeleton_.IsValid()) return false;
+	const auto found = skeleton_.jointMap.find(joint);
+	if (found == skeleton_.jointMap.end() || found->second < 0 ||
+		static_cast<size_t>(found->second) >= skeleton_.joints.size()) return false;
+	auto pose = skeleton_;
+	const Animation* attack = nullptr;
+	if (!attackClip.empty()) {
+		for (size_t i = 0; i < animationPlayer_.GetClipCount(); ++i) {
+			const auto* clip = animationPlayer_.GetClip(i);
+			if (clip && clip->name == attackClip) { attack = clip; break; }
+		}
+	}
+	if (attack) {
+		ApplyAnimation(pose, *attack, std::clamp(attackTime, 0.0f, attack->duration));
+	} else if (!attackBodyClip_ && ApplyLocomotionPose(pose, deltaTime)) {
+		// 明示攻撃Clipがない通常サンプルは、その時刻の通常移動姿勢を使う。
+	} else {
+		auto player = animationPlayer_;
+		player.Update(deltaTime);
+		const auto* clip = player.GetCurrentAnimation();
+		const auto* previous = player.GetPreviousAnimation();
+		if (!player.IsEnabled() || !clip) ResetSkeletonPose(pose);
+		else if (previous) ApplyAnimationBlend(pose, *previous, player.GetPreviousTime(), *clip,
+			player.GetTime(), player.GetBlendWeight());
+		else ApplyAnimation(pose, *clip, player.GetTime());
+	}
+	UpdateSkeleton(pose);
+	result = pose.joints[found->second].skeletonSpaceMatrix;
+	return true;
+}
+
 size_t Object3d::GetAnimationClipCount() const {
-	return model ? model->GetAnimations().size() : 0;
+	return animationPlayer_.GetClipCount();
 }
 
 const std::string& Object3d::GetAnimationClipName(size_t clipIndex) const {
 	static const std::string emptyName;
-	if (!model || clipIndex >= model->GetAnimations().size()) {
-		return emptyName;
-	}
-	return model->GetAnimations()[clipIndex].name;
+	const Animation* clip = animationPlayer_.GetClip(clipIndex);
+	return clip ? clip->name : emptyName;
 }
 
 void Object3d::SetEnvironmentMap(const std::string& textureFilePath, float coefficient) {
@@ -809,6 +1069,54 @@ bool ReplayValuesValid(const Object3d::ReplayPose& pose) {
 }
 }
 
+bool Object3d::TryGetAfterimageGeometry(Matrix4x4& world, Vector3& minimum, Vector3& maximum) const {
+	if (!model || !transformationMatrixData || animationPoseDirty_ || materialDissolveAmount_ >= 0.98f ||
+		!model->GetLocalBounds(minimum, maximum)) return false;
+	world = transformationMatrixData->World;
+	return ReplayFinite(world);
+}
+
+bool Object3d::TryGetRenderWorldMatrix(Matrix4x4& out) const {
+	if (!model || !transformationMatrixData || animationPoseDirty_ || !ReplayFinite(transformationMatrixData->World)) return false;
+	out = transformationMatrixData->World;
+	return true;
+}
+
+bool Object3d::EstimateAfterimageGpuBytes(uint64_t& bytes) const {
+	if (!model || !object3dCommon || !object3dCommon->HasAfterimagePipeline(cullMode_)) return false;
+	auto* device = object3dCommon->GetDxCommon()->GetDevice();
+	if (!device) return false;
+	uint64_t total = 0;
+	const auto addBuffers = [&](uint64_t width, uint64_t count, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+		if (!count) return true;
+		if (!width) return false;
+		D3D12_RESOURCE_DESC desc{};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		desc.Width = width;
+		desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+		desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		desc.Flags = flags;
+		const uint64_t size = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+		const auto maximum = (std::numeric_limits<uint64_t>::max)();
+		if (!size || size == maximum || count > (maximum - total) / size) return false;
+		total += size * count;
+		return true;
+	};
+	// TryInitializeReplayとSkinClusterの個別committed bufferを割当粒度まで数える。
+	if (!addBuffers(sizeof(TransformationMatrix), 1) || !addBuffers(sizeof(CameraForGPU), 1) ||
+		!addBuffers(sizeof(ShadowTransformationMatrix), 1) || !addBuffers(sizeof(Material), materialSlots_.size())) return false;
+	if (model->HasSkinning()) {
+		const uint64_t vertices = model->GetVertexCount();
+		if (!addBuffers(sizeof(SkinCluster::PaletteWell) * skeleton_.joints.size(), 1) ||
+			!addBuffers(sizeof(SkinCluster::VertexInfluence) * vertices, 1) ||
+			!addBuffers(sizeof(Model::VertexData) * vertices, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+			!addBuffers(sizeof(SkinCluster::SkinningInformation), 1)) return false;
+	}
+	bytes = total;
+	return true;
+}
+
 bool Object3d::EstimateReplayPoseBytes(const std::string& assetKey, uint64_t& out) const {
 	if (!model || assetKey.empty() || ModelManager::GetInstance()->FindModel(assetKey) != model ||
 		materialSlots_.size() != model->GetMaterialSlots().size()) return false;
@@ -921,13 +1229,54 @@ bool Object3d::ApplyReplayPose(const ReplayPose& pose) {
 }
 
 
-bool Object3d::TryInitializeReplay(Object3dCommon* common, const ReplayPose& pose) {
+bool Object3d::ApplyRigidFracturePose(const ReplayPose& source, const Matrix4x4& world) {
+	if (preparedStage_ != 6 || !model || model->HasSkinning() || source.materials.size() + 1 != materialSlots_.size() ||
+		!ReplayValuesValid(source) || !ReplayFinite(world)) return false;
+	auto* textures = TextureManager::GetInstance();
+	if (!textures->HasTexture(source.environmentKey)) return false;
+	for (const auto& material : source.materials)
+		if (!material.textureKey.empty() && !textures->HasTexture(material.textureKey)) return false;
+
+	// 原本の確定結果を同じスロットへコピーし、共有Modelの材質や断面スロットは書き換えない。
+	environmentTextureFilePath_ = source.environmentKey;
+	cameraData->environmentCoefficient = source.environmentCoefficient;
+	cullMode_ = source.cullMode;
+	for (size_t i = 0; i < source.materials.size(); ++i) {
+		const auto& m = source.materials[i];
+		auto& slot = materialSlots_[i];
+		*slot.data = {m.color, m.enableLighting, m.emissiveIntensity, {}, m.uvTransform, m.emissiveColor,
+			m.shininess, m.dissolveAmount, m.dissolveEdgeWidth, m.dissolveNoiseScale};
+		slot.textureOverrideKey = m.textureKey;
+		slot.textureOverride = m.textureKey.empty() ? D3D12_GPU_DESCRIPTOR_HANDLE{} : textures->GetSrvHandleGPU(m.textureKey);
+		materialTexturesForDraw_[i] = slot.textureOverride;
+	}
+	materialDissolveAmount_ = source.materials.empty() ? 0.0f : source.materials.front().dissolveAmount;
+	replayPoseActive_ = true;
+	animationPoseDirty_ = false;
+	SetRigidFractureWorld(world);
+	return true;
+}
+
+bool Object3d::TryResolveRigidFractureWorld(const Matrix4x4& objectWorld, Matrix4x4& out) const {
+	if (!model || model->HasSkinning() || animationPoseDirty_ || !ReplayFinite(objectWorld)) return false;
+	const auto& local = skeleton_.IsValid() ? skeleton_.joints[skeleton_.root].skeletonSpaceMatrix : model->GetRootNodeLocalMatrix();
+	const auto world = Multiply(Multiply(local, objectWorld), renderWorldDelta_);
+	if (!ReplayFinite(world)) return false;
+	out = world;
+	return true;
+}
+
+void Object3d::SetRigidFractureWorld(const Matrix4x4& world) {
+	if (replayPoseActive_ && transformationMatrixData) transformationMatrixData->World = world;
+}
+
+bool Object3d::TryInitializeReplay(Object3dCommon* common, const ReplayPose& pose, bool useDefaultCamera) {
     if (object3dCommon || !common || !common->GetDxCommon()) return false;
     Model* cached = ModelManager::GetInstance()->FindModel(pose.modelKey);
     if (!cached || cached->GetMaterialSlots().size() != pose.materials.size()) return false;
     object3dCommon = common;
     model = cached;
-    camera = common->GetDefaultCamera();
+    camera = useDefaultCamera ? common->GetDefaultCamera() : nullptr;
     auto buffer = [&](size_t bytes, ID3D12Resource*& alias, void** mapped) {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         if (!common->GetDxCommon()->TryCreateBufferResource(bytes, resource) ||
@@ -969,16 +1318,18 @@ bool Object3d::ComputeReplayBounds(const ReplayPose& pose, ReplayBounds& out) {
     for (size_t i = 0; i < skeleton.joints.size(); ++i) {
         if (skeleton.joints[i].name != pose.joints[i].name ||
             skeleton.joints[i].parent.value_or(-1) != pose.joints[i].parent) return false;
+    }
+    // 初回の逆バインド検査にはリプレイ姿勢の適用前の骨格を渡す。
+    const auto skin = source->HasSkinning() ? source->GetSkinInfluences(skeleton) : nullptr;
+    for (size_t i = 0; i < skeleton.joints.size(); ++i) {
         skeleton.joints[i].transform = pose.joints[i].transform;
     }
     if (skeleton.IsValid()) UpdateSkeleton(skeleton);
-    std::vector<SkinCluster::VertexInfluence> influences;
     std::vector<Matrix4x4> palette;
-    if (source->HasSkinning()) {
-        influences.resize(source->GetVertexCount());
-        SkinCluster::BuildInfluences(skeleton, *source, influences, palette);
-        for (size_t i = 0; i < palette.size(); ++i)
-            palette[i] = Multiply(palette[i], skeleton.joints[i].skeletonSpaceMatrix);
+    if (skin) {
+        palette.reserve(skin->inverseBind.size());
+        for (size_t i = 0; i < skin->inverseBind.size(); ++i)
+            palette.push_back(Multiply(skin->inverseBind[i], skeleton.joints[i].skeletonSpaceMatrix));
     }
     auto transformPoint = [](const Vector4& v, const Matrix4x4& m) {
         return Vector4{
@@ -990,12 +1341,13 @@ bool Object3d::ComputeReplayBounds(const ReplayPose& pose, ReplayBounds& out) {
     const auto& vertices = source->GetVertices();
     for (size_t i = 0; i < vertices.size(); ++i) {
         Vector4 position = vertices[i].position;
-        if (!influences.empty()) {
+        if (skin) {
+            const auto& influence = skin->vertices[i];
             Vector4 sum{}; float total = 0;
-            for (float weight : influences[i].weights) { if (!std::isfinite(weight)) return false; total += weight; }
+            for (float weight : influence.weights) { if (!std::isfinite(weight)) return false; total += weight; }
             for (size_t w = 0; total > 0 && w < SkinCluster::kMaxInfluence; ++w) {
-                const float weight = influences[i].weights[w];
-                const auto joint = influences[i].jointIndices[w];
+                const float weight = influence.weights[w];
+                const auto joint = influence.jointIndices[w];
                 if (joint >= palette.size()) return false;
                 const auto v = transformPoint(position, palette[joint]);
                 sum.x += v.x*weight; sum.y += v.y*weight; sum.z += v.z*weight;

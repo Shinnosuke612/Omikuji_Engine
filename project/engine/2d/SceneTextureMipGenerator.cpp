@@ -12,6 +12,7 @@ bool SceneTextureMipGenerator::Initialize(DirectXCommon& dx, std::string& diagno
 	D3D12_FEATURE_DATA_FORMAT_SUPPORT linear{DXGI_FORMAT_R8G8B8A8_UNORM};
 	D3D12_FEATURE_DATA_FORMAT_SUPPORT srgb{DXGI_FORMAT_R8G8B8A8_UNORM_SRGB};
 	D3D12_FEATURE_DATA_FORMAT_INFO info{DXGI_FORMAT_R8G8B8A8_UNORM};
+	// 生成中は UNORM の SRV/UAV を使い、完成後は sRGB のテクスチャとしてサンプリングする。
 	const auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
 		D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
 	if (!device_ || FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,&linear,sizeof(linear))) ||
@@ -71,6 +72,7 @@ bool SceneTextureMipGenerator::Prepare(ID3D12Resource& texture,
 	refs.reserve(4);
 	refs.emplace_back(&texture); refs.emplace_back(root_.Get()); refs.emplace_back(pipeline_.Get()); refs.emplace_back(heap_.Get());
 	auto handle = heap_->GetCPUDescriptorHandleForHeapStart();
+	// シェーダーで sRGB の復号・符号化を行うため、各段の入出力は UNORM view で接続する。
 	for (UINT mip=1;mip<kSceneGpuMipCount;++mip) {
 		D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
 		srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -94,6 +96,7 @@ void SceneTextureMipGenerator::Record(ID3D12GraphicsCommandList& list, ID3D12Res
 	};
 	ID3D12DescriptorHeap* heaps[] = {heap_.Get()}; list.SetDescriptorHeaps(1,heaps);
 	list.SetComputeRootSignature(root_.Get()); list.SetPipelineState(pipeline_.Get());
+	// COPY 済みの mip0 が最初の入力。後続 mip は書き込み時に一段ずつ UAV へ遷移する。
 	transition(0,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	auto handle = heap_->GetGPUDescriptorHandleForHeapStart();
 	for (UINT mip=1;mip<kSceneGpuMipCount;++mip) {
@@ -104,9 +107,11 @@ void SceneTextureMipGenerator::Record(ID3D12GraphicsCommandList& list, ID3D12Res
 		const UINT constants[] = {size*2,size*2,size,size};
 		list.SetComputeRoot32BitConstants(2,4,constants,0);
 		list.Dispatch((size+7)/8,(size+7)/8,1);
+		// この段の UAV 書き込みを順序付け、次の dispatch が同じ mip を SRV で読める状態にする。
 		D3D12_RESOURCE_BARRIER ordering{}; ordering.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
 		ordering.UAV.pResource = &texture; list.ResourceBarrier(1,&ordering);
 		transition(mip,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	}
+	// 各段の生成後は全 mip が同じ読み取り状態なので、まとめて描画用の GENERIC_READ に移す。
 	transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_GENERIC_READ);
 }

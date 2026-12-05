@@ -1,6 +1,7 @@
 // 役割: PhysicsBodyとColliderを使った重力、移動、衝突解決を管理する。
 #pragma once
 
+#include <unordered_map>
 #include <vector>
 
 #include "PhysicsBody.h"
@@ -15,7 +16,9 @@ public:
 	void AddStaticCollider(Collider* collider);
 	// Physicsとcontrolled攻撃時計が共有する秒数。非有限値は進めない。
 	static float EffectiveStepDelta(float deltaTime);
-	void Step(float deltaTime);
+	// 任意の出力。呼出側が指定したBodyだけ、衝突で切り詰めたBodyのローカルXZ積分変位を返す。
+	// 貫通補正や接地補正は含めず、キーと値は呼出側が所有する。
+	void Step(float deltaTime, std::unordered_map<const PhysicsBody*, Vector3>* acceptedPlanarDeltas = nullptr);
 	// 確定前の姿勢と補正区間を、既存の静的障害物と同じ登録集合で照会する。
 	bool IsPlacementBlocked(const PhysicsBody& body) const;
 	bool IsPlanarCorrectionBlocked(const PhysicsBody& body, const Vector3& delta) const;

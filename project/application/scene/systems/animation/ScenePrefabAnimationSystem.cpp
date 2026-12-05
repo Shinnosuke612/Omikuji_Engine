@@ -195,6 +195,7 @@ void ScenePrefabAnimationSystem::Update(
 		}
 		const float duration = (std::max)(clip.duration, 0.001f);
 		if (runtime.playing && clip.loop) {
+			if (runtime.time >= duration) MarkClipDiscontinuity(document, entity.id, clip);
 			runtime.time = std::fmod(runtime.time, duration);
 		} else if (runtime.playing && runtime.time >= duration) {
 			runtime.time = duration;
@@ -324,6 +325,7 @@ bool ScenePrefabAnimationSystem::Play(
 		}
 		if (restart || runtime.clipIndex != index) {
 			runtime.time = 0.0f;
+			MarkClipDiscontinuity(document, entityId, animator->prefabAnimationClips[index]);
 		}
 		runtime.clipIndex = index;
 		runtime.initialized = true;
@@ -333,7 +335,22 @@ bool ScenePrefabAnimationSystem::Play(
 	return false;
 }
 
+void ScenePrefabAnimationSystem::MarkClipDiscontinuity(const SceneDocument& document, uint64_t owner,
+	const ScenePrefabAnimationClip& clip) {
+	for (const auto& track : clip.tracks) {
+		if (const auto* target = ResolveTrackTarget(document, owner, track))
+			poseDiscontinuities_.insert(target->id);
+	}
+}
+
+std::unordered_set<uint64_t> ScenePrefabAnimationSystem::ConsumePoseDiscontinuities() {
+	std::unordered_set<uint64_t> targets;
+	targets.swap(poseDiscontinuities_);
+	return targets;
+}
+
 void ScenePrefabAnimationSystem::ResetEntity(uint64_t entityId) {
+	poseDiscontinuities_.insert(entityId);
 	deathClips_.erase(entityId); deathParticipants_.erase(entityId);
 	runtimes_.erase(entityId);
 }
@@ -422,6 +439,7 @@ bool ScenePrefabAnimationSystem::PlayPresentation(SceneDocument& document,
 	runtime.justStarted = true;
 	RemovePresentationCompletions(entityId);
 	owner->active = true;
+	MarkClipDiscontinuity(document, entityId, *clip);
 	ScenePrefabAnimationEvaluator::ApplyClip(document, entityId, *clip, 0.0f);
 	return true;
 }
@@ -460,6 +478,7 @@ void ScenePrefabAnimationSystem::RestorePresentation(SceneDocument& document,
 	for (const TransitionPose& pose : runtime.originalPoses) {
 		SceneEntity* target = document.FindEntity(pose.entityId);
 		if (!target) continue;
+		poseDiscontinuities_.insert(pose.entityId);
 		if (pose.propertyMask & 0x1u) target->transform.translate = pose.transform.translate;
 		if (pose.propertyMask & 0x2u) target->transform.rotate = pose.transform.rotate;
 		if (pose.propertyMask & 0x4u) target->transform.scale = pose.transform.scale;
@@ -561,6 +580,7 @@ void ScenePrefabAnimationSystem::DiscardPresentationsForEntities(const std::unor
 }
 
 void ScenePrefabAnimationSystem::Clear(SceneDocument* document) {
+	poseDiscontinuities_.clear();
 	ClearDeathContinuation();
 	if (document && presentationDocumentGeneration_ != 0 &&
 		presentationDocumentGeneration_ == document->GetContentGeneration()) {
@@ -617,6 +637,7 @@ void ScenePrefabAnimationSystem::UpdateDeathContinuation(SceneDocument& document
 		}
 		const float duration = (std::max)(clip.duration, 0.001f);
 		if (runtime.playing && clip.loop) {
+			if (runtime.time >= duration) MarkClipDiscontinuity(document, id, clip);
 			runtime.time = std::fmod(runtime.time, duration);
 		} else if (runtime.playing && runtime.time >= duration) {
 			runtime.time = duration;

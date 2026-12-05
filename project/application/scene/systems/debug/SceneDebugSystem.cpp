@@ -760,7 +760,7 @@ void SceneDebugSystem::AddColliderDebugDraw(
 
 	for (const SceneEntity& entity : document.GetEntities()) {
 		const SceneObjectSystem::ModelRuntime* runtime =
-			objectSystem.FindModelRuntime(entity.id);
+			objectSystem.FindDebugColliderRuntime(entity.id);
 		if (
 			runtime &&
 			runtime->hasCollider &&

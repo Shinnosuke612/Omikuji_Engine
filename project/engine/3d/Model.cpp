@@ -48,8 +48,14 @@ bool RegisterEmbeddedTexture(TextureManager& textures, const Model::EmbeddedText
 	if (textures.HasTexture(source.key)) return true;
 
 	TextureManager::DecodedTexture color;
+#if defined(DEVELOPMENT)
+	const auto grayStart = TitleAssetTrace::Start();
+#endif
 	switch (TextureManager::TryDecodeGrayscaleBaseColorPng(data, size, color)) {
 	case TextureManager::GrayscaleBaseColorDecodeStatus::Expanded: {
+#if defined(DEVELOPMENT)
+		TitleAssetTrace::Finish(grayStart, "image_grayscale_decode_expand", source.key, color.image.GetPixelsSize());
+#endif
 		const auto& metadata = color.metadata;
 		return textures.UpdateTextureFromPixels(source.key, color.image.GetPixels(),
 			static_cast<uint32_t>(metadata.width), static_cast<uint32_t>(metadata.height), metadata.format);
@@ -107,6 +113,40 @@ Matrix4x4 ConvertAssimpMatrix(const aiMatrix4x4& matrix) {
 	return result;
 }
 
+constexpr float kBoundsLimit = (std::numeric_limits<float>::max)();
+constexpr Model::LocalBounds kEmptyBounds{
+	{kBoundsLimit, kBoundsLimit, kBoundsLimit},
+	{-kBoundsLimit, -kBoundsLimit, -kBoundsLimit},
+};
+
+void ExpandLocalBounds(Model::LocalBounds& bounds, const Vector4& position) {
+	bounds.minimum.x = (std::min)(bounds.minimum.x, position.x);
+	bounds.minimum.y = (std::min)(bounds.minimum.y, position.y);
+	bounds.minimum.z = (std::min)(bounds.minimum.z, position.z);
+	bounds.maximum.x = (std::max)(bounds.maximum.x, position.x);
+	bounds.maximum.y = (std::max)(bounds.maximum.y, position.y);
+	bounds.maximum.z = (std::max)(bounds.maximum.z, position.z);
+}
+
+std::optional<Model::LocalBounds> CalculateVendingGlassLocalBounds(const Model::ModelData& model) {
+	if (!model.vendingGlassMaterialIndex) return std::nullopt;
+	Model::LocalBounds bounds = kEmptyBounds;
+	bool hasVertex = false;
+	// DrawWithMaterialSlotsと同じIndex範囲からガラスの境界を求める。
+	for (const auto& mesh : model.subMeshes) {
+		if (model.vendingGlassMaterialIndex != mesh.materialIndex) continue;
+		const size_t first = mesh.firstIndex;
+		if (first > model.indices.size() || mesh.indexCount > model.indices.size() - first) return std::nullopt;
+		for (size_t i = first; i < first + mesh.indexCount; ++i) {
+			const auto index = model.indices[i];
+			if (index >= model.vertices.size()) return std::nullopt;
+			ExpandLocalBounds(bounds, model.vertices[index].position);
+		}
+		hasVertex |= mesh.indexCount != 0;
+	}
+	return hasVertex ? std::optional{bounds} : std::nullopt;
+}
+
 } // namespace
 
 bool Model::Initialize(
@@ -116,8 +156,17 @@ bool Model::Initialize(
 	this->modelCommon = modelCommon;
 	PreparedModelData prepared;
 	std::vector<std::string> diagnostics;
+#if defined(DEVELOPMENT)
+	const auto parseStart = TitleAssetTrace::Start();
+#endif
 	const bool parsed = TryPrepareModelData(
 		modelFilePath, IsAlleyResource(modelFilePath.lexically_normal()), prepared, diagnostics);
+#if defined(DEVELOPMENT)
+	if (parseStart != TitleAssetTrace::Clock::time_point{}) {
+		try { TitleAssetTrace::Finish(parseStart, "model_parse", StringUtility::ToUtf8(modelFilePath)); }
+		catch (...) { Logger::NoteUploadTraceDrop(); }
+	}
+#endif
 	for (const auto& diagnostic : diagnostics) Logger::Log(diagnostic);
 	if (!parsed) return false;
 
@@ -127,15 +176,30 @@ bool Model::Initialize(
 		const auto& source = prepared.embeddedTextures[binding.sourceIndex];
 		if (RegisterEmbeddedTexture(*textureManager, source)) {
 			prepared.model.materials[binding.materialIndex].textureFilePath = source.key;
-		} else if (source.expandGrayscaleBaseColor) {
-			Logger::Log("Failed to expand grayscale model base color: " + source.key + "\n");
+		} else {
+			prepared.model.materialLoadFailure = true;
+			if (source.expandGrayscaleBaseColor) Logger::Log("Failed to expand grayscale model base color: " + source.key + "\n");
 		}
 	}
-	modelData = std::move(prepared.model);
+	// 再初期化では旧メッシュのウェイトを新しい頂点へ持ち越さない。
+	{
+		const std::lock_guard lock(skinInfluencesMutex_);
+		skinInfluences_.clear();
+		modelData = std::move(prepared.model);
+	}
 	animations_ = std::move(prepared.animations);
+#if defined(DEVELOPMENT)
+	const auto buildStart = TitleAssetTrace::Start();
+#endif
 	CreateVertexResource();
 	CreateIndexResource();
 	CreateMaterialResource();
+#if defined(DEVELOPMENT)
+	if (buildStart != TitleAssetTrace::Clock::time_point{}) {
+		try { TitleAssetTrace::Finish(buildStart, "model_buffers", StringUtility::ToUtf8(modelFilePath)); }
+		catch (...) { Logger::NoteUploadTraceDrop(); }
+	}
+#endif
 
 	for (MaterialSlot& material : modelData.materials) {
 		if (
@@ -147,6 +211,7 @@ bool Model::Initialize(
 
 		// テクスチャ未指定は材質色をそのまま使える白画像へ、読込失敗はUVチェッカーへ退避する。
 		const bool hasSpecifiedTexture = !material.textureFilePath.empty();
+		modelData.materialLoadFailure |= hasSpecifiedTexture;
 		material.textureFilePath = hasSpecifiedTexture
 			? "resources/uvChecker.png"
 			: kDefaultModelTexture;
@@ -159,23 +224,17 @@ void Model::Draw(const D3D12_VERTEX_BUFFER_VIEW* influenceBufferView) {
 }
 
 bool Model::GetLocalBounds(Vector3& boundsMin, Vector3& boundsMax) const {
-	if (modelData.vertices.empty()) {
-		boundsMin = {};
-		boundsMax = {};
-		return false;
-	}
+	const auto& bounds = modelData.localBounds;
+	boundsMin = bounds ? bounds->minimum : Vector3{};
+	boundsMax = bounds ? bounds->maximum : Vector3{};
+	return bounds.has_value();
+}
 
-	const float maximum = (std::numeric_limits<float>::max)();
-	boundsMin = { maximum, maximum, maximum };
-	boundsMax = { -maximum, -maximum, -maximum };
-	for (const VertexData& vertex : modelData.vertices) {
-		boundsMin.x = (std::min)(boundsMin.x, vertex.position.x);
-		boundsMin.y = (std::min)(boundsMin.y, vertex.position.y);
-		boundsMin.z = (std::min)(boundsMin.z, vertex.position.z);
-		boundsMax.x = (std::max)(boundsMax.x, vertex.position.x);
-		boundsMax.y = (std::max)(boundsMax.y, vertex.position.y);
-		boundsMax.z = (std::max)(boundsMax.z, vertex.position.z);
-	}
+bool Model::GetVendingGlassLocalBounds(Vector3& boundsMin, Vector3& boundsMax) const {
+	const auto& bounds = modelData.vendingGlassLocalBounds;
+	if (!bounds) return false;
+	boundsMin = bounds->minimum;
+	boundsMax = bounds->maximum;
 	return true;
 }
 
@@ -235,7 +294,8 @@ void Model::DrawWithMaterialAndTexture(
 void Model::DrawWithMaterialSlots(
 	const std::vector<ID3D12Resource*>& materialOverrides,
 	const std::vector<D3D12_GPU_DESCRIPTOR_HANDLE>& textureOverrides,
-	const D3D12_VERTEX_BUFFER_VIEW* influenceBufferView
+	const D3D12_VERTEX_BUFFER_VIEW* influenceBufferView,
+	MaterialSubset subset
 ) {
 	auto* commandList = modelCommon->GetDxCommon()->GetCommandList();
 	if (influenceBufferView) {
@@ -250,6 +310,10 @@ void Model::DrawWithMaterialSlots(
 	commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
 	for (const SubMesh& subMesh : modelData.subMeshes) {
+		// 対象材質に該当する範囲だけを分け、残りの描画順を保つ。
+		const bool glass = modelData.vendingGlassMaterialIndex == subMesh.materialIndex;
+		if (subset == MaterialSubset::WithoutVendingGlass && glass) continue;
+		if (subset == MaterialSubset::VendingGlassOnly && !glass) continue;
 		const uint32_t materialIndex = (std::min)(
 			subMesh.materialIndex,
 			static_cast<uint32_t>(materialResources.size() - 1)
@@ -387,6 +451,15 @@ bool Model::TryPrepareModelData(const std::filesystem::path& resolvedModelPath,
 	diagnostics.clear();
 	PreparedModelData candidate;
 	if (!TryParseModelFile(resolvedModelPath, isAlleyResource, candidate, diagnostics)) return false;
+	// 確定したローカル形状で一度だけ求め、同期・段階ロードともメッシュと一緒に公開する。
+	if (!candidate.model.vertices.empty()) {
+		auto bounds = kEmptyBounds;
+		for (const auto& vertex : candidate.model.vertices) {
+			ExpandLocalBounds(bounds, vertex.position);
+		}
+		candidate.model.localBounds = bounds;
+	}
+	candidate.model.vendingGlassLocalBounds = CalculateVendingGlassLocalBounds(candidate.model);
 	if (ModelFormat::NormalizeExtension(resolvedModelPath.extension().string()) != ".pmx") {
 		std::string diagnostic;
 		candidate.animations = ReadAnimationFiles(resolvedModelPath, diagnostic);
@@ -621,6 +694,8 @@ bool Model::TryParseModelFile(const std::filesystem::path& requestedModelFilePat
 		modelData.rootNode = ReadNode(scene->mRootNode);
 	}
 	modelData.materials.reserve(scene->mNumMaterials);
+	// 頂点に渡すUVは、実際に採用した色テクスチャの材質スロットに従う。
+	std::vector<unsigned int> colorUvChannels(scene->mNumMaterials, 0);
 	for (uint32_t materialIndex = 0; materialIndex < scene->mNumMaterials; ++materialIndex) {
 		aiMaterial* sourceMaterial = scene->mMaterials[materialIndex];
 		MaterialSlot material{};
@@ -647,7 +722,11 @@ bool Model::TryParseModelFile(const std::filesystem::path& requestedModelFilePat
 				continue;
 			}
 			aiString textureFilePath;
-			sourceMaterial->GetTexture(textureType, 0, &textureFilePath);
+			unsigned int uvChannel = 0;
+			if (sourceMaterial->GetTexture(textureType, 0, &textureFilePath, nullptr, &uvChannel) != AI_SUCCESS) {
+				continue;
+			}
+			colorUvChannels[materialIndex] = uvChannel;
 			const std::string texturePath = textureFilePath.C_Str();
 			if (!texturePath.empty() && texturePath.front() == '*') {
 				const uint32_t textureIndex = static_cast<uint32_t>(
@@ -680,8 +759,8 @@ bool Model::TryParseModelFile(const std::filesystem::path& requestedModelFilePat
 							sources.push_back(std::move(source));
 						}
 						candidate.embeddedBindings.push_back({materialIndex, sourceIndex});
-					}
-				}
+					} else modelData.materialLoadFailure = true;
+				} else modelData.materialLoadFailure = true;
 			} else {
 				material.textureFilePath = StringUtility::ToUtf8(
 					(modelDirectory / StringUtility::ToPath(texturePath))
@@ -707,8 +786,10 @@ bool Model::TryParseModelFile(const std::filesystem::path& requestedModelFilePat
 		const aiVector3D* normals = mesh->HasNormals()
 			? mesh->mNormals
 			: nullptr;
-		const aiVector3D* textureCoordinates = mesh->HasTextureCoords(0)
-			? mesh->mTextureCoords[0]
+		const auto channel = mesh->mMaterialIndex < colorUvChannels.size() ? colorUvChannels[mesh->mMaterialIndex] : 0u;
+		const auto uvChannel = mesh->HasTextureCoords(channel) ? channel : 0u;
+		const aiVector3D* textureCoordinates = mesh->HasTextureCoords(uvChannel)
+			? mesh->mTextureCoords[uvChannel]
 			: nullptr;
 		modelData.hasSkinning =
 			modelData.hasSkinning || mesh->HasBones();
@@ -824,6 +905,16 @@ bool Model::TryParseModelFile(const std::filesystem::path& requestedModelFilePat
 	if (modelData.vertices.empty() || modelData.indices.empty()) {
 		diagnostics.push_back("Model contains no drawable geometry: " + filePath + "\n");
 		return false;
+	}
+	// 別のモデルに同名材質があっても、ガラス用の描画はこのassetに限る。
+	if (bakeNodeTransforms && modelFilePath.filename() == "jpn_vending_machine.glb" &&
+		modelFilePath == EditableResourcePath::ResolveResource(
+			"alley/vending_machine/jpn_vending_machine.glb").lexically_normal()) {
+		const auto glass = std::find_if(modelData.subMeshes.begin(), modelData.subMeshes.end(),
+			[&](const SubMesh& mesh) {
+				return modelData.materials[mesh.materialIndex].name == "JIHANKI_ATLAS_GLASS";
+			});
+		if (glass != modelData.subMeshes.end()) modelData.vendingGlassMaterialIndex = glass->materialIndex;
 	}
 	candidate.model = std::move(modelData);
 	return true;

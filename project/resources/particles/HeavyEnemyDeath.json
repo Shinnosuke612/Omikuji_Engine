@@ -1,0 +1,308 @@
+{
+  "behavior": {
+    "color": {
+      "endColorMax": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "endColorMin": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "mode": "Constant",
+      "randomColorChangeIntervalMax": 0.3499999940395355,
+      "randomColorChangeIntervalMin": 0.15000000596046448,
+      "randomColorLerpSpeed": 6,
+      "randomColorMax": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "randomColorMin": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "startColorMax": [
+        0.9665071964263916,
+        0.18561913073062897,
+        0.023122193291783333,
+        1
+      ],
+      "startColorMin": [
+        0.9569377899169922,
+        0,
+        0,
+        1
+      ]
+    },
+    "life": {
+      "enableLifeFade": true,
+      "fadeOutStartRatio": 0.699999988079071,
+      "isLooping": false,
+      "lifeTimeMax": 1,
+      "lifeTimeMin": 1,
+      "loopDuration": 1,
+      "loopPingPong": true
+    },
+    "motion": {
+      "linear": {
+        "accelerationRandomRange": [
+          0,
+          0,
+          0
+        ],
+        "baseAcceleration": [
+          0,
+          0,
+          0
+        ],
+        "baseVelocity": [
+          0,
+          0,
+          0
+        ],
+        "enableAcceleration": true,
+        "velocityRandomRange": [
+          0,
+          0,
+          0.019999999552965164
+        ]
+      },
+      "mode": "Linear",
+      "pointField": {
+        "attractionStrength": 0,
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "damping": 0,
+        "enabled": false,
+        "falloff": 1,
+        "orbitAxis": [
+          0,
+          1,
+          0
+        ],
+        "orbitStrength": 0,
+        "radius": 0,
+        "repulsionStrength": 0,
+        "useEmitterOffset": true
+      },
+      "sway": {
+        "amplitude": 0,
+        "frequency": 0
+      },
+      "vortex": {
+        "angularSpeedMax": 8,
+        "angularSpeedMin": 4,
+        "axis": "Y",
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "inwardSpeedMax": 1.7999999523162842,
+        "inwardSpeedMin": 0.800000011920929,
+        "useEmitterOffset": true,
+        "verticalSpeedMax": 0.10000000149011612,
+        "verticalSpeedMin": -0.10000000149011612
+      },
+      "wind": {
+        "acceleration": 8,
+        "boundaryFalloff": 2,
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "deceleration": 5,
+        "direction": [
+          1,
+          0,
+          0
+        ],
+        "enableBoundaryFalloff": true,
+        "enabled": false,
+        "recoverOutsideField": true,
+        "size": [
+          20,
+          20,
+          20
+        ],
+        "smoothVelocity": true,
+        "strength": 0,
+        "turbulenceFrequency": 1,
+        "turbulenceScale": 0.10000000149011612,
+        "turbulenceStrength": 0,
+        "useEmitterOffset": true
+      }
+    },
+    "render": {
+      "alphaCutoff": 0,
+      "billboardMode": "Billboard",
+      "cullMode": "Back",
+      "cylinder": {
+        "bottomColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "bottomRadius": 1,
+        "divisions": 32,
+        "endAngle": 6.2831854820251465,
+        "height": 3,
+        "startAngle": 0,
+        "topColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "topRadius": 1,
+        "uvMode": "Horizontal"
+      },
+      "depthTest": true,
+      "depthWrite": false,
+      "emissiveIntensity": 1,
+      "flipU": false,
+      "flipV": false,
+      "primitiveType": "Plane",
+      "ring": {
+        "divisions": 32,
+        "endAngle": 6.2831854820251465,
+        "innerColor": [
+          1,
+          1,
+          1,
+          0
+        ],
+        "innerRadius": 0.20000000298023224,
+        "outerColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "outerRadius": 1,
+        "startAngle": 0,
+        "uvMode": "Horizontal"
+      },
+      "uvScrollSpeed": [
+        0,
+        0
+      ]
+    },
+    "rotation": {
+      "alignAxis": "Y",
+      "alignToVelocity": false,
+      "enableRotationOverTime": false,
+      "initialRotationMax": [
+        0,
+        0,
+        3.140000104904175
+      ],
+      "initialRotationMin": [
+        0,
+        0,
+        0
+      ],
+      "rotationSpeed": [
+        0,
+        0,
+        0
+      ]
+    },
+    "scale": {
+      "depthToWidthRatio": 1,
+      "enableScaleOverLife": false,
+      "endScaleMax": [
+        2,
+        2,
+        2
+      ],
+      "endScaleMin": [
+        2,
+        2,
+        2
+      ],
+      "lockXZRatio": false,
+      "startScaleMax": [
+        2,
+        12,
+        2
+      ],
+      "startScaleMin": [
+        2,
+        12,
+        2
+      ]
+    }
+  },
+  "blendMode": "Add",
+  "emitter": {
+    "count": 8,
+    "frequency": 0.10000000149011612,
+    "isActive": false,
+    "spawnSize": [
+      0,
+      0,
+      0
+    ],
+    "translate": [
+      0,
+      0,
+      0
+    ]
+  },
+  "lightning": {
+    "branchColor": [
+      2,
+      4,
+      12,
+      1
+    ],
+    "branchLength": 0.800000011920929,
+    "branchProbability": 0.3499999940395355,
+    "coreColor": [
+      8,
+      10,
+      16,
+      1
+    ],
+    "duration": 0.11999999731779099,
+    "enabled": false,
+    "endOffset": [
+      0,
+      0,
+      0
+    ],
+    "flashExposure": true,
+    "flashExposureValue": 3.5,
+    "flashReturnSpeed": 6,
+    "jitter": 0.44999998807907104,
+    "randomRange": [
+      4,
+      0,
+      4
+    ],
+    "segmentCount": 16,
+    "startOffset": [
+      0,
+      6,
+      0
+    ],
+    "thickness": 0.03999999910593033
+  },
+  "name": "HeavyEnemyDeath",
+  "simulationType": "CPU",
+  "textureFilePath": "resources/circle.png"
+}

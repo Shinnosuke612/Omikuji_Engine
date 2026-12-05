@@ -4,6 +4,7 @@
 #include "../scene/ScenePrefabAnimationEvaluator.h"
 #include "../scene/SceneTransformResolver.h"
 #include "../math/Math.h"
+#include "../math/Quaternion.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -85,16 +86,42 @@ float Progress(float time, const SceneAttackDefinition& a) {
 }
 
 void PlayerCombatPreview::Clear() {
-	display_.reset(); issue_ = {}; motionIssue_ = {}; windows_.clear();
+	display_.reset(); spearFrame_.reset(); issue_ = {}; motionIssue_ = {}; windows_.clear();
 	attack_ = {}; clipName_.clear(); rootId_ = 0; duration_ = 0;
 	hasActor_ = false; animationFallback_ = false;
 }
 
-bool PlayerCombatPreview::RebuildAndSample(const SceneDocument& source, const PlayerCombatEditor::Subject& subject, float time) {
+bool PlayerCombatPreview::RebuildAndSample(const SceneDocument& document, const PlayerCombatEditor::Subject& subject, float time) {
 	Clear();
 	auto fail = [&](const char* ja, const char* en, const std::string& detail = std::string{}) {
 		issue_ = {ja,en,detail}; display_.reset(); return false;
 	};
+	const auto* originalWeapon = document.FindEntity(subject.entityId);
+	const auto* actor = document.FindEntity(subject.actorId);
+	const auto* pickup = Component(originalWeapon, "PickupWeapon");
+	std::unique_ptr<SceneDocument> equipped;
+	const bool previewPickup = actor && pickup && originalWeapon && !InRoot(document, originalWeapon->id, actor->id);
+	if (previewPickup) {
+		const auto* settings = Component(actor, "WeaponPickup");
+		const auto* mount = settings ? document.FindEntity(settings->weaponPickupMountEntityId) : nullptr;
+		if (!mount || !InRoot(document, mount->id, actor->id) || InRoot(document, mount->id, originalWeapon->id))
+			return fail("武器の装備先が無効です。Playerの武器拾得で装備先を選んでください。",
+				"Invalid weapon mount. Select a mount on the player's Weapon Pickup component.");
+		// 装備姿勢は表示コピーにだけ適用し、地上配置や復活位置を保存候補へ持ち込まない。
+		equipped = std::make_unique<SceneDocument>(document);
+		auto* weapon = equipped->FindEntity(subject.entityId);
+		weapon->parentId = mount->id;
+		weapon->active = true;
+		weapon->transform.translate = pickup->pickupWeaponMountTranslation;
+		weapon->transform.rotate = MakeQuaternionFromEuler(pickup->pickupWeaponMountRotation);
+		weapon->transform.scale = pickup->pickupWeaponMountScale;
+		for (auto& entity : equipped->GetEntities()) {
+			if (entity.id != weapon->id && Component(&entity, "PickupWeapon") && InRoot(*equipped, entity.id, actor->id))
+				entity.active = false;
+			if (entity.parentId == weapon->id && entity.name == "GroundWeaponMarker") entity.active = false;
+		}
+	}
+	const SceneDocument& source = equipped ? *equipped : document;
 	const auto* owner = source.FindEntity(subject.entityId);
 	const auto* set = Component(owner,"AttackSet");
 	if (!set || (subject.componentId && set->localId != subject.componentId))
@@ -117,9 +144,9 @@ bool PlayerCombatPreview::RebuildAndSample(const SceneDocument& source, const Pl
 	if (subject.actorId) {
 		const auto model = PlayerCombatEditor::ResolveActor(source,subject.actorId);
 		if (!Component(source.FindEntity(subject.actorId),"PlayerBehavior") ||
-			!std::any_of(model.attacks.begin(),model.attacks.end(),[&](const auto& a) {
+			(!pickup && !std::any_of(model.attacks.begin(),model.attacks.end(),[&](const auto& a) {
 				return a.editable && a.subject.entityId == subject.entityId && a.subject.attackName == subject.attackName;
-			}) || !InRoot(source,owner->id,subject.actorId))
+			})) || !InRoot(source,owner->id,subject.actorId))
 			return fail("Playerと攻撃の接続が変わりました。発動元を確認して再開始してください。","Player attack connection changed. Check the source state and restart.");
 		rootId_ = subject.actorId; hasActor_ = true;
 	}
@@ -192,6 +219,40 @@ bool PlayerCombatPreview::RebuildAndSample(const SceneDocument& source, const Pl
 
 	// 毎回基準から作り直し、逆スクラブで移動/Collider変更を累積させない。
 	display_ = std::make_unique<SceneDocument>(source);
+	if (set->attackSetSpearCombo.enabled && (attack->name == "Attack2" || attack->name == "Attack3")) {
+		const auto launch = std::find_if(set->attackDefinitions.begin(), set->attackDefinitions.end(),
+			[](const auto& definition) { return definition.name == "Attack1"; });
+		const auto* weaponAnimator = Component(owner, "PrefabAnimator");
+		const ScenePrefabAnimationClip* launchClip = nullptr;
+		if (launch != set->attackDefinitions.end() && weaponAnimator) {
+			for (const auto& entry : weaponAnimator->prefabAnimationClips)
+				if (entry.name == launch->animation) { launchClip = &entry; break; }
+		}
+		if (!launchClip) return fail("射出クリップを解決できません。槍のAttack1を確認してください。",
+			"Cannot resolve the launch clip. Check Attack1 on the spear.");
+		const auto* parent = source.FindEntity(owner->parentId);
+		const auto basis = parent ? SceneTransformResolver::ResolveSceneWorldMatrix(source, *parent) : MakeIdentity4x4();
+		auto* previewWeapon = display_->FindEntity(owner->id);
+		const auto originalPose = previewWeapon->transform;
+		const std::unordered_set<uint64_t> weaponOnly{owner->id};
+		const auto samplePosition = [&](float seconds) {
+			// 射出評価は対象武器のTRSだけを変更する。同じ表示コピーへ戻してから選択中の技を評価する。
+			ScenePrefabAnimationEvaluator::ApplyDeathContinuationClip(*display_, owner->id, *launchClip, seconds, weaponOnly);
+			const auto world = Multiply(MakeTranslateMatrix(previewWeapon->transform.translate), basis);
+			previewWeapon->transform = originalPose;
+			return Vector3{world.m[3][0], world.m[3][1], world.m[3][2]};
+		};
+		const auto& cfg = set->attackSetSpearCombo;
+		const auto release = samplePosition(cfg.throwReleaseSeconds);
+		const auto terminal = samplePosition(launchClip->duration);
+		const auto direction = Math::Subtract(terminal, release);
+		if (!Finite(direction) || Math::Length(direction) < 0.001f)
+			return fail("槍の射出方向を求められません。射出時刻と終端の位置キーを確認してください。",
+				"Cannot resolve the spear launch direction. Check the release and end position keys.");
+		auto destination = Math::Add(release, Math::Multiply(Math::Normalize(direction), cfg.throwDistance));
+		if (attack->name == "Attack3") destination.y = basis.m[3][1] + 0.015f;
+		spearFrame_ = SpearFrame{destination, direction};
+	}
 	ScenePrefabAnimationEvaluator::ApplyClip(*display_,animatorOwner->id,*clip,clipTime);
 	std::unordered_set<uint64_t> activeBoxes;
 	for (uint64_t id : windowIds) display_->FindEntity(id)->active = false;
@@ -209,8 +270,10 @@ bool PlayerCombatPreview::RebuildAndSample(const SceneDocument& source, const Pl
 			if (!geometryIssue.code.empty()) active = false;
 			else if (active) for (auto& c : box->components) if (c.type == "OBBCollider" && c.enabled) {
 				c.colliderOffset = geometry.offset;
-				if (geometry.shape == "Box") c.colliderSizeMultiplier = geometry.halfSize;
-				else c.colliderSphereRadius = geometry.radius;
+				if (geometry.shape == "Box") {
+					c.colliderSizeMultiplier = geometry.halfSize;
+					c.hitGeometryBoxRotation = geometry.rotation;
+				} else c.colliderSphereRadius = geometry.radius;
 			}
 		}
 		if (active) {
@@ -220,14 +283,35 @@ bool PlayerCombatPreview::RebuildAndSample(const SceneDocument& source, const Pl
 					c.colliderSizeMultiplier = {(std::max)(w.hitBoxHalfSize.x,0.001f),(std::max)(w.hitBoxHalfSize.y,0.001f),(std::max)(w.hitBoxHalfSize.z,0.001f)};
 		}
 		windows_.push_back({box->id,box->name,w.startTime,w.endTime,active,false,w.startTime < 0 || w.endTime > duration_});
-		if (!geometryIssue.code.empty()) windows_.back().geometryIssue = {
+		// 同じEntityを別区間が使用中でも、区間外の見本はその区間自身の基準値から作る。
+		const auto* base = Component(source.FindEntity(box->id), "OBBCollider");
+		windows_.back().baseOffset = base->colliderOffset;
+		windows_.back().baseHalfSize = base->colliderSizeMultiplier;
+		windows_.back().baseRadius = base->colliderSphereRadius;
+		windows_.back().baseRotation = base->hitGeometryBoxRotation;
+		if (geometryIssue.code == "Rotation") windows_.back().geometryIssue = {
+			"Boxキーの回転が不正なため、この区間は無効です。該当キーの回転をリセットするか、元の素材の回転値を修正してください。",
+			"Invalid box key rotation. This window is disabled. Reset the key rotation or correct the rotation in the source asset.",geometryIssue.code};
+		else if (!geometryIssue.code.empty()) windows_.back().geometryIssue = {
 			"判定キーが不正なため、この区間は無効です。キーの時刻・値・形状・参照を修正してください。",
 			"Invalid hit geometry keys. This window is disabled. Correct key times, values, shape or target.",geometryIssue.code};
 	}
-	// 親Transformを保持しつつ、薄く描かれる範囲外Colliderも確実に除く。
-	for (auto& e : display_->GetEntities()) if (!InRoot(source,e.id,rootId_)) for (auto& c : e.components)
-		if (c.type == "MeshRenderer" || c.type == "SpriteRenderer" || c.type == "TextRenderer" || c.type == "UICanvas" ||
-			c.type == "OBBCollider" || c.type == "HitBox" || c.type == "HurtBox") c.enabled = false;
+	const std::unordered_set<uint64_t> windowTargets(windowIds.begin(), windowIds.end());
+	for (auto& e : display_->GetEntities()) {
+		const bool inPreview = InRoot(source, e.id, rootId_);
+		// 常にOFFのトラックは前の攻撃の後始末にも使う。表示対象は一度でもONになる判定に限る。
+		const auto track = activeTrackIndices.find(e.id);
+		bool showCollider = windowTargets.contains(e.id);
+		if (!showCollider && track != activeTrackIndices.end() && Component(&e, "HitBox")) {
+			const auto& keys = clip->tracks[track->second].keyframes;
+			showCollider = std::any_of(keys.begin(), keys.end(), [](const auto& key) { return key.value.x >= 0.5f; });
+		}
+		for (auto& c : e.components) {
+			if (c.type == "OBBCollider" && !showCollider) c.enabled = false;
+			if (!inPreview && (c.type == "MeshRenderer" || c.type == "SpriteRenderer" || c.type == "TextRenderer" ||
+				c.type == "UICanvas" || c.type == "HitBox" || c.type == "HurtBox")) c.enabled = false;
+		}
+	}
 	for (auto& w : windows_) {
 		const auto* e = display_->FindEntity(w.entityId);
 		w.visible = Component(e,"OBBCollider")->colliderActive;
@@ -236,7 +320,9 @@ bool PlayerCombatPreview::RebuildAndSample(const SceneDocument& source, const Pl
 	const auto* root = source.FindEntity(rootId_);
 	if (!hasActor_) motionIssue_ = {"移動は未再現：Player未指定（武器単体）。","Movement not reproduced: no Player (weapon only).",{}};
 	else if (root->parentId) motionIssue_ = {"移動は未再現：親付きPlayer。","Movement not reproduced: parented Player.",{}};
-	else if (attack->facingMode != "FixedAtStart") motionIssue_ = {"移動は未再現：開始時の向きを保つ攻撃だけに対応。","Movement not reproduced: only start-facing attacks are supported.",{}};
+	else if (attack->facingMode != "FixedAtStart" && attack->facingMode != "InputDirectionAtStart")
+		motionIssue_ = {"移動は未再現：開始時に向きを固定する攻撃だけに対応。","Movement not reproduced: only attacks that fix their direction at the start are supported.",{}};
+	// プレビューにはゲーム入力がないため、開始時入力向きは開始姿勢へフォールバックする。
 	else if (actorTrack) motionIssue_ = {"移動は未再現：Player自身の姿勢Trackと競合。","Movement not reproduced: Player Transform Track conflict.",{}};
 	else {
 		const auto world = SceneTransformResolver::ResolveSceneWorldMatrix(source,*root);
@@ -261,16 +347,34 @@ bool PlayerCombatPreview::GetEditVolume(size_t index, float time, EditVolume& vo
 	const auto* collider=Component(entity,"OBBCollider");
 	if(!collider || !windows_[index].geometryIssue.japanese.empty()) return false;
 	volume.shape=collider->colliderShape;
-	volume.offset=collider->colliderOffset;
-	volume.halfSize=collider->colliderSizeMultiplier;
-	volume.radius=collider->colliderSphereRadius;
+	const auto& state = windows_[index];
+	volume.offset = state.baseOffset;
+	volume.halfSize = state.baseHalfSize;
+	volume.radius = state.baseRadius;
+	if (volume.shape == "Box") volume.rotation = state.baseRotation;
+	if (volume.shape == "Box" && window.payloadSource != "HitBox" && window.overrideHitBoxHalfSize) {
+		volume.halfSize = {(std::max)(window.hitBoxHalfSize.x,.001f), (std::max)(window.hitBoxHalfSize.y,.001f), (std::max)(window.hitBoxHalfSize.z,.001f)};
+	}
 	if(!window.geometryTrack.keys.empty()) {
 		SceneAttackHitGeometryEvaluator::Issue issue;
 		SceneAttackHitGeometryEvaluator::Sample sample;
 		if(!SceneAttackHitGeometryEvaluator::Validate(window,duration_,volume.shape,issue) || !SceneAttackHitGeometryEvaluator::SampleTrack(window.geometryTrack,time,sample,issue)) return false;
 		volume.offset=sample.offset;volume.halfSize=sample.halfSize;volume.radius=sample.radius;
+		if (volume.shape == "Box") volume.rotation = sample.rotation;
 	}
 	volume.world=SceneTransformResolver::ResolveSceneWorldMatrix(*display_,*entity);
+	if (spearFrame_ && volume.shape == "Sphere") {
+		SceneAttackHitGeometryEvaluator::SpearSphere shape;
+		const auto center = Math::Add(spearFrame_->origin, volume.offset);
+		if (!SceneAttackHitGeometryEvaluator::ResolveSpearSphere(center, spearFrame_->direction, volume.radius,
+			attack_.sphereAxisScale, 1.0f, time, shape)) return false;
+		volume.spearSphere = shape;
+		// 既存中心ギズモがワールドの発射到達点へ相対offsetを適用する。
+		volume.world = MakeTranslateMatrix(spearFrame_->origin);
+		volume.active = attack_.name == "Attack2" && index == 0 && state.active && state.visible;
+		volume.valid = true;
+		return true;
+	}
 	// 編集枠も実判定と同様に有限のworld範囲だけをRendererへ渡す。
 	const auto& w=volume.world;
 	double radius=0;
@@ -286,7 +390,7 @@ bool PlayerCombatPreview::GetEditVolume(size_t index, float time, EditVolume& vo
 		double center=w.m[3][j];for(int i=0;i<3;++i)center+=double(p[i])*w.m[i][j];
 		if(!std::isfinite(center)||!std::isfinite(radius)||std::abs(center)+radius>(std::numeric_limits<float>::max)())return false;
 	}
-	volume.active=windows_[index].active;
+	volume.active = state.active && state.visible;
 	volume.valid=true;
 	return true;
 }

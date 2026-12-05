@@ -11,6 +11,7 @@ public:
 	void Initialize(ParticleManager* particleManager, const std::string& groupName);
 
 	void Update();
+	void Update(float step);
 	void Emit();
 	void ResetEmissionState();
 
@@ -23,6 +24,7 @@ public:
 	void SetActive(bool isActive){ isActive_ = isActive; }
 
 	void SetSpawnSize(const Vector3& spawnSize){ spawnSize_ = spawnSize; }
+	void SetSpawnRegion(const ParticleSpawnRegion& region) { spawnRegion_ = region; }
 	void SetBehavior(const ParticleManager::ParticleBehavior& behavior);
 	void SetLightning(const ParticleManager::LightningEmitterDesc& lightning);
 
@@ -44,4 +46,5 @@ private:
 	bool isActive_ = true;
 	bool hasAutoEmittedLoopParticle_ = false;
 	Vector3 spawnSize_ = { 8.0f, 0.0f, 0.0f };
+	ParticleSpawnRegion spawnRegion_;
 };

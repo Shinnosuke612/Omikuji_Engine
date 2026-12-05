@@ -1,0 +1,213 @@
+{
+  "behavior": {
+    "color": {
+      "endColorMax": [
+        1.0,
+        0.36,
+        0.06,
+        1.0
+      ],
+      "endColorMin": [
+        1.0,
+        0.36,
+        0.06,
+        1.0
+      ],
+      "mode": "OverLife",
+      "randomColorChangeIntervalMax": 0.3499999940395355,
+      "randomColorChangeIntervalMin": 0.15000000596046448,
+      "randomColorLerpSpeed": 6.0,
+      "randomColorMax": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "randomColorMin": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "startColorMax": [
+        1.0,
+        0.36,
+        0.06,
+        1.0
+      ],
+      "startColorMin": [
+        1.0,
+        0.36,
+        0.06,
+        1.0
+      ]
+    },
+    "life": {
+      "enableLifeFade": false,
+      "fadeOutStartRatio": 0.44999998807907104,
+      "isLooping": false,
+      "lifeTimeMax": 1.0,
+      "lifeTimeMin": 1.0,
+      "loopDuration": 1.0,
+      "loopPingPong": true
+    },
+    "motion": {
+      "linear": {
+        "accelerationRandomRange": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "baseAcceleration": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "baseVelocity": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "velocityRandomRange": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "mode": "Linear",
+      "sway": {
+        "amplitude": 0.0,
+        "frequency": 0.0
+      },
+      "vortex": {
+        "angularSpeedMax": 0.0,
+        "angularSpeedMin": 0.0,
+        "axis": "Z",
+        "center": [
+          0.0,
+          3.0,
+          0.0
+        ],
+        "inwardSpeedMax": 0.0,
+        "inwardSpeedMin": 0.0,
+        "verticalSpeedMax": 0.0,
+        "verticalSpeedMin": 0.0
+      }
+    },
+    "render": {
+      "alphaCutoff": 0.0,
+      "billboardMode": "None",
+      "cullMode": "None",
+      "cylinder": {
+        "bottomColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "bottomRadius": 1.0,
+        "divisions": 32,
+        "endAngle": 6.2831854820251465,
+        "height": 3.0,
+        "startAngle": 0.0,
+        "topColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "topRadius": 1.0,
+        "uvMode": "Horizontal"
+      },
+      "depthTest": true,
+      "depthWrite": false,
+      "flipU": false,
+      "flipV": false,
+      "primitiveType": "Ring",
+      "ring": {
+        "divisions": 64,
+        "endAngle": 6.2831854820251465,
+        "innerColor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "innerRadius": 0.86,
+        "outerColor": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "outerRadius": 1.0,
+        "startAngle": 0.0,
+        "uvMode": "Horizontal"
+      },
+      "uvScrollSpeed": [
+        0.0,
+        0.0
+      ]
+    },
+    "rotation": {
+      "enableRotationOverTime": false,
+      "initialRotationMax": [
+        1.5707963,
+        0.0,
+        0.0
+      ],
+      "initialRotationMin": [
+        1.5707963,
+        0.0,
+        0.0
+      ],
+      "rotationSpeed": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "scale": {
+      "enableScaleOverLife": true,
+      "endScaleMax": [
+        0.16,
+        0.16,
+        1.0
+      ],
+      "endScaleMin": [
+        0.16,
+        0.16,
+        1.0
+      ],
+      "startScaleMax": [
+        6.0,
+        6.0,
+        1.0
+      ],
+      "startScaleMin": [
+        6.0,
+        6.0,
+        1.0
+      ]
+    }
+  },
+  "blendMode": "Add",
+  "emitter": {
+    "count": 1,
+    "frequency": 1.0,
+    "isActive": false,
+    "spawnSize": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "translate": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "name": "PlayerParryWindow",
+  "textureFilePath": "resources/gradationLine.png",
+  "simulationType": "CPU"
+}

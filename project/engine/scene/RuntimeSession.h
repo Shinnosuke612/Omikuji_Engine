@@ -5,11 +5,13 @@
 #include "SceneExecutionContext.h"
 #include "SceneRuntimeDocumentState.h"
 
+class SceneCatalog;
 class RuntimeSession final : public SceneExecutionContext {
 public:
 	bool Initialize(
 		const std::string& sceneId,
-		const std::string& sceneFilePath
+		const std::string& sceneFilePath,
+		const SceneCatalog* catalog = nullptr
 	);
 	bool LoadRuntimeScene(
 		const std::string& sceneId,
@@ -23,12 +25,13 @@ public:
 	const std::string& GetActiveSceneFilePath() const override {
 		return runtime_->filePath;
 	}
-	const std::string& GetLastLoadError() const { return lastLoadError_; }
+	const std::string& GetLastLoadError() const override { return lastLoadError_; }
 	bool IsEditing() const override { return false; }
 	bool IsPlaying() const override { return true; }
 	bool IsPaused() const override { return false; }
 
 private:
+	const SceneCatalog* catalog_ = nullptr; // 実行中のプロジェクトの素材ルートを持つ。所有はBootstrapの呼出元。
 	std::unique_ptr<SceneRuntimeDocumentState> runtime_ = std::unique_ptr<SceneRuntimeDocumentState>(
 		new SceneRuntimeDocumentState{std::make_unique<SceneDocument>(), {}, {}});
 	std::string lastLoadError_;

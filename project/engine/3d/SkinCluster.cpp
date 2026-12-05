@@ -1,5 +1,6 @@
 // 役割: SkinClusterのGPU Buffer生成とJointPalette更新を実装する。
 #include "SkinCluster.h"
+#include "../utility/Logger.h"
 
 #include <algorithm>
 #include <cassert>
@@ -108,6 +109,9 @@ bool SkinCluster::InitializeInternal(DirectXCommon* dxCommon, SrvManager* srvMan
 	jointCount_ = static_cast<uint32_t>(skeleton.joints.size());
 	const uint32_t vertexCount = model.GetVertexCount();
 
+#if defined(DEVELOPMENT)
+	EnemySpawnTrace::Timer allocation(EnemySpawnTrace::Stage::GpuAllocate);
+#endif
 	paletteResource_ = buffer(
 		sizeof(PaletteWell) * jointCount_
 	);
@@ -142,19 +146,15 @@ bool SkinCluster::InitializeInternal(DirectXCommon* dxCommon, SrvManager* srvMan
 		return false;
 	}
 
+	VertexInfluence* mappedInfluences = nullptr;
 	influenceResource_ = buffer(
 		sizeof(VertexInfluence) * vertexCount
 	);
 	if (!influenceResource_ || FAILED(influenceResource_->Map(
 		0,
 		nullptr,
-		reinterpret_cast<void**>(&mappedInfluences_)
-	)) || !mappedInfluences_) return false;
-	std::memset(
-		mappedInfluences_,
-		0,
-		sizeof(VertexInfluence) * vertexCount
-	);
+		reinterpret_cast<void**>(&mappedInfluences)
+	)) || !mappedInfluences) return false;
 	influenceBufferView_.BufferLocation =
 		influenceResource_->GetGPUVirtualAddress();
 	influenceBufferView_.SizeInBytes = static_cast<UINT>(
@@ -210,7 +210,12 @@ bool SkinCluster::InitializeInternal(DirectXCommon* dxCommon, SrvManager* srvMan
 	)) || !mappedSkinningInformation_) return false;
 	mappedSkinningInformation_->numVertices = vertexCount;
 
-    BuildInfluences(skeleton, model, {mappedInfluences_, vertexCount}, inverseBindPoseMatrices_, true);
+#if defined(DEVELOPMENT)
+	allocation.Stop();
+#endif
+	sharedInfluences_ = model.GetSkinInfluences(skeleton);
+	// D3D12の参照と解放単位は従来どおり。個体バッファへ構築済みの重みを転送する。
+	std::memcpy(mappedInfluences, sharedInfluences_->vertices.data(), sizeof(VertexInfluence) * vertexCount);
 
 	Update(skeleton);
 	return true;
@@ -229,7 +234,7 @@ void SkinCluster::Update(const Skeleton& skeleton) {
 		jointIndex < updateCount;
 		++jointIndex) {
 		const Matrix4x4 skinningMatrix = Multiply(
-			inverseBindPoseMatrices_[jointIndex],
+			sharedInfluences_->inverseBind[jointIndex],
 			skeleton.joints[jointIndex].skeletonSpaceMatrix
 		);
 		mappedPalette_[jointIndex].skeletonSpaceMatrix =
@@ -290,12 +295,25 @@ void SkinCluster::AddInfluence(
 	influence.jointIndices[influenceIndex] = jointIndex;
 }
 
-void SkinCluster::BuildInfluences(const Skeleton& skeleton, const Model& model,
-    std::span<VertexInfluence> influences, std::vector<Matrix4x4>& inverseBind, bool checkBindPose) {
+std::shared_ptr<const SkinInfluenceData> Model::GetSkinInfluences(const Skeleton& bindSkeleton) const {
+	const std::lock_guard lock(skinInfluencesMutex_);
+	const SkinLayout layout{bindSkeleton.joints.size(), bindSkeleton.jointMap};
+	const auto found = skinInfluences_.find(layout);
+	if (found != skinInfluences_.end()) return found->second;
+
+	auto data = std::make_shared<SkinInfluenceData>();
+	SkinCluster::BuildInfluences(bindSkeleton, *this, *data);
+	return skinInfluences_.emplace(layout, std::move(data)).first->second;
+}
+
+void SkinCluster::BuildInfluences(const Skeleton& skeleton, const Model& model, SkinInfluenceData& data) {
+#if defined(DEVELOPMENT)
+	EnemySpawnTrace::Timer influencesTimer(EnemySpawnTrace::Stage::BuildInfluences);
+#endif
     const uint32_t vertexCount = model.GetVertexCount();
-    assert(influences.size() == vertexCount);
-    std::fill(influences.begin(), influences.end(), VertexInfluence{});
-    (void)checkBindPose;
+	auto& influences = data.vertices;
+	auto& inverseBind = data.inverseBind;
+	influences.assign(vertexCount, VertexInfluence{});
 	inverseBind.assign(
 		skeleton.joints.size(),
 		MakeIdentity4x4()
@@ -316,7 +334,7 @@ void SkinCluster::BuildInfluences(const Skeleton& skeleton, const Model& model,
 
 
 #if defined(_DEBUG) || defined(DEVELOPMENT)
-		if (checkBindPose) {
+		{
 			const Matrix4x4 bindCheck = Multiply(
 				inverseBind[jointIndex],
 				skeleton.joints[jointIndex].skeletonSpaceMatrix

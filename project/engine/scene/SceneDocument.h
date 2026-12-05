@@ -4,9 +4,11 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+#include <unordered_map>
 
 #include "SceneSettings.h"
 #include "SceneMovementBounds.h"
@@ -17,11 +19,18 @@
 #include "../math/Vector2.h"
 #include "../math/Vector4.h"
 
+class Model;
+
 // 一プレイ内の強化候補の保存定義。取得回数/適用倍率/抽選結果は含めない。
 struct SceneRunUpgradeDefinition {
+	static constexpr const char* kWeaponFlightAttackEffect = "WeaponFlightAttack";
+	static constexpr float kDefaultWeaponFlightAttackScale = 1.5f;
+	static constexpr float kMaxWeaponFlightAttackScale = 2.0f;
+
 	std::string id, name, description;
 	std::string effect = "Heal";
-	float value = 0.0f; // 未設定の編集候補。効果量を制作データへ自動投入しない。
+	// WeaponFlightAttackだけは飛来中の最大拡大倍率（1超〜2.0）。未設定の編集候補は0。
+	float value = 0.0f;
 	// 定義単体の保存契約を検証。空文字は正常、非空は診断識別子。Scene/重複IDはcallerが検証する。
 	const char* ValidationIssue() const;
 };
@@ -70,6 +79,7 @@ struct SceneEnemyChargeSettings {
 	float recoverySeconds = 0.5f, returnSeconds = 0.25f, cooldownSeconds = 1.0f, firstWaitSeconds = 0.5f;
 	float aimVariation = 0.1f, lockedVariation = 0.05f, cooldownVariation = 0.3f, firstWaitVariation = 0.3f;
 	uint64_t poseEntityId = 0;
+	std::string bodyAnimation; // 任意。姿勢対象のAnimator上で名前を解決する。
 	float backAngle = 15.0f, forwardAngle = 25.0f, leanSeconds = 0.1f;
 	Vector3 axis{1.0f, 0.0f, 0.0f}, pivot{}, aimOffset{}, chargeOffset{};
 	bool IsValid(bool variation) const;
@@ -298,6 +308,8 @@ struct SceneAttackHitGeometryKey {
 	Vector3 offset{}, halfSize{1, 1, 1};
 	float radius = 1;
 	std::string interpolation = "Linear";
+	// Boxの軸だけを回すローカル回転。旧キーとSphereはidentity。
+	Quaternion rotation{0, 0, 0, 1};
 };
 struct SceneAttackHitGeometryTrack {
 	std::string shape;
@@ -349,10 +361,54 @@ struct SceneAttackEffectEvent {
 	float groundCrackSurfaceOffset = 0.03f;
 };
 
+// AttackSet全体に適用する槍三段の設定。時刻・速度は戦闘時間、距離はワールド単位。
+struct SceneSpearComboSettings {
+	bool enabled = false;
+	float throwReleaseSeconds = 0.0f;
+	float throwDistance = 0.0f;
+	float throwSpeed = 0.0f;
+	float suctionRadius = 0.0f;
+	float suctionMaxHeightDifference = 0.0f;
+	float suctionSpeed = 0.0f;
+	float riseHeight = 0.0f;
+	float riseSpeed = 0.0f;
+	float fallSpeed = 0.0f;
+	float floorProbeDistance = 0.0f;
+	bool operator==(const SceneSpearComboSettings&) const = default;
+	// 無効時に調整途中のゼロを保存できる。有効時は移動・探索に正の値を要する。
+	bool IsValid() const;
+};
+
+// 空中派生の時刻は切り上げ開始からの戦闘秒。着弾は終段の既存判定窓を参照する。
+struct SceneSwordBackflipSettings {
+	bool enabled = false;
+	std::string anchorAttackName;
+	std::string launchAttackName;
+	std::string diveStateName;
+	std::string diveAttackName;
+	float launchTime = 0.0f;
+	float launchUpwardSpeed = 0.0f;
+	float inputStartTime = 0.0f;
+	float inputEndTime = 0.0f;
+	float diveSpeed = 0.0f;
+	uint32_t impactWindowIndex = 0; // diveAttackName の hitWindows 内。0基準。
+	bool operator==(const SceneSwordBackflipSettings&) const = default;
+};
+
+// 主画面の表示専用。timeは攻撃開始からの戦闘秒、strengthは画面短辺比、durationは実秒。
+struct SceneAttackCameraShakeSettings {
+	float time = 0.0f;
+	float strength = 0.0f;
+	float duration = 0.0f;
+	bool operator==(const SceneAttackCameraShakeSettings&) const = default;
+	bool IsValid(float attackDuration) const;
+};
+
 // AttackDefinitionはStateMachineから再生する攻撃時系列の共有データ。
 struct SceneAttackDefinition {
 	std::string name = "Attack";
 	std::string animation;
+	std::string bodyAnimation; // 攻撃所有者のAnimator上の名前。空なら通常の骨姿勢を使う。
 	uint64_t animationTargetEntityId = 0;
 	std::string animationTargetEntityName;
 	uint64_t hitBoxEntityId = 0;
@@ -368,11 +424,22 @@ struct SceneAttackDefinition {
 	uint64_t facingTargetEntityId = 0;
 	std::string facingTargetEntityName;
 	float facingRotateAngle = 0.0f;
+	bool softLockEnabled = false;
+	float softLockDistance = 0.0f;
+	float softLockMaxAngleDegrees = 0.0f;
+	static bool IsValidSoftLock(float distance, float maxAngleDegrees);
 	bool loopEnabled = false;
 	int loopMaxCount = 0;
 	float loopSafetyTimeout = 0.0f;
+	// 槍の回転・着地のダメージ判定で、キーが評価した半径を各軸に拡縮する固定比率。
+	Vector3 sphereAxisScale{1.0f, 1.0f, 1.0f};
 	std::vector<SceneAttackHitWindow> hitWindows;
 	std::vector<SceneAttackEffectEvent> effectEvents;
+	// 攻撃開始からの秒で鳴らす振り音と、実際に命中した時の音。空パスは無音。
+	std::string swingAudioClipPath;
+	float swingAudioTime = 0.0f;
+	std::string hitAudioClipPath;
+	std::optional<SceneAttackCameraShakeSettings> cameraShake;
 };
 
 struct SceneAnimationTrack {
@@ -410,10 +477,20 @@ struct SceneStateParameter {
 	std::string entityName;
 };
 
+// 条件は発動元Stateが所有し、派生先は同じStateMachineのState名で保存する。
+struct SceneComboBranch {
+	std::string input;
+	std::string direction = "Any";
+	std::string nextState;
+	std::string triggerMode = "Press";
+	float holdSeconds = 0.0f;
+};
+
 struct SceneStateDefinition {
 	std::string name = "State";
 	std::string actionId = "Builtin.Idle";
 	std::vector<SceneStateParameter> parameters;
+	std::vector<SceneComboBranch> comboBranches;
 };
 
 struct Text2DPlacement {
@@ -453,6 +530,125 @@ struct SceneGameFlowPhase {
 	std::vector<SceneUpgradePoolEntry> upgradePool;
 };
 
+struct SceneParticleRule {
+	std::string particleTrigger = "OnPlayStart";
+	std::string particleEffectPath;
+	Vector3 particleSpawnOffset{};
+	// 発生済みの粒に発生元のワールド平行移動を加える。死亡時は固定位置を使う。
+	bool particleFollowSourceTranslation = false;
+	// OnAttackTimeは同じEntityのAttackSetを参照する。発生元IDが0かつ名前が空なら、このEntityを使う。
+	std::string particleAttackName;
+	float particleAttackTime = 0.0f;
+	// 装備武器の攻撃区間の終了秒（排他的）と、武器ルートの剛体モデル上の2点。
+	float particleAttackEndTime = 0.0f;
+	// WhileEquippedAttackEmit用。WeaponModelはモデルローカル、SpearVortexFloorは実床を基準にする。
+	std::string particleAttackAnchor = "WeaponModel";
+	Vector3 particleTrailBaseLocal{};
+	Vector3 particleTrailTipLocal{};
+	bool HasValidAttackInterval(float attackDuration) const;
+	bool HasValidTrailInterval(float attackDuration) const { return HasValidAttackInterval(attackDuration); }
+	bool HasValidTrailPoints() const;
+	bool AcceptsRaymarchVolume() const;
+	uint64_t particleSpawnEntityId = 0;
+	std::string particleSpawnEntityName;
+	// 未指定の既存行では素材の速さを吹き飛び方向へ向ける。指定時は実速度×倍率を素材の初速に加える。
+	std::optional<float> particleKnockbackVelocityMultiplier;
+	// Onceは初回だけ。Timedは開始時を含み、指定秒未満を素材の間隔で発生する。
+	std::string particleEmissionMode = "Once";
+	float particleDurationSeconds = 0.0f;
+	// OnMoveの起動方式。クールタイムは発生の再起動だけに使う。
+	std::string particleMovementSource = "All";
+	std::string particleMovementMode = "OnStart";
+	float particleMovementCooldownSeconds = 0.1f;
+	// 単発の移動行で素材の初速を進行方向の後方と左右いずれかへ向ける。
+	std::string particleMoveVelocityMode = "Material";
+};
+
+struct ScenePlayerGuardSettings {
+	bool enabled = false;
+	float parryWindowSeconds = 0.16f, parryRearmSeconds = 2.0f, damageReduction = 0.65f;
+	float parryRadius = 12.0f, parryHorizontalSpeed = 18.0f, parryHitStopSeconds = 0.18f;
+	float parryUpwardSpeed = 0.0f;
+	bool operator==(const ScenePlayerGuardSettings&) const = default;
+	bool IsValid() const;
+};
+
+// Animatorに登録済みの一意なクリップ名と、等速再生時のワールド単位／秒。
+struct SceneAnimatorLocomotionClip {
+	std::string clip;
+	float referenceSpeed = 1.0f;
+	bool operator==(const SceneAnimatorLocomotionClip&) const = default;
+	// 1倍再生の基準速度は正の有限値に限る。
+	bool HasValidReferenceSpeed() const;
+};
+
+// Animatorの保存値。通常移動中の再生時刻や姿勢はRuntimeが所有する。
+struct SceneAnimatorLocomotionSettings {
+	bool enabled = false;
+	uint64_t motionOwnerEntityId = 0; // 0は自身。非0はPrefab内の祖先のEntity ID。
+	std::string idleClip;
+	SceneAnimatorLocomotionClip walk, run, back, strafeLeft, strafeRight;
+	bool operator==(const SceneAnimatorLocomotionSettings&) const = default;
+};
+
+// 読み込み済みモデルと既存登録から、名前で一意に選べるクリップを返す。GPU資源は操作しない。
+std::vector<std::string> CollectAnimatorLocomotionClipNames(
+	const Model& model, const std::string& modelPath, const std::vector<std::string>& externalPaths);
+// 名前一覧を渡さない場合は、依存素材を読まず設定値だけ検証する。空文字列は正常。
+const char* AnimatorLocomotionClipIssue(const SceneAnimatorLocomotionSettings& settings,
+	const std::vector<std::string>* clipNames = nullptr);
+
+// 武器破壊確定後の持ち替えスロー。命中時のPickupWeapon.breakHitと独立。
+struct SceneWeaponBreakSwapSlowSettings {
+	float seconds = 0.0f; // 実秒。0は無効。
+	float scale = 1.0f;   // 戦闘deltaへ適用する倍率。
+	float pickupDistanceMultiplier = 1.0f; // スロー中だけ通常の拾得距離へ適用する倍率。
+	float fadeInSeconds = 0.0f; // secondsに含む実秒。0なら目標倍率を即時適用。
+	bool operator==(const SceneWeaponBreakSwapSlowSettings&) const = default;
+	bool IsValid() const;
+};
+
+enum class SceneWeaponSwapEffectGroup : uint8_t {
+	Bloom, Grayscale, Vignette, BoxBlur, GaussianBlur, DepthOfField, MotionBlur,
+	RadialBlur, Noise, Dissolve, Outline, Underwater, WaterRefraction, Pixelation, ChromaticAberration, Count
+};
+
+struct SceneWeaponSwapAfterimageSettings {
+	bool enabled = false;
+	float intervalSeconds = 0.06f; // 非Pause実時間での採取間隔。
+	float lifetimeSeconds = 0.18f; // 非Pause実時間での表示時間。
+	float opacity = 0.28f;
+	bool IsValid() const;
+	bool operator==(const SceneWeaponSwapAfterimageSettings&) const = default;
+};
+
+// 持替スロー中の主画面だけを上書きする。選択されていない群は毎回の通常値を使う。
+struct SceneWeaponSwapPostEffectSettings {
+	ScenePostProcessSettings values;
+	std::array<bool, static_cast<size_t>(SceneWeaponSwapEffectGroup::Count)> overrideGroups{};
+	float grayscaleMix = 1.0f;
+	SceneWeaponSwapAfterimageSettings afterimage;
+
+	bool Overrides(SceneWeaponSwapEffectGroup group) const;
+	void SetOverride(SceneWeaponSwapEffectGroup group, bool enabled);
+	// 選択した群の値をコピーする。mixは通常Profileにないため、描画側が選択中だけ個別に読む。
+	void ApplyTo(ScenePostProcessSettings& destination) const;
+	bool IsValid() const;
+};
+
+// PickupWeaponの保存値。発動条件と実行中の時間はRuntimeが所有する。
+struct SceneWeaponBreakHitSettings {
+	bool enabled = false;
+	float damageMultiplier = 1.5f;
+	float hitStopAddSeconds = 0.06f;
+	float slowScale = 0.45f;
+	float slowSeconds = 0.22f;
+	std::string particleEffectPath;
+	bool operator==(const SceneWeaponBreakHitSettings&) const = default;
+	// 保存数値の値域を検査する。任意の素材パスはCPU素材の読取側が検査する。
+	bool IsValid() const;
+};
+
 struct SceneComponent {
 	SceneComponent() = default;
 	SceneComponent(const char* componentType) : type(componentType ? componentType : "") {}
@@ -464,6 +660,8 @@ struct SceneComponent {
 	std::string type;
 	bool enabled = true;
 	std::string modelPath;
+	// MeshRendererに任意で割り当てるProject内の派生破片素材。
+	std::string fractureAssetPath;
 	std::string meshCullMode = "Back";
 	bool meshEnvironmentReflectionOverride = false;
 	float meshEnvironmentReflectionIntensity = 0.3f;
@@ -545,6 +743,23 @@ struct SceneComponent {
 	uint64_t gameFlowResultTimeTextEntityId = 0;
 	std::string gameFlowResultMotionClipId;
 	std::vector<SceneGameFlowPhase> gameFlowPhases;
+	// 討伐方式でもPhase設定を保存に残し、実行時は選択した方式だけを評価する。
+	std::string gameFlowProgressionMode = "Phases";
+	int gameFlowKillsPerUpgrade = 10;
+	int gameFlowClearKillCount = 0; // KillMilestonesのみ。0は未設定で、無制限を表さない。
+	// 分散出現の距離はPlayerから出現点へのXZ距離。既存データは開幕準備を使う。
+	std::string gameFlowMilestoneSpawnPolicy = "OpeningPreparation";
+	float gameFlowMilestoneSpawnMinDistance = 18.0f;
+	float gameFlowMilestoneSpawnMaxDistance = 58.0f;
+	int gameFlowMilestoneConcurrentEnemyLimit = 12;
+	std::vector<SceneUpgradePoolEntry> gameFlowMilestoneUpgradePool;
+	std::string gameFlowMilestoneUpgradeMode = "Immediate";
+	std::string gameFlowMilestoneUpgradePrefabPath;
+	// MilestoneUpgradePickupのPrefabルート設定。半径は床基準のワールド単位。
+	float milestonePickupRadius = 2.5f;
+	std::string milestonePickupSpawnSoundPath;
+	std::string milestonePickupCollectSoundPath;
+	std::vector<uint64_t> gameFlowOpeningSpawnerEntityIds;
 	uint64_t gameFlowUpgradeSelectionPanelEntityId = 0;
 	bool cameraIsMain = false;
 	float cameraFovY = 0.45f;
@@ -592,6 +807,9 @@ struct SceneComponent {
 	float thirdPersonMaxPitch = 1.35f;
 	float thirdPersonOcclusionMargin = 0.45f;
 	uint32_t thirdPersonOcclusionMask = 0xffffffffu;
+	// 主画面の建物ディザー被覆率の下限。保存は0〜1、Inspectorは百分率。
+	float thirdPersonBuildingFadeMinimumCoverage = 0.50f;
+	float thirdPersonCombatFocusWeight = 0.0f;
 	float thirdPersonOcclusionPullInSmoothTime = 0.04f;
 	float thirdPersonOcclusionRecoverySmoothTime = 0.18f;
 	float thirdPersonPositionSmoothTime = 0.12f;
@@ -606,8 +824,11 @@ struct SceneComponent {
 	bool animatorLoop = true;
 	float animatorSpeed = 1.0f;
 	int animatorDefaultClip = 0;
+	// 内蔵クリップの後に配置するボーン素材。登録順が再生番号の一部になる。
+	std::vector<std::string> animatorBoneClipPaths;
 	float animatorTransitionDuration = 0.2f;
 	std::string animatorBlendCurve = "SmoothStep";
+	SceneAnimatorLocomotionSettings animatorLocomotion{};
 	std::string audioClipPath;
 	std::string audioSpatialMode = "TwoD";
 	float audioMinimumDistance = 1.4f;
@@ -618,6 +839,8 @@ struct SceneComponent {
 	float audioPitch = 1.0f;
 	bool audioLoop = false;
 	bool audioPlayOnStart = false;
+	bool audioPlayOnEnable = false;
+	float audioDopplerScale = 0.0f;
 	bool audioStopOnDisable = true;
 	bool audioDecompressOnLoad = true;
 	bool audioStreamFromDisk = false;
@@ -638,6 +861,8 @@ struct SceneComponent {
 	bool physicsFreezePositionZ = false;
 	Vector3 colliderOffset = { 0.0f, 0.0f, 0.0f };
 	Vector3 colliderSizeMultiplier = { 1.0f, 1.0f, 1.0f };
+	// 判定区間が使用中のBox回転。実行・編集コピー専用で、固定ColliderのJSONには含めない。
+	Quaternion hitGeometryBoxRotation{0, 0, 0, 1};
 	Vector4 colliderDebugColor = { 0.2f, 0.95f, 0.7f, 1.0f };
 	std::string colliderShape = "Box";
 	float colliderSphereRadius = 0.5f;
@@ -649,11 +874,29 @@ struct SceneComponent {
 	uint32_t colliderLayer = 0xffffffffu;
 	uint32_t colliderMask = 0xffffffffu;
 	SceneMovementBoundsSettings movementBounds;
+	// 武器の制作値のみ。装備実体・候補・現在耐久はRuntimeが所有する。
+	std::string pickupWeaponDisplayName, pickupWeaponIconTexturePath;
+	int32_t pickupWeaponMaxDurability = 3;
+	SceneWeaponBreakHitSettings pickupWeaponBreakHit{};
+	Vector3 pickupWeaponMountTranslation{}, pickupWeaponMountRotation{}; // 装備先ローカル、回転はEulerラジアン。
+	Vector3 pickupWeaponMountScale{1.0f, 1.0f, 1.0f};
+	uint64_t weaponPickupInitialWeaponEntityId = 0, weaponPickupMountEntityId = 0;
+	float weaponPickupDistance = 4.0f, weaponPickupViewHalfAngleDegrees = 35.0f;
+	float weaponPickupMaxHeightDifference = 0.75f, weaponPickupPullSeconds = 0.12f;
+	SceneWeaponBreakSwapSlowSettings weaponPickupBreakSwapSlow{};
+	SceneWeaponSwapPostEffectSettings weaponSwapPostEffect{};
+	uint64_t weaponHudWeaponIconEntityId = 0, weaponHudDurabilityMeterEntityId = 0;
+	uint64_t weaponHudLastHitTextEntityId = 0, weaponHudPickupPromptEntityId = 0, weaponHudCandidateMarkerEntityId = 0;
+	// 選択中の地上武器に使うProject相対のParticle素材。空は未指定。
+	std::string weaponHudSelectionEffectPath;
+
 	float playerMoveSpeed = 10.8f;
+	ScenePlayerGuardSettings playerGuard{};
 	float playerJumpVelocity = 37.2f;
 	float playerTurnResponsiveness = 0.018f;
 	float playerDashMultiplier = 1.65f;
 	bool playerCameraRelativeMove = true;
+	std::string playerBodyFacingMode = "CameraDirection";
 	bool playerAllowJump = true;
 	std::string agentBehaviorName = "Fish";
 	// Free3Dは既存の遊泳群制御、GroundXZはEnemyBehaviorの速度へ離隔だけを加える。
@@ -777,6 +1020,10 @@ struct SceneComponent {
 	std::string statTextPrefix = "HP ";
 	std::string statTextSuffix;
 	int statTextDecimalPlaces = 0;
+	// ParticleはProject相対の素材パスとEntityのローカル座標での発生位置を保存する。
+	// 保存と発火の順序を共有する。明示的な空配列は発生なし。
+	std::vector<SceneParticleRule> particleRules;
+
 	// Healthは参照と受付設定だけを保存し、HP実値/無敵時計は保存しない。ID 0・名前空欄は自分。
 	uint64_t healthStatsEntityId = 0;
 	std::string healthStatsEntityName;
@@ -787,6 +1034,7 @@ struct SceneComponent {
 	std::vector<SceneRunUpgradeDefinition> runUpgradeEntries;
 	// 三択の制作参照だけを保存。抽選結果・選択・取得済み倍率はRuntime所有。
 	uint64_t upgradePlayerEntityId = 0, upgradeConfirmItemEntityId = 0;
+	uint64_t upgradeDetailsItemEntityId = 0;
 	std::array<SceneUpgradeSlot, 3> upgradeSlots{};
 	// DeathReplayは同EntityのDeathResponseだけを使い、実行状態を保存しない。
 	bool deathReplayEnabled = false; // trueで記録+3視点再生。欠落した旧Sceneはスローのみ。
@@ -800,6 +1048,8 @@ struct SceneComponent {
 	std::string deathResponseFlagId;
 	std::string deathResponseScope = "Target";
 	std::vector<SceneAttackDefinition> attackDefinitions;
+	SceneSpearComboSettings attackSetSpearCombo{};
+	SceneSwordBackflipSettings attackSetSwordBackflip{};
 	std::vector<SceneEventBinding> eventBindings;
 	// Menuは設定だけを保存し、開閉・選択・Pause理由はRuntime側が所有する。
 	bool menuInitiallyOpen = false;
@@ -833,6 +1083,15 @@ struct SceneComponent {
 	uint64_t menuSelectionMarkerEntityId = 0;
 	bool menuSelectedTextColorEnabled = false;
 	Vector4 menuSelectedTextColor = { 1.0f, 1.0f, 1.0f, 1.0f };
+	// GameCameraOptionsは同じ設定パネル内の6操作と状態表示を参照する。利用者設定値は所有しない。
+	uint64_t cameraOptionsSensitivityItemId = 0;
+	uint64_t cameraOptionsInvertPitchItemId = 0;
+	uint64_t cameraOptionsInvertYawItemId = 0;
+	uint64_t cameraOptionsDefaultsItemId = 0;
+	uint64_t cameraOptionsApplyItemId = 0;
+	uint64_t cameraOptionsBackItemId = 0;
+	uint64_t cameraOptionsStatusTextId = 0;
+	uint64_t cameraOptionsHpDisplayItemId = 0;
 	uint64_t gamePausePanelEntityId = 0;
 	bool gamePauseBgm = false;
 	std::vector<ScenePrefabAnimationClip> prefabAnimationClips;
@@ -888,6 +1147,8 @@ struct SceneComponent {
 	std::string enemyTargetEntityName = "Player";
 	std::string enemySpawnerPrefabPath;
 	int enemySpawnerInitialCount = 0;
+	// KillMilestonesに登録した地点の割当。初期出現分を含む正の値を使う。
+	int enemySpawnerMilestoneTotalCount = 0;
 	int enemySpawnerMaxAlive = 10;
 	float enemySpawnerInterval = 1.0f;
 	float enemySpawnerRadius = 3.0f;
@@ -1041,6 +1302,14 @@ public:
 	bool LoadReadCandidate(const SceneDocumentRead& candidate);
 	bool Save(const std::string& filePath);
 
+	const std::optional<SceneVisualReference>& GetVisualReference() const { return visualReference_; }
+	// Scene制作値の変更時に派生した背景と面フレームを破棄し、Undo・保存に通知する。
+	void SetVisualReference(std::optional<SceneVisualReference> reference);
+	const std::shared_ptr<const SceneDocument>& GetResolvedVisualBackground() const { return resolvedVisualBackground_; }
+	const QuaternionTransform& GetVisualSurfaceFrame() const { return visualSurfaceFrame_; }
+	// 準備済み描画ビューだけを更新する。制作設定やDirtyを変更しない。
+	void SetResolvedVisualBackground(std::shared_ptr<const SceneDocument> background, const QuaternionTransform& surfaceFrame);
+
 	SceneEntity& CreateEntity(const std::string& name, uint64_t parentId = 0);
 	bool RemoveEntity(uint64_t id);
 	uint64_t DuplicateEntity(uint64_t id);
@@ -1078,6 +1347,18 @@ public:
 		uint64_t instanceRootId, const ScenePrefabValueRefresh::Plan& reviewedPlan,
 		const std::vector<ScenePrefabValueRefresh::Choice>& choices, SceneDocument& output,
 		bool& changed, ScenePrefabValueRefresh::Issue& issue) const;
+	// Editor専用。編集前後の武器枝の値差分を、同じ資産の別個体または原本へ反映する。
+	// 対象は値だけ。失敗時はこの文書を維持し、保存・Dirty・Undoは呼出元が所有する。
+	bool HasWeaponAttackEdits(const SceneDocument& before, uint64_t root, const std::string& assetId) const;
+	struct WeaponEditConflict {
+		std::string item, original, latest, edited, key;
+		bool canApply = true;
+	};
+	// targetBeforeは反映先固有の編集開始値。previewUseEditは確認済み競合の表示同期に使う使い捨て候補専用。
+	bool ReflectWeaponAttackEdits(const SceneDocument& before, const SceneDocument& after, uint64_t editedRoot,
+		uint64_t targetRoot, const std::string& assetId, const SceneDocument& targetBefore, uint64_t targetBeforeRoot,
+		const std::string& destination, const std::unordered_map<std::string, bool>& choices,
+		WeaponEditConflict& conflict, bool& changed, std::string& failure, bool previewUseEdit = false);
 	bool UnpackPrefabInstance(uint64_t rootId);
 	uint64_t FindPrefabInstanceRoot(uint64_t entityId) const;
 	std::vector<uint64_t> CollectPrefabInstanceRoots(uint64_t entityId) const;
@@ -1100,6 +1381,8 @@ public:
 	bool AddComponent(uint64_t id, const std::string& type);
 	bool RemoveComponent(uint64_t id, const std::string& type);
 	bool IsDescendantOf(uint64_t id, uint64_t potentialAncestorId) const;
+	// 0は自分。祖先を選ぶ場合は同じPrefab内の有効な移動元だけを返す。
+	const SceneEntity* FindAnimatorMotionOwner(const SceneEntity& visual, uint64_t ownerId, bool editingPrefab) const;
 	SceneTeamSettings& CreateTeam(const std::string& name);
 	bool RenameTeam(const std::string& oldName, const std::string& newName);
 	bool RemoveTeam(const std::string& name);
@@ -1194,12 +1477,25 @@ private:
 	SceneLightingSettings lightingSettings_{};
 	ScenePostProcessSettings postProcessSettings_{};
 	SceneDebugSettings debugSettings_{};
+	std::optional<SceneVisualReference> visualReference_;
+	std::shared_ptr<const SceneDocument> resolvedVisualBackground_;
+	QuaternionTransform visualSurfaceFrame_{};
 	uint64_t nextId_ = 1;
 	bool dirty_ = false;
 	uint64_t revision_ = 0;
 	std::string lastLoadError_;
 	std::string lastSaveError_;
 };
+
+namespace SceneComboBranches {
+	// 不明な入力・解決不能な派生先では空文字。Editor、Validator、Runtime共通。
+	std::string CanonicalInput(const std::string& input);
+	std::string ResolveAttackName(const SceneDocument& document, const SceneEntity& player,
+		const SceneStateDefinition& source, const std::string& nextState);
+	// 候補データでも検証できるよう重複検査はsource内の行を用いる。正常時は空文字。
+	std::string RowIssue(const SceneDocument& document, const SceneEntity& player,
+		const SceneStateDefinition& source, size_t row);
+}
 
 // 保存設定だけの構成検査。未設定も理由コードで返し、呼出側が警告/拒否を選ぶ。
 const char* ValidateEnemyChargeConfiguration(const SceneDocument& document, const SceneEntity& owner, const SceneComponent& behavior);

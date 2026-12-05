@@ -7,18 +7,23 @@
 
 #include "../../SceneRuntimeObjectBinding.h"
 #include "../../../../engine/3d/CameraPathRuntime.h"
+#include "../../../../engine/3d/Camera.h"
 #include "../../../camera/ThirdPersonCameraController.h"
 #include "../events/SceneEventSystem.h"
 
 class Camera;
 class Player;
 class SceneDocument;
+class GameCameraPreferences;
 struct SceneComponent;
 struct SceneEntity;
 
 // Camera・Player・Objectは所有しない。Player/Physics更新の前後で追従処理を分ける。
 class SceneCameraSystem {
 public:
+	// Gameが所有。Player追従の入力値だけへ確定設定を重ねる。
+	void SetGameCameraPreferences(const GameCameraPreferences* preferences) { gameCameraPreferences_ = preferences; }
+	void SetGuardInputOwner(uint64_t owner) { guardInputOwner_ = owner; }
 	void Reset();
 	// Runtimeの死亡継続開始/世代破棄と対で呼ぶ。IDのみ固定しScene/Cameraを所有しない。
 	// 未開始追従は開始せず、対象欠落時は最後の画を保持する。
@@ -80,8 +85,17 @@ public:
 			playerCameraController_.IsFirstPersonMode();
 	}
 	bool IsPathPlaying() const { return cameraPathRuntime_.IsPlaying(); }
-	// 通常のプレイヤー追従時だけ、描画が遮蔽物判定に使う注視点を返す。
-	bool TryGetPlayerFollowFocus(const SceneDocument& document, Vector3& focus) const;
+	// 分散出現の視錐台サンプルを、同じ主カメラ源の連続更新に限定する。
+	const SceneEntity* ActiveCameraEntity(const SceneDocument& document) const { return ResolveActiveCameraEntity(document); }
+	uint64_t ActiveCameraPathEntityId() const { return activeCameraPathEntityId_; }
+	// 通常のプレイヤー追従時だけ、描画用注視点と同じ有効カメラの被覆率下限（0〜1）を返す。
+	bool TryGetPlayerFollowFocus(const SceneDocument& document, Vector3& focus, float& minimumBuildingCoverage,
+		const Camera* presentationCamera = nullptr) const;
+	// 後段一回だけ、実行側が確定した敵中心を使用。targetId=0で入力側の注視点へ戻す。
+	void UpdateCombatFocusPresentation(const SceneDocument&, const Camera& inputCamera,
+		const std::vector<SceneRuntimeObjectBinding>& bindings, uint64_t targetId, const Vector3& targetFocus, float deltaTime);
+	void ClearCombatFocusPresentation();
+	Camera* GetCombatFocusPresentationCamera() { return combatFocusActive_ ? &combatFocusCamera_ : nullptr; }
 	// カメラの押し戻しと描画除外で同じ建物の範囲を使う。
 	static bool IsAlleyCameraOccluder(const std::string& modelPath);
 	bool HasCurrentPathTransform() const {
@@ -99,6 +113,8 @@ public:
 	);
 
 private:
+	const GameCameraPreferences* gameCameraPreferences_ = nullptr;
+	uint64_t guardInputOwner_ = 0;
 	enum class DeathCameraMode { Hold, Fixed, Follow, Path };
 	bool ValidateDeathCamera(const SceneDocument& document);
 	void ApplyActiveCamera(
@@ -158,6 +174,10 @@ private:
 	uint64_t deathTargetEntityId_ = 0;
 	uint64_t deathPathEntityId_ = 0;
 	ThirdPersonCameraController playerCameraController_;
+	Camera combatFocusCamera_;
+	Vector3 combatFocusOffset_{}, combatFocusPoint_{};
+	uint64_t combatFocusGeneration_ = 0, combatFocusCameraEntityId_ = 0;
+	bool combatFocusActive_ = false;
 	CameraPathRuntime cameraPathRuntime_;
 	bool playerCameraInitialized_ = false;
 	bool debugCameraInitialized_ = false;

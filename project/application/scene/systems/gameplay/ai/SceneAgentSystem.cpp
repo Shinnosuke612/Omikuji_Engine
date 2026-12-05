@@ -600,7 +600,8 @@ void SceneAgentSystem::Update(
 	const std::vector<SceneRuntimeObjectBinding>& bindings,
 	float deltaTime,
 	const std::vector<SceneEnemyPositioningRequest>& positioningRequests,
-	const SceneMovementProbeSnapshot* snapshot
+	const SceneMovementProbeSnapshot* snapshot,
+	SceneParticleMovementObservation* movement
 ) {
 	struct AgentUpdateEntry {
 		SceneEntity* entity = nullptr;
@@ -632,6 +633,7 @@ void SceneAgentSystem::Update(
 	for (const auto& result : positioningResults_) for (const auto& binding : bindings) {
 		if (binding.entityId == result.entityId && binding.body) {
 			binding.body->velocity.x = result.velocity.x; binding.body->velocity.z = result.velocity.z;
+			if (movement) movement->voluntaryVelocity[binding.body] = result.velocity;
 			break;
 		}
 	}
@@ -1400,6 +1402,10 @@ void SceneAgentSystem::Update(
 			if (TryResolveAgentBounds(document, behavior, position, bounds) && bounds.valid) {
 				position = ClampToBounds(position, bounds);
 			}
+			if (movement) {
+				auto& delta = movement->voluntaryLocalDelta[agent.entity->id];
+				delta = Math::Add(delta, Math::Subtract(position, transform.translate));
+			}
 			transform.translate = position;
 			runtime.rotation = BuildAgentVelocityRotation(
 				behavior,
@@ -1687,6 +1693,10 @@ void SceneAgentSystem::Update(
 		position = Math::Add(position, Math::Multiply(runtime.velocity, dt));
 		if (bounds.valid) {
 			position = ClampToBounds(position, bounds);
+		}
+		if (movement) {
+			auto& delta = movement->voluntaryLocalDelta[agent.entity->id];
+			delta = Math::Add(delta, Math::Subtract(position, transform.translate));
 		}
 		transform.translate = position;
 

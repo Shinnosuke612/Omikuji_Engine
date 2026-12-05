@@ -22,8 +22,15 @@ SceneInstance::~SceneInstance() {
 	Finalize();
 }
 
+void SceneInstance::FailOpeningFrame(std::string diagnostic) {
+	openingFramePending_ = true;
+	if (openingError_.empty()) {
+		openingError_ = diagnostic.empty() ? "Title presentation resources could not be prepared." : std::move(diagnostic);
+	}
+}
+
 void SceneInstance::Initialize(SceneManager* sceneManager) {
-	if (!scene_ || initialized_ || preparing_) {
+	if (!scene_ || initialized_ || preparing_ || progressiveEdit_) {
 		return;
 	}
 
@@ -34,7 +41,7 @@ void SceneInstance::Initialize(SceneManager* sceneManager) {
 }
 
 bool SceneInstance::BeginPreparedRuntime(SceneManager* sceneManager) {
-	if (!scene_ || !document_ || initialized_ || preparing_) {
+	if (!scene_ || !document_ || initialized_ || preparing_ || progressiveEdit_) {
 		return false;
 	}
 	scene_->SetSceneManager(sceneManager);
@@ -45,6 +52,21 @@ bool SceneInstance::BeginPreparedRuntime(SceneManager* sceneManager) {
 		if (scene_->BeginPreparedRuntime()) {
 			return true;
 		}
+	} catch (...) {
+		Finalize();
+		throw;
+	}
+	Finalize();
+	return false;
+}
+
+bool SceneInstance::BeginProgressiveEdit(SceneManager* sceneManager) {
+	if (!scene_ || !document_ || initialized_ || preparing_ || progressiveEdit_) return false;
+	scene_->SetSceneManager(sceneManager);
+	scene_->SetSceneInstance(this);
+	progressiveEdit_ = true;
+	try {
+		if (scene_->BeginProgressiveEdit()) return true;
 	} catch (...) {
 		Finalize();
 		throw;
@@ -68,6 +90,11 @@ RuntimePrepareStep SceneInstance::StepPreparedRuntime(
 }
 
 void SceneInstance::Finalize() {
+	if (progressiveEdit_) {
+		progressiveEdit_ = false;
+		scene_->FinalizeProgressiveEdit();
+		return;
+	}
 	if (preparing_) {
 		preparing_ = false;
 		scene_->CancelPreparedRuntime();

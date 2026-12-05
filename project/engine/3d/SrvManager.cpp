@@ -22,6 +22,7 @@ void SrvManager::Initialize(DirectXCommon* dxCommon){
 	useIndex = 0;
 	allocatedIndices_.fill(false);
 	freeIndices_.clear();
+	freeIndices_.reserve(kDynamicSRVCount);
 	shadowFallbackDescriptorReady_ = CreateShadowFallbackDescriptor();
 	if (!shadowFallbackDescriptorReady_) {
 		throw std::runtime_error("SrvManager shadow fallback descriptor initialization failed");

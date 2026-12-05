@@ -1,5 +1,6 @@
 // 役割: SceneのCamera ComponentとRuntimeカメラ制御の状態を同期する。
 #include "SceneCameraSystem.h"
+#include "../../GameCameraPreferences.h"
 
 #include "../../../../engine/3d/Camera.h"
 #include "../../../../engine/3d/Object3d.h"
@@ -76,6 +77,8 @@ namespace {
 }
 
 void SceneCameraSystem::Reset() {
+	ClearCombatFocusPresentation();
+	guardInputOwner_ = 0;
 	ClearDeathContinuation();
 	cameraPathRuntime_.Stop();
 	playerCameraController_ = ThirdPersonCameraController{};
@@ -539,9 +542,67 @@ bool SceneCameraSystem::IsAlleyCameraOccluder(const std::string& modelPath) {
 		key == "alley/modern_office_2/modern_office_building_2.glb";
 }
 
+namespace {
+std::vector<OBBCollider*> CollectThirdPersonObstacles(const SceneDocument& document,
+	const std::vector<SceneRuntimeObjectBinding>& bindings, const SceneEntity& target, uint32_t occlusionMask, bool fadeBuildings) {
+	std::vector<OBBCollider*> obstacles;
+	obstacles.reserve(bindings.size());
+	for (const SceneRuntimeObjectBinding& binding : bindings) {
+		// 以前はTarget自身だけを除外していたため、子のHurtBoxや武器HitBoxが
+		// Camera Rayを遮っていた。TriggerとTarget階層は遮蔽物に含めない。
+		if (
+			!binding.entity ||
+			!binding.collider ||
+			!binding.collider->IsActive() ||
+			binding.collider->IsTrigger() ||
+			binding.entity->id == target.id ||
+			document.IsDescendantOf(
+				binding.entity->id,
+				target.id
+			) ||
+			(
+				binding.collider->GetCollisionAttribute() &
+				occlusionMask
+			) == 0 ||
+			!IsEntityActiveInHierarchy(document, *binding.entity)
+		) {
+			continue;
+		}
+		std::string modelPath = binding.entity->modelPath;
+		if (const SceneComponent* meshRenderer =
+			FindEnabledComponent(*binding.entity, "MeshRenderer")) {
+			modelPath = meshRenderer->modelPath;
+		}
+		// プレイヤー追従では、この建物の遮蔽をメインビューの表示で解消する。
+		if (fadeBuildings &&
+			SceneCameraSystem::IsAlleyCameraOccluder(modelPath)) {
+			continue;
+		}
+		std::transform(
+			modelPath.begin(),
+			modelPath.end(),
+			modelPath.begin(),
+			[](unsigned char character) {
+				return static_cast<char>(std::tolower(character));
+			}
+		);
+		if (
+			modelPath.find("terrain") == std::string::npos &&
+			binding.collider->GetType() == Collider::Type::OBB
+		) {
+			obstacles.push_back(static_cast<OBBCollider*>(binding.collider));
+		}
+	}
+
+	return obstacles;
+}
+} // namespace
+
 bool SceneCameraSystem::TryGetPlayerFollowFocus(
 	const SceneDocument& document,
-	Vector3& focus
+	Vector3& focus,
+	float& minimumBuildingCoverage,
+	const Camera* presentationCamera
 ) const {
 	if (!playerCameraInitialized_ || IsFirstPersonMode() || IsPathPlaying()) {
 		return false;
@@ -559,8 +620,67 @@ bool SceneCameraSystem::TryGetPlayerFollowFocus(
 		!HasComponent(*target, "PlayerBehavior")) {
 		return false;
 	}
-	focus = playerCameraController_.GetCurrentFocus();
+	focus = combatFocusActive_ && presentationCamera == &combatFocusCamera_
+		? combatFocusPoint_ : playerCameraController_.GetCurrentFocus();
+	const float coverage = thirdPerson->thirdPersonBuildingFadeMinimumCoverage;
+	minimumBuildingCoverage = std::isfinite(coverage) ? std::clamp(coverage, 0.0f, 1.0f) : 0.50f;
 	return true;
+}
+
+void SceneCameraSystem::ClearCombatFocusPresentation() {
+	combatFocusActive_ = false;
+	combatFocusOffset_ = {};
+	combatFocusPoint_ = {};
+	combatFocusGeneration_ = 0;
+	combatFocusCameraEntityId_ = 0;
+}
+
+void SceneCameraSystem::UpdateCombatFocusPresentation(const SceneDocument& document, const Camera& inputCamera,
+	const std::vector<SceneRuntimeObjectBinding>& bindings, uint64_t targetId, const Vector3& targetFocus, float deltaTime) {
+	Vector3 baseFocus{};
+	float coverage = 0.0f;
+	const auto* cameraEntity = ResolveActiveCameraEntity(document);
+	const auto* thirdPerson = cameraEntity ? FindEnabledComponent(*cameraEntity, "ThirdPersonCamera") : nullptr;
+	const auto* playerTarget = thirdPerson ? ResolveThirdPersonTarget(document, *cameraEntity, *thirdPerson) : nullptr;
+	if (!thirdPerson || !playerTarget || !TryGetPlayerFollowFocus(document, baseFocus, coverage) ||
+		playerCameraController_.IsAimMode() || !std::isfinite(thirdPerson->thirdPersonCombatFocusWeight) ||
+		thirdPerson->thirdPersonCombatFocusWeight <= 0.0f) {
+		ClearCombatFocusPresentation();
+		return;
+	}
+	if (combatFocusGeneration_ != document.GetContentGeneration() || combatFocusCameraEntityId_ != cameraEntity->id) {
+		ClearCombatFocusPresentation();
+		combatFocusGeneration_ = document.GetContentGeneration();
+		combatFocusCameraEntityId_ = cameraEntity->id;
+	}
+	const bool following = targetId && std::isfinite(targetFocus.x) && std::isfinite(targetFocus.y) && std::isfinite(targetFocus.z);
+	const float weight = std::clamp(thirdPerson->thirdPersonCombatFocusWeight, 0.0f, 1.0f);
+	const Vector3 desired = following ? Math::Multiply(Math::Subtract(targetFocus, baseFocus), weight) : Vector3{};
+	if (std::isfinite(deltaTime) && deltaTime > 0.0f) {
+		// 約0.12秒で寄り、対象解除時は約0.20秒で基準視点へ戻す。
+		const float alpha = 1.0f - std::exp(-3.0f * deltaTime / (following ? 0.12f : 0.20f));
+		combatFocusOffset_ = Math::Add(combatFocusOffset_, Math::Multiply(Math::Subtract(desired, combatFocusOffset_), alpha));
+	}
+	const float offsetLength = Math::Length(combatFocusOffset_);
+	if (!std::isfinite(offsetLength) || offsetLength <= 0.001f) {
+		if (!following || !std::isfinite(offsetLength)) ClearCombatFocusPresentation();
+		else combatFocusActive_ = false;
+		return;
+	}
+	const auto obstacles = CollectThirdPersonObstacles(document, bindings, *playerTarget, thirdPerson->thirdPersonOcclusionMask, true);
+	const Vector3 offset = playerCameraController_.LimitPresentationOffset(inputCamera, combatFocusOffset_, obstacles);
+	// 壁が外れたフレームでも、前回実際に使えた差分から寄り直す。
+	combatFocusOffset_ = offset;
+	combatFocusActive_ = Math::Length(offset) > 0.001f;
+	if (!combatFocusActive_) return;
+	combatFocusPoint_ = Math::Add(baseFocus, offset);
+	const Vector3 position = Math::Add(inputCamera.GetTranslate(), offset);
+	const auto& world = inputCamera.GetWorldMatrix();
+	const Vector3 forward{world.m[2][0], world.m[2][1], world.m[2][2]};
+	// 床補正後の向きと投影を保ち、表示だけを平行移動する。入力カメラには書き戻さない。
+	combatFocusCamera_ = inputCamera;
+	combatFocusCamera_.SetLookAt(position, Math::Add(position, forward));
+	combatFocusCamera_.UpdatePreviewMatrices();
 }
 
 bool SceneCameraSystem::UpdateThirdPersonCamera(
@@ -572,7 +692,6 @@ bool SceneCameraSystem::UpdateThirdPersonCamera(
 	bool playing,
 	bool acceptMouseInput
 ) {
-	(void)player;
 	if (!playing || !camera) {
 		playerCameraInitialized_ = false;
 		thirdPersonCameraEntityId_ = 0;
@@ -663,8 +782,10 @@ bool SceneCameraSystem::UpdateThirdPersonCamera(
 	playerCameraController_.SetAimTargetOffset(
 		thirdPerson->thirdPersonAimTargetOffset
 	);
+	const auto* preferences = !deathContinuation_ && player && gameCameraPreferences_ &&
+		FindEnabledComponent(*targetEntity, "PlayerBehavior") ? &gameCameraPreferences_->Values() : nullptr;
 	playerCameraController_.SetMouseSensitivity(
-		thirdPerson->thirdPersonMouseSensitivity
+		thirdPerson->thirdPersonMouseSensitivity * (preferences ? preferences->sensitivityScale.value_or(1.0f) : 1.0f)
 	);
 	playerCameraController_.SetPitchLimit(
 		thirdPerson->thirdPersonMinPitch,
@@ -690,63 +811,16 @@ bool SceneCameraSystem::UpdateThirdPersonCamera(
 		thirdPerson->thirdPersonOcclusionEnabled
 	);
 	playerCameraController_.SetAimModeEnabled(
-		thirdPerson->thirdPersonAimModeEnabled &&
+		targetEntity->id != guardInputOwner_ && thirdPerson->thirdPersonAimModeEnabled &&
 			thirdPerson->thirdPersonAllowMouseInput
 	);
 	playerCameraController_.SetMouseInvert(
-		thirdPerson->thirdPersonInvertYaw,
-		thirdPerson->thirdPersonInvertPitch
+		preferences ? preferences->invertYaw.value_or(thirdPerson->thirdPersonInvertYaw) : thirdPerson->thirdPersonInvertYaw,
+		preferences ? preferences->invertPitch.value_or(thirdPerson->thirdPersonInvertPitch) : thirdPerson->thirdPersonInvertPitch
 	);
 
-	std::vector<OBBCollider*> obstacles;
-	obstacles.reserve(bindings.size());
-	for (const SceneRuntimeObjectBinding& binding : bindings) {
-		// 以前はTarget自身だけを除外していたため、子のHurtBoxや武器HitBoxが
-		// Camera Rayを遮っていた。TriggerとTarget階層は遮蔽物に含めない。
-		if (
-			!binding.entity ||
-			!binding.collider ||
-			!binding.collider->IsActive() ||
-			binding.collider->IsTrigger() ||
-			binding.entity->id == targetEntity->id ||
-			document.IsDescendantOf(
-				binding.entity->id,
-				targetEntity->id
-			) ||
-			(
-				binding.collider->GetCollisionAttribute() &
-				thirdPerson->thirdPersonOcclusionMask
-			) == 0 ||
-			!IsEntityActiveInHierarchy(document, *binding.entity)
-		) {
-			continue;
-		}
-		std::string modelPath = binding.entity->modelPath;
-		if (const SceneComponent* meshRenderer =
-			FindEnabledComponent(*binding.entity, "MeshRenderer")) {
-			modelPath = meshRenderer->modelPath;
-		}
-		// プレイヤー追従では、この建物の遮蔽をメインビューの表示で解消する。
-		if (HasComponent(*targetEntity, "PlayerBehavior") &&
-			!playerCameraController_.IsFirstPersonMode() &&
-			IsAlleyCameraOccluder(modelPath)) {
-			continue;
-		}
-		std::transform(
-			modelPath.begin(),
-			modelPath.end(),
-			modelPath.begin(),
-			[](unsigned char character) {
-				return static_cast<char>(std::tolower(character));
-			}
-		);
-		if (
-			modelPath.find("terrain") == std::string::npos &&
-			binding.collider->GetType() == Collider::Type::OBB
-		) {
-			obstacles.push_back(static_cast<OBBCollider*>(binding.collider));
-		}
-	}
+	const auto obstacles = CollectThirdPersonObstacles(document, bindings, *targetEntity, thirdPerson->thirdPersonOcclusionMask,
+		HasComponent(*targetEntity, "PlayerBehavior") && !playerCameraController_.IsFirstPersonMode());
 
 	const Transform targetTransform =
 		SceneTransformResolver::ResolveScene3DTransform(document, *targetEntity);

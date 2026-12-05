@@ -1,6 +1,7 @@
 // 役割: Poise被弾とDeathPresentationをCombat判定から分離して評価する。
 #include "SceneHitReactionSystem.h"
 
+#include "../ai/SceneEnemySystem.h"
 #include "../state/SceneStateMachineSystem.h"
 #include "SceneStatSystem.h"
 #include "../../../SceneRuntimeObjectBinding.h"
@@ -29,6 +30,27 @@ namespace {
 				(std::hash<uint64_t>{}(key.attackExecutionId) << 1);
 		}
 	};
+}
+
+bool SceneHitReactionSystem::TryApplyWeaponFlightStagger(SceneDocument& document, uint64_t enemyId,
+	SceneEnemySystem& enemies, SceneStateMachineSystem& states) {
+	auto* enemy = document.FindEntity(enemyId);
+	if (!enemy || !SceneEntityQuery::IsEntityActiveInHierarchy(document, *enemy) ||
+		!SceneEntityQuery::FindEnabledComponent(*enemy, "EnemyBehavior") ||
+		HasPendingDeactivation(enemyId) || IsKnockbackActive(enemyId) || states.HasPendingTransition(enemyId)) return false;
+	const auto* reaction = SceneEntityQuery::FindEnabledComponent(*enemy, "HitReaction");
+	const auto* machine = SceneEntityQuery::FindEnabledComponent(*enemy, "StateMachine");
+	if (!reaction || !machine || reaction->hitReactionStateName.empty() ||
+		!std::isfinite(reaction->hitReactionStateDuration) || reaction->hitReactionStateDuration < 0) return false;
+	const auto& name = reaction->hitReactionStateName;
+	// 同じ被弾状態への要求は再進入しない。受理済み演出だけが重なるのを防ぐ。
+	const auto* current = states.GetCurrentState(enemyId);
+	if (current && *current == name) return false;
+	if (std::none_of(machine->stateMachineStates.begin(), machine->stateMachineStates.end(),
+		[&](const auto& state) { return state.name == name; })) return false;
+	if (!states.RequestState(enemyId, name)) return false;
+	enemies.InterruptForParry(document, enemyId, reaction->hitReactionStateDuration);
+	return true;
 }
 
 void SceneHitReactionSystem::AdvanceRecoveries(
@@ -154,7 +176,10 @@ void SceneHitReactionSystem::Update(
 						event.knockbackDirection.z * amount
 					},
 					duration,
-					duration
+					duration,
+					event.healthReceiverEntityId && std::isfinite(event.actualHpDamage) && event.actualHpDamage > 0.0f
+						? SceneAppliedKnockback{event.acceptedHitSerial, event.contentGeneration, event.attackerEntityId, event.healthReceiverEntityId}
+						: SceneAppliedKnockback{}
 				};
 			}
 		}
@@ -174,12 +199,8 @@ void SceneHitReactionSystem::Update(
 			}
 			pendingDeactivateTimes_[target->id] =
 				(std::max)(death->deathPresentationDeactivateDelay, 0.0f);
-			if (!death->deathPresentationEffectPath.empty()) {
-				deathEffectRequests_.push_back({
-					target->id,
-					death->deathPresentationEffectPath
-				});
-			}
+			// 新規死亡は旧素材が未設定でもParticle側へ通知する。
+			deathEffectRequests_.push_back({target->id, death->deathPresentationEffectPath});
 		} else if (isReactionWinner && reaction) {
 			bool shouldReact = false;
 			if (reaction->hitReactionTriggerMode == "PoiseBreak") {
@@ -231,10 +252,13 @@ void SceneHitReactionSystem::Update(
 void SceneHitReactionSystem::ApplyMotionOverrides(
 	const SceneDocument& document,
 	const std::vector<SceneRuntimeObjectBinding>& bindings,
-	float deltaTime
+	float deltaTime,
+	std::vector<SceneAppliedKnockback>& appliedKnockbacks,
+	SceneParticleMovementObservation* movement, bool parryPass
 ) {
 	for (auto iterator = knockbackRuntimes_.begin();
 		iterator != knockbackRuntimes_.end();) {
+		if (iterator->second.parry != parryPass) { ++iterator; continue; }
 		const SceneEntity* entity = document.FindEntity(iterator->first);
 		if (!entity || !SceneEntityQuery::IsEntityActiveInHierarchy(document, *entity)) {
 			iterator = knockbackRuntimes_.erase(iterator);
@@ -261,8 +285,28 @@ void SceneHitReactionSystem::ApplyMotionOverrides(
 		);
 		// この時点ではEnemy/Agent/StateMachineの速度決定が完了している。
 		// 加算では追跡速度に打ち消されるため、被弾中のXZ移動はReactionが所有する。
+		if (parryPass) {
+			// Yは最初のPhysics更新で消費し、その後の落下・接地はPhysicsに任せる。
+			const float launchSpeed = std::exchange(iterator->second.velocity.y, 0.0f);
+			if (launchSpeed > 0.0f && body->type == PhysicsBodyType::Dynamic && !body->freezePositionY) {
+				body->velocity.y = (std::max)(body->velocity.y, launchSpeed);
+			}
+		}
 		body->velocity.x = iterator->second.velocity.x * rate;
 		body->velocity.z = iterator->second.velocity.z * rate;
+		if (movement) movement->voluntaryVelocity.erase(body);
+		const auto pending = std::exchange(iterator->second.pendingLaunch, SceneAppliedKnockback{});
+		if (pending.acceptedHitSerial && pending.documentGeneration == document.GetContentGeneration() &&
+			body->type == PhysicsBodyType::Dynamic && body->transform) {
+			// Physicsが拘束軸をゼロにするため、通知にも移動できる軸だけを載せる。
+			const float x = body->freezePositionX ? 0.0f : body->velocity.x;
+			const float z = body->freezePositionZ ? 0.0f : body->velocity.z;
+			if (std::isfinite(x) && std::isfinite(z) && (x != 0.0f || z != 0.0f)) {
+				auto launch = pending;
+				launch.horizontalVelocity = {x, 0.0f, z};
+				appliedKnockbacks.push_back(launch);
+			}
+		}
 
 		iterator->second.remainingTime -= (std::max)(deltaTime, 0.0f);
 		if (iterator->second.remainingTime <= 0.0f) {
@@ -271,6 +315,10 @@ void SceneHitReactionSystem::ApplyMotionOverrides(
 			++iterator;
 		}
 	}
+}
+
+void SceneHitReactionSystem::QueueParryPush(uint64_t entityId, const Vector3& velocity, float duration) {
+	knockbackRuntimes_[entityId] = {velocity, duration, duration, {}, true};
 }
 
 bool SceneHitReactionSystem::IsKnockbackActive(uint64_t entityId) const {
@@ -286,6 +334,13 @@ void SceneHitReactionSystem::ResetEntity(uint64_t entityId) {
 	deathParticipants_.erase(entityId);
 	pendingDeactivateTimes_.erase(entityId);
 	knockbackRuntimes_.erase(entityId);
+	// Healthと反応Bodyが別Entityの場合も、再利用したIDへ前の命中通知を渡さない。
+	for (auto& entry : knockbackRuntimes_) {
+		auto& pending = entry.second.pendingLaunch;
+		if (pending.healthReceiverEntityId == entityId || pending.attackerEntityId == entityId) {
+			pending = {};
+		}
+	}
 	poiseRecoveries_.erase(entityId);
 	deathEffectRequests_.erase(
 		std::remove_if(
@@ -312,10 +367,11 @@ void SceneHitReactionSystem::DiscardBlocked(const std::unordered_set<uint64_t>& 
 
 void SceneHitReactionSystem::BeginDeathContinuation(const std::unordered_set<uint64_t>& participants) {
 	deathParticipants_ = participants;
-	std::erase_if(knockbackRuntimes_, [&](const auto& entry) { return !participants.contains(entry.first); });
+	std::erase_if(knockbackRuntimes_, [&](const auto& entry) { return entry.second.parry || !participants.contains(entry.first); });
 }
 std::vector<uint64_t> SceneHitReactionSystem::ApplyDeathContinuationMotion(const SceneDocument& document,
-	const std::vector<SceneRuntimeObjectBinding>& bindings, float worldDelta) {
+	const std::vector<SceneRuntimeObjectBinding>& bindings, float worldDelta,
+	std::vector<SceneAppliedKnockback>& appliedKnockbacks) {
 	std::vector<uint64_t> before, ended;
 	if (!std::isfinite(worldDelta) || worldDelta <= 0.0f) return ended;
 	std::vector<SceneRuntimeObjectBinding> eligible;
@@ -324,7 +380,7 @@ std::vector<uint64_t> SceneHitReactionSystem::ApplyDeathContinuationMotion(const
 		if (knockbackRuntimes_.contains(binding.entityId)) before.push_back(binding.entityId);
 	}
 	// この入口ではPoise/被弾/死亡Updateを実行しない。
-	ApplyMotionOverrides(document, eligible, worldDelta);
+	ApplyMotionOverrides(document, eligible, worldDelta, appliedKnockbacks);
 	for (uint64_t id : before) if (!knockbackRuntimes_.contains(id)) ended.push_back(id);
 	return ended;
 }

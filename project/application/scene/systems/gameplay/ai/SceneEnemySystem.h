@@ -2,6 +2,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <set>
@@ -46,11 +48,13 @@ public:
 		const SceneHitReactionSystem& hitReactionSystem,
 		const SceneStateMachineSystem& stateMachineSystem,
 		float deltaTime,
-		uint64_t runtimePlayerEntityId = 0 // 非所有の実Player対応ID。0は未出現。
+		uint64_t runtimePlayerEntityId = 0, // 非所有の実Player対応ID。0は未出現。
+		SceneParticleMovementObservation* movement = nullptr
 	);
 	// GroundXZ Agentの離隔補正後に、Hit／Dead中の移動停止を再適用する。
 	void ApplyMovementStops(
-		const std::vector<SceneRuntimeObjectBinding>& bindings
+		const std::vector<SceneRuntimeObjectBinding>& bindings,
+		SceneParticleMovementObservation* movement = nullptr
 	) const;
 	void ResetEntity(uint64_t entityId);
 	void Clear();
@@ -61,6 +65,8 @@ public:
 	// Enemy.Updateの向き更新/Object同期後に呼ぶ。時計を進めず、同Frameの位置取り目的を準備する。
 	void PrepareAttackApproaches(const SceneDocument& document, const SceneMovementProbeSnapshot& snapshot, float deltaTime);
 	bool TryGetPositioningStatus(uint64_t entityId, SceneEnemyPositioningStatus& out) const;
+	// 旧攻撃と新しい突進の復帰位相まで、通常移動に骨姿勢を譲らない。
+	bool OwnsLocomotionPose(uint64_t entityId) const;
 	// Input/State/Reaction後、Physics前に一回。Frame内の攻撃時計をここだけで進める。
 	void PrepareChargeFrame(SceneDocument& document, const std::vector<SceneRuntimeObjectBinding>& bindings,
 		SceneStatSystem& stats, const ScenePrefabAnimationSystem& animation, const SceneHitReactionSystem& reaction,
@@ -72,12 +78,15 @@ public:
 	void AcceptChargePhysics(SceneDocument& document, const std::vector<SceneControlledMotionResult>& results);
 	// Combat observer専用。HPを変更せず、段階/集計と当該HitBoxの有効状態だけを変更する。
 	SceneHitReactionDecision EvaluateAcceptedHit(SceneDocument& document, const SceneCombatHitEvent& hit);
+	void InterruptForParry(SceneDocument& document, uint64_t owner, float duration);
 	// Combat後、Reaction/死亡演出の前に自発速度を解放し、死亡した枝の姿勢を返却する。
 	// 戻り値はその場でtransformを再同期する対象。配列の追加/削除は行わない。
 	std::vector<uint64_t> FinishChargeCombat(SceneDocument& document, const SceneStatSystem& stats,
 		const std::vector<SceneRuntimeObjectBinding>& bindings);
 	// Combat/Reaction後に判定を閉じ、Runtimeの見た目だけを変更する。返値はrefresh対象。
-	std::vector<uint64_t> ApplyChargePoses(SceneDocument& document);
+	// Combat確定後に一度だけ姿勢を適用する。callbackは表示子の骨を0..1でサンプルし、nullptrで解除する。
+	std::vector<uint64_t> ApplyChargePoses(SceneDocument& document,
+		const std::function<bool(uint64_t, const std::string*, float)>& sampleBody);
 
 
 
@@ -99,6 +108,10 @@ private:
 		std::unordered_set<uint64_t> poseBranch;
 		bool initialized = false, ownsPose = false, restorePose = false, ready = false, continuing = false;
 		bool interruptedThisFrame = false, hitState = false, reacting = false;
+		std::string bodyAnimation;
+		// 実行の最初に骨姿勢か既存Transformかを選ぶ。実行の途中で両方を重ねない。
+		std::optional<bool> usesBodyAnimation;
+		float bodyLaunchProgress = 0.0f;
 		float aim = 0, locked = 0, cooldownDuration = 0, cooldown = 0;
 		float elapsed = 0, travelled = 0, frameDelta = 0, cursor = 0, pendingSeconds = 0;
 		// Physicsで無衝突が確定したとき、生成済みの時間端点へ進める。距離epsilonで終わらせない。

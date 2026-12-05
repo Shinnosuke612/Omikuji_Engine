@@ -26,6 +26,11 @@ public:
 	void Initialize(DirectXCommon* dxCommon);
 	RuntimePrepareStep StepPreparedSkybox(const SceneDocument&, Camera&,
 		const std::vector<SceneRuntimeObjectBinding>&, const SceneRuntimePrepareBudget&, std::string&);
+	// Editは現在の設定を毎Update照合し、cache済みcubeからだけ構築する。
+	void SyncProgressiveEditSkybox(const SceneDocument&);
+	void ApplyProgressiveEditReflections(const std::vector<SceneRuntimeObjectBinding>&) const;
+	RuntimePrepareStep StepProgressiveEditSkybox(Camera&, SceneRuntimePrepareBudget&, std::string&);
+	void PrepareProgressiveEditWater(const SceneDocument&, DirectXCommon*);
 	// Object生成後に呼び、Scene設定と各Materialの反射強度を同じ状態へ揃える。
 	void Sync(
 		const SceneDocument* document,
@@ -55,6 +60,8 @@ private:
 	// 保存元pathと描画用keyを分離し、HDR変換cache keyをSceneへ保存しない。
 	std::string environmentSourcePath_;
 	std::string environmentMapPath_;
+	std::string failedEditSkybox_;
+	uint64_t editSkyboxGeneration_ = 0;
 	float reflectionIntensity_ = 0.3f;
 	StarFieldGenerator starFieldGenerator_;
 };

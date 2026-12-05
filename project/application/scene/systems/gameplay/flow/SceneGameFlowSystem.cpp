@@ -86,9 +86,11 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 		result.gameplayAllowed = gameplayAllowed_ = false;
 		return result;
 	}
+	if (state_ == SceneGameFlowState::Inactive) killMilestones_ = director->gameFlowProgressionMode == "KillMilestones";
+	const float elapsed = std::isfinite(deltaTime) ? (std::max)(deltaTime, 0.0f) : 0.0f;
+	if (killMilestones_) return UpdateKillMilestones(document, *director, spawnerSystem, elapsed, finalize, instance);
 	const bool briefingFirst = director->gameFlowStartSequence == "BriefingSpawnCountdown";
 	const uint64_t introId = director->gameFlowIntroTextEntityId ? director->gameFlowIntroTextEntityId : director->gameFlowCountdownTextEntityId;
-	const float elapsed = std::isfinite(deltaTime) ? (std::max)(deltaTime, 0.0f) : 0.0f;
 	bool enteredState = false;
 	if (state_ == SceneGameFlowState::Inactive) state_ = SceneGameFlowState::Preflight;
 	if (state_ == SceneGameFlowState::Preflight) {
@@ -102,9 +104,7 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 				result.motionRequests.push_back({introId, {}, SceneGameFlowMotionRequestType::Reset});
 				if (!director->gameFlowIntroMotionClipId.empty()) result.motionRequests.push_back({introId, director->gameFlowIntroMotionClipId});
 			} else {
-				state_ = SceneGameFlowState::Countdown;
-				countdownValue_ = director->gameFlowCountdownStart;
-				result.motionRequests.push_back({director->gameFlowCountdownTextEntityId, director->gameFlowCountdownMotionClipId});
+				BeginCountdown(*director, result);
 			}
 		}
 	}
@@ -137,24 +137,9 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 	} else if (!enteredState && state_ == SceneGameFlowState::PreparingFirstWave) {
 		bool ready = !activeSpawnerIds_.empty();
 		for (uint64_t id : activeSpawnerIds_) ready &= spawnerSystem.GetFiniteWaveStatus(id).preparationReady;
-		if (ready) {
-			state_ = SceneGameFlowState::Countdown;
-			stateElapsedSeconds_ = 0.0f;
-			countdownValue_ = director->gameFlowCountdownStart;
-			result.motionRequests.push_back({director->gameFlowCountdownTextEntityId, director->gameFlowCountdownMotionClipId});
-		}
+		if (ready) BeginCountdown(*director, result);
 	} else if (!enteredState && state_ == SceneGameFlowState::Countdown) {
-		const double steps = static_cast<double>(stateElapsedSeconds_) / director->gameFlowCountdownStepSeconds;
-		const int expected = steps >= director->gameFlowCountdownStart ? 0 : director->gameFlowCountdownStart - static_cast<int>(steps);
-		while (countdownValue_ > expected) {
-			--countdownValue_;
-			if (countdownValue_ > 0) result.motionRequests.push_back({director->gameFlowCountdownTextEntityId, director->gameFlowCountdownMotionClipId});
-		}
-		if (countdownValue_ <= 0) {
-			state_ = SceneGameFlowState::StartCue;
-			stateElapsedSeconds_ = 0.0f;
-			result.motionRequests.push_back({director->gameFlowCountdownTextEntityId, director->gameFlowCountdownMotionClipId});
-		}
+		AdvanceCountdown(*director, result);
 	} else if (!enteredState && state_ == SceneGameFlowState::StartCue && stateElapsedSeconds_ >= director->gameFlowStartCueSeconds) {
 		state_ = SceneGameFlowState::PhaseActive;
 		stateElapsedSeconds_ = 0.0f;
@@ -213,8 +198,8 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 	if (state_ == SceneGameFlowState::PhaseActive || state_ == SceneGameFlowState::PhaseGap || state_ == SceneGameFlowState::UpgradeSelection || state_ == SceneGameFlowState::ResultDelay) {
 		const int labelIndex = state_ == SceneGameFlowState::PhaseActive ? phaseIndex_ : phaseIndex_ - 1;
 		addText(director->gameFlowPhaseTextEntityId, labelIndex >= 0 && labelIndex < static_cast<int>(director->gameFlowPhases.size()) ? director->gameFlowPhases[labelIndex].label : std::string{});
-		const double displayedSeconds = std::floor(elapsedSeconds_ / director->gameFlowTimerDisplayStepSeconds) * director->gameFlowTimerDisplayStepSeconds;
-		addText(director->gameFlowTimerTextEntityId, director->gameFlowTimerPrefix + FormatTimer(displayedSeconds, false));
+		addText(director->gameFlowTimerTextEntityId, director->gameFlowTimerPrefix +
+			FormatHudTimer(elapsedSeconds_, director->gameFlowTimerDisplayStepSeconds));
 	} else {
 		addText(director->gameFlowPhaseTextEntityId, {});
 		addText(director->gameFlowTimerTextEntityId, {});
@@ -228,12 +213,214 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 	return result;
 }
 
+void SceneGameFlowSystem::BeginCountdown(const SceneComponent& director, SceneGameFlowResult& result) {
+	state_ = SceneGameFlowState::Countdown;
+	stateElapsedSeconds_ = 0.0f;
+	countdownValue_ = director.gameFlowCountdownStart;
+	result.motionRequests.push_back({director.gameFlowCountdownTextEntityId, director.gameFlowCountdownMotionClipId});
+}
+
+void SceneGameFlowSystem::AdvanceCountdown(const SceneComponent& director, SceneGameFlowResult& result) {
+	const double steps = static_cast<double>(stateElapsedSeconds_) / director.gameFlowCountdownStepSeconds;
+	const int expected = steps >= director.gameFlowCountdownStart ? 0 : director.gameFlowCountdownStart - static_cast<int>(steps);
+	while (countdownValue_ > expected) {
+		--countdownValue_;
+		if (countdownValue_ > 0) result.motionRequests.push_back({director.gameFlowCountdownTextEntityId, director.gameFlowCountdownMotionClipId});
+	}
+	if (countdownValue_ <= 0) {
+		state_ = SceneGameFlowState::StartCue;
+		stateElapsedSeconds_ = 0.0f;
+		result.motionRequests.push_back({director.gameFlowCountdownTextEntityId, director.gameFlowCountdownMotionClipId});
+	}
+}
+
+SceneGameFlowResult SceneGameFlowSystem::UpdateKillMilestones(SceneDocument& document, const SceneComponent& director,
+	SceneEnemySpawnerSystem& spawnerSystem, float elapsed, bool finalize, uint64_t instance) {
+	SceneGameFlowResult result;
+	result.hasDirector = true;
+	const bool distributed = director.gameFlowMilestoneSpawnPolicy == "DistributedOffscreen";
+	if (distributed) result.distributedSpawn = SceneDistributedSpawnSettings{
+		director.gameFlowMilestoneSpawnMinDistance, director.gameFlowMilestoneSpawnMaxDistance,
+		director.gameFlowMilestoneConcurrentEnemyLimit};
+	if (!finalize && timerRunning_) elapsedSeconds_ += elapsed;
+	const bool openingCue = state_ == SceneGameFlowState::Countdown || state_ == SceneGameFlowState::StartCue;
+	if (!finalize && (openingCue || state_ == SceneGameFlowState::ResultDelay)) stateElapsedSeconds_ += elapsed;
+	if (state_ == SceneGameFlowState::Inactive) {
+		ScenePreparationDiagnostic diagnostic;
+		if (!Preflight(document, directorEntityId_, diagnostic)) Fail(diagnostic.code, diagnostic.detail);
+		else {
+			killsPerUpgrade_ = director.gameFlowKillsPerUpgrade;
+			milestoneKillTarget_ = static_cast<uint64_t>(director.gameFlowClearKillCount);
+			milestoneUpgradesDisabled_ = !director.gameFlowUpgradeSelectionPanelEntityId;
+			milestonePickupMode_ = director.gameFlowMilestoneUpgradeMode == "Pickup";
+			milestonePickupPrefab_ = director.gameFlowMilestoneUpgradePrefabPath;
+			state_ = SceneGameFlowState::PreparingFirstWave;
+			for (uint64_t id : director.gameFlowOpeningSpawnerEntityIds) {
+				const auto* spawner = document.FindEntity(id);
+				const auto* settings = spawner ? SceneEntityQuery::FindEnabledComponent(*spawner, "EnemySpawner") : nullptr;
+				if (!settings) {
+					Fail(ScenePreparationDiagnosticCode::InvalidReference, "FlowPreparation:OpeningSpawner");
+					break;
+				}
+				const uint64_t generation = nextGeneration_++;
+				activeWaveGenerations_.push_back(generation);
+				activeSpawnerIds_.push_back(id);
+				const int openingCount = settings->enemySpawnerInitialCount;
+				result.waveRequests.push_back({id, generation, settings->enemySpawnerMilestoneTotalCount, true, openingCount,
+					distributed ? SceneFiniteSpawnRun::DistributedMilestones : SceneFiniteSpawnRun::OpeningMilestones});
+			}
+		}
+	} else if (finalize && state_ == SceneGameFlowState::PhaseActive && kills_ >= milestoneKillTarget_) {
+		// Runtimeが敗北を先に確定する。同じ更新でしきい値を越えても結果を優先する。
+		state_ = SceneGameFlowState::ResultDelay;
+		milestonePickupRights_.clear();
+		stateElapsedSeconds_ = 0.0f;
+		timerRunning_ = false;
+		for (uint64_t id : activeSpawnerIds_) spawnerSystem.StopFiniteWave(id);
+		if (distributed) spawnerSystem.CancelDistributedPreparation(document);
+	}
+	if (finalize && state_ == SceneGameFlowState::ResultDelay &&
+		stateElapsedSeconds_ >= director.gameFlowResultRevealDelaySeconds) {
+		state_ = SceneGameFlowState::Result;
+		if (director.gameFlowResultRootEntityId) result.entityRequests.push_back({director.gameFlowResultRootEntityId, true});
+		if (director.gameFlowResultTimeTextEntityId && !director.gameFlowResultMotionClipId.empty())
+			result.motionRequests.push_back({director.gameFlowResultTimeTextEntityId, director.gameFlowResultMotionClipId});
+	} else if (openingCue || (state_ == SceneGameFlowState::PreparingFirstWave && result.waveRequests.empty()) ||
+		(finalize && state_ == SceneGameFlowState::PhaseActive)) {
+		bool openingReady = !activeSpawnerIds_.empty();
+		for (size_t i = 0; i < activeSpawnerIds_.size(); ++i) {
+			const uint64_t id = activeSpawnerIds_[i];
+			const auto status = spawnerSystem.GetFiniteWaveStatus(id);
+			if (status.state == SceneEnemySpawnerSystem::FiniteWaveState::Failed) {
+				Fail(ScenePreparationDiagnosticCode::SpawnFailed, "FlowPreparation:SpawnFailed " +
+					std::to_string(id) + " " + status.diagnostic);
+			} else if (status.generation != activeWaveGenerations_[i] ||
+				status.state == SceneEnemySpawnerSystem::FiniteWaveState::Idle) {
+				Fail(ScenePreparationDiagnosticCode::WaveMismatch, "FlowPreparation:WaveMismatch " + std::to_string(id));
+			}
+			if (!distributed || status.openingCount > 0) openingReady &= status.preparationReady;
+		}
+		if (openingCue && !openingReady && state_ != SceneGameFlowState::Faulted) {
+			Fail(ScenePreparationDiagnosticCode::InstanceLost, "FlowPreparation:OpeningWaveLostBeforeStart");
+		} else if (state_ == SceneGameFlowState::PreparingFirstWave && openingReady && !finalize) {
+			BeginCountdown(director, result);
+		} else if (state_ == SceneGameFlowState::Countdown && !finalize) {
+			AdvanceCountdown(director, result);
+		} else if (state_ == SceneGameFlowState::StartCue && !finalize && stateElapsedSeconds_ >= director.gameFlowStartCueSeconds) {
+			// 表示だけの準備期間を終えたフレームに、入力・参加保留・Run時計をまとめて解放する。
+			const auto* player = document.FindEntityByName("Player");
+			milestonePlayerId_ = player ? player->id : 0;
+			state_ = SceneGameFlowState::PhaseActive;
+			stateElapsedSeconds_ = 0.0f;
+			timerRunning_ = true;
+			result.startedDirectorEntityId = directorEntityId_;
+			result.startedDocumentGeneration = documentGeneration_;
+		} else if (state_ == SceneGameFlowState::PhaseActive && finalize && !milestoneUpgradesDisabled_ && !milestonePickupMode_ &&
+			kills_ / killsPerUpgrade_ > resolvedMilestones_) {
+			state_ = SceneGameFlowState::UpgradeSelection;
+			timerRunning_ = false;
+			upgradeToken_ = {instance, documentGeneration_, directorEntityId_, ++nextSelectionSerial_, {}, resolvedMilestones_ + 1};
+			upgradePanel_ = director.gameFlowUpgradeSelectionPanelEntityId;
+			upgradePool_ = director.gameFlowMilestoneUpgradePool;
+		}
+	}
+	if (state_ == SceneGameFlowState::PreparingFirstWave) result.preparationSpawnerIds = activeSpawnerIds_;
+	if (state_ == SceneGameFlowState::Faulted) {
+		result.waveRequests.clear();
+		for (uint64_t id : activeSpawnerIds_) spawnerSystem.StopFiniteWave(id);
+		if (distributed) spawnerSystem.CancelDistributedPreparation(document);
+	}
+	result.diagnostic = diagnostic_;
+	result.gameplayAllowed = gameplayAllowed_ = state_ == SceneGameFlowState::PhaseActive;
+	if (state_ == SceneGameFlowState::Countdown) {
+		result.textRequests.push_back({director.gameFlowCountdownTextEntityId, std::to_string(countdownValue_)});
+	} else if (state_ == SceneGameFlowState::StartCue) {
+		result.textRequests.push_back({director.gameFlowCountdownTextEntityId, director.gameFlowStartCueText});
+	}
+	// 未出現分も含め、確定した全討伐をクリア目標から差し引く。
+	const auto untilClear = GetRemainingMilestoneKills();
+	if (GetMilestoneHudProgress()) {
+		if (director.gameFlowPhaseTextEntityId)
+			result.textRequests.push_back({director.gameFlowPhaseTextEntityId, "残り " + std::to_string(untilClear) + " 体"});
+		if (director.gameFlowTimerTextEntityId)
+			result.textRequests.push_back({director.gameFlowTimerTextEntityId, director.gameFlowTimerPrefix +
+				FormatHudTimer(elapsedSeconds_, director.gameFlowTimerDisplayStepSeconds)});
+	}
+	if (gameplayAllowed_ && director.gameFlowRemainingTextEntityId && !milestoneUpgradesDisabled_ && !milestonePickupMode_) {
+		const auto remaining = killsPerUpgrade_ - kills_ % killsPerUpgrade_;
+		const auto text = remaining < untilClear ? "次の強化まで あと" + std::to_string(remaining) + "体" :
+			"クリアまで あと" + std::to_string(untilClear) + "体";
+		result.textRequests.push_back({director.gameFlowRemainingTextEntityId, text});
+	}
+	if (state_ == SceneGameFlowState::Result && director.gameFlowResultTimeTextEntityId)
+		result.textRequests.push_back({director.gameFlowResultTimeTextEntityId,
+			director.gameFlowResultPrefix + FormatTimer(elapsedSeconds_, true)});
+	return result;
+}
+
 bool SceneGameFlowSystem::Preflight(const SceneDocument& document, uint64_t directorEntityId, ScenePreparationDiagnostic& diagnostic) const {
 	const auto* entity = document.FindEntity(directorEntityId);
 	const auto* director = entity ? SceneEntityQuery::FindEnabledComponent(*entity, "GameFlowDirector") : nullptr;
 	if (!director) { diagnostic.code = ScenePreparationDiagnosticCode::InvalidReference; diagnostic.detail = "FlowPreparation:InvalidReference"; return false; }
 	std::unordered_set<uint64_t> spawners;
-	for (const auto& phase : director->gameFlowPhases) for (const auto& wave : phase.waves) spawners.insert(wave.spawnerEntityId);
+	if (director->gameFlowProgressionMode == "KillMilestones") {
+		if (director->gameFlowCountdownStart < 1 || director->gameFlowCountdownStart > 9 ||
+			!std::isfinite(director->gameFlowCountdownStepSeconds) || director->gameFlowCountdownStepSeconds <= 0.0f ||
+			!std::isfinite(director->gameFlowStartCueSeconds) || director->gameFlowStartCueSeconds < 0.0f) {
+			diagnostic.code = ScenePreparationDiagnosticCode::InvalidSettings;
+			diagnostic.detail = "FlowPreparation:InvalidSettings OpeningCountdown";
+			return false;
+		}
+		const auto* countdown = document.FindEntity(director->gameFlowCountdownTextEntityId);
+		const auto* motion = countdown ? SceneEntityQuery::FindEnabledComponent(*countdown, "TextMotion") : nullptr;
+		if (!motion || !SceneEntityQuery::FindEnabledComponent(*countdown, "TextRenderer") ||
+			!SceneEntityQuery::IsEntityActiveInHierarchy(document, *countdown) ||
+			!std::any_of(motion->textMotionClips.begin(), motion->textMotionClips.end(),
+				[&](const auto& clip) { return !clip.id.empty() && clip.id == director->gameFlowCountdownMotionClipId; })) {
+			diagnostic.code = ScenePreparationDiagnosticCode::InvalidReference;
+			diagnostic.detail = "FlowPreparation:InvalidReference OpeningCountdown";
+			return false;
+		}
+		spawners.insert(director->gameFlowOpeningSpawnerEntityIds.begin(), director->gameFlowOpeningSpawnerEntityIds.end());
+		const bool distributed = director->gameFlowMilestoneSpawnPolicy == "DistributedOffscreen";
+		int64_t total = 0;
+		int64_t openingTotal = 0;
+		int largestGroup = 0;
+		for (uint64_t id : spawners) {
+			const auto* owner = document.FindEntity(id);
+			const auto* spawner = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
+			const bool validCount = spawner && (distributed
+				? spawner->enemySpawnerMilestoneTotalCount > 0 && spawner->enemySpawnerMilestoneTotalCount <= 6 &&
+					spawner->enemySpawnerMilestoneTotalCount <= spawner->enemySpawnerMaxAlive &&
+					(spawner->enemySpawnerInitialCount == 0 || spawner->enemySpawnerInitialCount == spawner->enemySpawnerMilestoneTotalCount)
+				: spawner->enemySpawnerInitialCount > 0 && spawner->enemySpawnerMilestoneTotalCount >= spawner->enemySpawnerInitialCount);
+			if (!validCount) {
+				diagnostic.code = ScenePreparationDiagnosticCode::InvalidSettings;
+				diagnostic.detail = "FlowPreparation:InvalidSettings MilestoneTotalCount " + std::to_string(id);
+				return false;
+			}
+			total += spawner->enemySpawnerMilestoneTotalCount;
+			openingTotal += spawner->enemySpawnerInitialCount;
+			largestGroup = (std::max)(largestGroup, spawner->enemySpawnerMilestoneTotalCount);
+		}
+		if (distributed && (director->gameFlowOpeningSpawnerEntityIds.size() != spawners.size() ||
+			!std::isfinite(director->gameFlowMilestoneSpawnMinDistance) || !std::isfinite(director->gameFlowMilestoneSpawnMaxDistance) ||
+			director->gameFlowMilestoneSpawnMinDistance <= 0.0f ||
+			director->gameFlowMilestoneSpawnMaxDistance < director->gameFlowMilestoneSpawnMinDistance ||
+			director->gameFlowMilestoneConcurrentEnemyLimit < largestGroup ||
+			director->gameFlowMilestoneConcurrentEnemyLimit < openingTotal)) {
+			diagnostic.code = ScenePreparationDiagnosticCode::InvalidSettings;
+			diagnostic.detail = "FlowPreparation:InvalidSettings DistributedOffscreen";
+			return false;
+		}
+		if (director->gameFlowClearKillCount <= 0 || total != director->gameFlowClearKillCount) {
+			diagnostic.code = ScenePreparationDiagnosticCode::InvalidSettings;
+			diagnostic.detail = "FlowPreparation:InvalidSettings ClearKillCount";
+			return false;
+		}
+	} else {
+		for (const auto& phase : director->gameFlowPhases) for (const auto& wave : phase.waves) spawners.insert(wave.spawnerEntityId);
+	}
 	std::vector<SceneValidationIssue> issues;
 	SceneValidator::ValidateDocument(document, nullptr, {}, {}, issues);
 	for (const auto& issue : issues) {
@@ -284,20 +471,137 @@ std::string SceneGameFlowSystem::FormatTimer(double seconds, bool centiseconds) 
 	return buffer;
 }
 
+std::string SceneGameFlowSystem::FormatHudTimer(double elapsedSeconds, float displayStepSeconds) {
+	const double displayed = std::floor(elapsedSeconds / displayStepSeconds) * displayStepSeconds;
+	if (displayStepSeconds < 1.0f) return FormatTimer(displayed, false);
+	// 切り捨てた整数から分秒を分け、59秒台の丸めで60秒と表示されるのを防ぐ。
+	const int wholeSeconds = static_cast<int>(std::clamp(displayed, 0.0, 5999.0));
+	char buffer[32]{};
+	std::snprintf(buffer, sizeof(buffer), "%02d:%02d", wholeSeconds / 60, wholeSeconds % 60);
+	return buffer;
+}
+
 bool SceneGameFlowSystem::MatchesUpgrade(const SceneDocument& document, const SceneUpgradeToken& token) const {
 	if (!IsAwaitingUpgrade() || token != upgradeToken_ || !token.instance || token.generation != document.GetContentGeneration()) return false;
 	const auto* entity = document.FindEntity(directorEntityId_);
 	const auto* director = entity ? SceneEntityQuery::FindEnabledComponent(*entity, "GameFlowDirector") : nullptr;
-	if (!director || !SceneEntityQuery::IsEntityActiveInHierarchy(document, *entity) || phaseIndex_ <= 0 ||
-		phaseIndex_ >= static_cast<int>(director->gameFlowPhases.size())) return false;
+	if (!director || !SceneEntityQuery::IsEntityActiveInHierarchy(document, *entity) ||
+		director->gameFlowUpgradeSelectionPanelEntityId != upgradePanel_) return false;
+	if (token.killMilestone) return killMilestones_ && director->gameFlowProgressionMode == "KillMilestones" &&
+		(director->gameFlowMilestoneUpgradeMode == "Pickup") == milestonePickupMode_ &&
+		director->gameFlowKillsPerUpgrade == killsPerUpgrade_ && director->gameFlowMilestoneUpgradePool == upgradePool_;
+	if (phaseIndex_ <= 0 || phaseIndex_ >= static_cast<int>(director->gameFlowPhases.size())) return false;
 	const auto& phase = director->gameFlowPhases[phaseIndex_ - 1];
 	return director->gameFlowUpgradeSelectionPanelEntityId == upgradePanel_ && phase.id == token.clearedPhaseId && phase.upgradePool == upgradePool_;
 }
 bool SceneGameFlowSystem::ResumeAfterUpgrade(const SceneUpgradeToken& token) {
 	if (!IsAwaitingUpgrade() || token != upgradeToken_) return false;
-	state_ = SceneGameFlowState::PhaseGap; stateElapsedSeconds_ = 0; timerRunning_ = true; gameplayAllowed_ = true;
+	if (token.killMilestone) {
+		if (milestonePickupMode_ && std::none_of(milestonePickupRights_.begin(), milestonePickupRights_.end(), [&](const auto& right) {
+			return right.milestone == token.killMilestone && right.state == SceneMilestonePickupState::Consumed;
+		})) return false;
+		if (!milestonePickupMode_) resolvedMilestones_ = token.killMilestone;
+		if (!milestonePickupMode_ && resolvedMilestones_ < kills_ / killsPerUpgrade_) {
+			upgradeToken_.killMilestone = resolvedMilestones_ + 1;
+			upgradeToken_.selectionSerial = ++nextSelectionSerial_;
+			return true;
+		}
+	}
+	state_ = token.killMilestone ? SceneGameFlowState::PhaseActive : SceneGameFlowState::PhaseGap;
+	stateElapsedSeconds_ = 0; timerRunning_ = true; gameplayAllowed_ = true;
 	upgradeToken_ = {}; upgradePanel_ = 0; upgradePool_.clear(); return true;
 }
+
+bool SceneGameFlowSystem::RecordKill(uint64_t enemyRoot, uint64_t activation, const Vector3& deathPosition) {
+	if (!killMilestones_ || !IsPhaseActive() || !enemyRoot || kills_ >= milestoneKillTarget_) return false;
+	auto [last, inserted] = lastKillActivations_.try_emplace(enemyRoot, activation);
+	if (!inserted && activation <= last->second) return false;
+	last->second = activation;
+	++kills_;
+	if (milestonePickupMode_ && !milestoneUpgradesDisabled_ && kills_ < milestoneKillTarget_ && kills_ % killsPerUpgrade_ == 0)
+		milestonePickupRights_.push_back({kills_ / killsPerUpgrade_, deathPosition});
+	return true;
+}
+
+std::optional<SceneMilestoneHudProgress> SceneGameFlowSystem::GetMilestoneHudProgress() const {
+	if (!killMilestones_ || milestoneKillTarget_ == 0 ||
+		(!IsPhaseActive() && !IsAwaitingUpgrade() && state_ != SceneGameFlowState::ResultDelay)) return std::nullopt;
+	return SceneMilestoneHudProgress{milestoneKillTarget_, GetRemainingMilestoneKills(), static_cast<uint64_t>(killsPerUpgrade_)};
+}
+
+std::optional<uint64_t> SceneGameFlowSystem::RemainingToNextMilestonePickup() const {
+	if (!milestonePickupMode_ || milestoneUpgradesDisabled_ || !HoldsCombatEffects()) return std::nullopt;
+	const auto remaining = killsPerUpgrade_ - kills_ % killsPerUpgrade_;
+	return remaining < GetRemainingMilestoneKills() ? std::optional<uint64_t>(remaining) : std::nullopt;
+}
+
+void SceneGameFlowSystem::SetMilestonePickupPlaced(uint64_t milestone, bool placed) {
+	for (auto& right : milestonePickupRights_) {
+		if (right.milestone != milestone) continue;
+		if (placed && right.state == SceneMilestonePickupState::Pending) right.state = SceneMilestonePickupState::OnGround;
+		if (!placed && right.state == SceneMilestonePickupState::OnGround) right.state = SceneMilestonePickupState::Pending;
+		return;
+	}
+}
+
+bool SceneGameFlowSystem::BeginMilestonePickup(const SceneDocument& document, uint64_t instance, uint64_t milestone) {
+	if (!milestonePickupMode_ || milestoneUpgradesDisabled_ || !IsPhaseActive() || !GetRemainingMilestoneKills() ||
+		!instance || document.GetContentGeneration() != documentGeneration_) return false;
+	const auto* root = document.FindEntity(directorEntityId_);
+	const auto* director = root ? SceneEntityQuery::FindEnabledComponent(*root, "GameFlowDirector") : nullptr;
+	if (!director || !SceneEntityQuery::IsEntityActiveInHierarchy(document, *root) || !director->gameFlowUpgradeSelectionPanelEntityId)
+		return false;
+	for (auto& right : milestonePickupRights_) {
+		if (right.milestone != milestone || right.state != SceneMilestonePickupState::OnGround) continue;
+		right.state = SceneMilestonePickupState::Selecting;
+		upgradeToken_ = {instance, documentGeneration_, directorEntityId_, ++nextSelectionSerial_, {}, milestone};
+		upgradePanel_ = director->gameFlowUpgradeSelectionPanelEntityId;
+		upgradePool_ = director->gameFlowMilestoneUpgradePool;
+		state_ = SceneGameFlowState::UpgradeSelection;
+		timerRunning_ = gameplayAllowed_ = false;
+		return true;
+	}
+	return false;
+}
+
+void SceneGameFlowSystem::CommitMilestonePickup(const SceneUpgradeToken& token) {
+	if (!milestonePickupMode_ || !IsAwaitingUpgrade() || token != upgradeToken_) return;
+	for (auto& right : milestonePickupRights_)
+		if (right.milestone == token.killMilestone && right.state == SceneMilestonePickupState::Selecting)
+			right.state = SceneMilestonePickupState::Consumed;
+}
+
+void SceneGameFlowSystem::EndCombatOnDefeat() {
+	if (!killMilestones_) return;
+	milestonePickupRights_.clear();
+	upgradeToken_ = {};
+	upgradePanel_ = 0;
+	upgradePool_.clear();
+	milestoneUpgradesDisabled_ = true;
+	timerRunning_ = false;
+	gameplayAllowed_ = false;
+	state_ = SceneGameFlowState::Inactive;
+}
+
+void SceneGameFlowSystem::FailUpgrade(const std::string& issue) {
+	if (!killMilestones_) {
+		Fail(ScenePreparationDiagnosticCode::InvalidReference, issue);
+		return;
+	}
+	if (milestonePickupMode_) {
+		for (auto& right : milestonePickupRights_)
+			if (right.milestone == upgradeToken_.killMilestone && right.state == SceneMilestonePickupState::Selecting)
+				right.state = SceneMilestonePickupState::OnGround;
+	} else milestoneUpgradesDisabled_ = true;
+	upgradeToken_ = {};
+	upgradePanel_ = 0;
+	upgradePool_.clear();
+	state_ = SceneGameFlowState::PhaseActive;
+	timerRunning_ = gameplayAllowed_ = true;
+	diagnostic_ = {ScenePreparationDiagnosticCode::InvalidReference, documentGeneration_, directorEntityId_,
+		++diagnosticSerial_, issue};
+}
+
 void SceneGameFlowSystem::Clear() {
 	upgradeToken_ = {}; upgradePanel_ = 0; upgradePool_.clear();
 	state_ = SceneGameFlowState::Inactive;
@@ -314,5 +618,12 @@ void SceneGameFlowSystem::Clear() {
 	stateElapsedSeconds_ = 0.0f;
 	timerRunning_ = false;
 	gameplayAllowed_ = true;
+	killMilestones_ = milestoneUpgradesDisabled_ = false;
+	kills_ = resolvedMilestones_ = milestonePlayerId_ = milestoneKillTarget_ = 0;
+	killsPerUpgrade_ = 1;
+	lastKillActivations_.clear();
+	milestonePickupMode_ = false;
+	milestonePickupPrefab_.clear();
+	milestonePickupRights_.clear();
 	// 診断serialは同じRuntimeScene内の再開始でも単調に保つ。
 }

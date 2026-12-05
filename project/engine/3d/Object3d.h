@@ -1,5 +1,6 @@
 // 役割: モデルインスタンスのTransform、材質、Animation状態、描画を管理する。
 #pragma once
+#include <optional>
 #include "../scene/SceneRuntimePreparation.h"
 #include <cstdint>
 #include <string>
@@ -108,9 +109,21 @@ public: //公開メンバ関数
 	// GPU前frame完了後・当該frameの最初の影描画前に呼ぶ。SetModelで専用状態を解除。
 	// texture同keyの差替え検出/資源保持は延期。拒否時は既存表示を保持する。
 	bool ApplyReplayPose(const ReplayPose& pose);
+	// 事前準備した剛体破片にだけ適用。材質順は原本と同じで末尾の断面材質は個別に保持する。
+	bool ApplyRigidFracturePose(const ReplayPose& source, const Matrix4x4& world);
+	// 命中時刻のObject Worldへ、確定済みの剛体モデルルートと表示差分を合成する。
+	bool TryResolveRigidFractureWorld(const Matrix4x4& objectWorld, Matrix4x4& out) const;
+	// Main Update専用。前の描画完了後、次の影と主ビューより前に両パスで使うWorldを置く。
+	void SetRigidFractureWorld(const Matrix4x4& world);
 
 	// 新規の表示専用instanceだけ。失敗したinstanceは描画せず破棄する。cacheをLoadしない。
-	bool TryInitializeReplay(Object3dCommon* common, const ReplayPose& pose);
+	bool TryInitializeReplay(Object3dCommon* common, const ReplayPose& pose, bool useDefaultCamera = true);
+	// 確定した表示Worldと、cache内のローカル境界だけを読む。
+	bool TryGetAfterimageGeometry(Matrix4x4& world, Vector3& minimum, Vector3& maximum) const;
+	// 表示専用Object一枠のD3D割当サイズ。共有モデル・テクスチャを含まない。
+	bool EstimateAfterimageGpuBytes(uint64_t& bytes) const;
+	// ReplayPoseを適用済みの専用枠を、主HDRへ深度読取のみで描く。
+	void DrawAfterimage(const Camera& view, float opacity);
 
 	//初期化
 	// main専用。公開済み資源を借用し、Readyまで描画しない。
@@ -128,8 +141,20 @@ public: //公開メンバ関数
 	void Draw();
 	// この描画だけに適用する画素被覆率。材質と影の状態には保存しない。
 	void DrawWithCoverage(float coverage);
+	// 分離可能なガラスを通常物から外し、透過順の位置で一度だけ提出する。
+	bool HasVendingGlassSubset() const;
+	void DrawWithoutVendingGlass();
+	void DrawVendingGlass();
+	// 代表点のビュー空間Zを返す。境界またはガラス用PSOが未準備ならfalse。
+	bool TryGetFadeSortDepth(const Matrix4x4& view, bool glass, float& depth) const;
+	// 通常と同じ材質・姿勢を提出し、補助パスでは計算済みの頂点を使う。
+	void DrawForOcclusion(Object3dCommon::OcclusionPass pass, bool tag, float coverage = 1.0f);
+	bool HasDrawableModel() const { return model != nullptr; }
 	// Editorのstatic mesh虚像専用。通常alpha/Depth test、Depthへの書込みなし。
 	void DrawEditorGhost();
+	// モデルが一致する編集専用Objectのスキニングパレットに、評価済みの骨姿勢を転送する。
+	// Update後・Draw前に呼ぶ。Skeletonを借りるのは呼出中のみで、ゲームの再生器には登録しない。
+	bool ApplyEditorSkinPose(const Model& expectedModel, const Skeleton& pose);
 	void DrawShadow(const Matrix4x4& lightViewProjection);
 	void DrawSkeletonDebug(
 		bool drawJointNames = false,
@@ -170,6 +195,12 @@ public: //公開メンバ関数
 	void SetAnimationPlaying(bool isPlaying) {
 		animationPlayer_.SetPlaying(isPlaying);
 	}
+	// モデルに対応する素材だけを個体に取り込む。再読込で一覧と再生時刻をリセットする。
+	void SetAnimatorBoneClips(const std::string& modelPath, const std::vector<std::string>& paths);
+	void ClearAnimationSelection() {
+		animationPlayer_.ClearSelection();
+		animationPoseDirty_ = true;
+	}
 	void SetAnimationLoop(bool isLooping) { animationPlayer_.SetLooping(isLooping); }
 	void SetAnimationSpeed(float speed) { animationPlayer_.SetSpeed(speed); }
 	void SetAnimationTime(float time) {
@@ -186,6 +217,10 @@ public: //公開メンバ関数
 			transitionDuration,
 			restart
 		);
+		if (played) {
+			CancelWeaponBreakLocomotionReturn();
+			locomotionReturn_.reset();
+		}
 		animationPoseDirty_ |= played;
 		return played;
 	}
@@ -217,6 +252,8 @@ public: //公開メンバ関数
 	const Transform& GetTransform() const { return transform; }
 	Transform& GetTransform() { return transform; }
 	const Matrix4x4& GetWorldMatrix() const { return objectWorldMatrix_; }
+	// 描画に提出するモデル→ワールドを値で取得する。未確定・非有限のPoseは返さない。
+	bool TryGetRenderWorldMatrix(Matrix4x4& out) const;
 	bool HasAnimation() const;
 	bool IsAnimationEnabled() const { return animationPlayer_.IsEnabled(); }
 	bool IsAnimationPlaying() const { return animationPlayer_.IsPlaying(); }
@@ -231,6 +268,20 @@ public: //公開メンバ関数
 		return animationPlayer_.GetCurrentClipIndex();
 	}
 	const std::string& GetAnimationClipName(size_t clipIndex) const;
+	// 独立した通常移動のループ。攻撃サンプルと既存Animatorの時計を変更しない。
+	bool AdvanceLocomotionPose(size_t clipIndex, float rate, float deltaTime, float transitionDuration);
+	// 上位姿勢に譲る時は最後の攻撃サンプルを復帰Blendに残す。
+	bool ClearLocomotionPose(bool preserveReturnPose = false);
+	// 攻撃時計の絶対秒で骨姿勢だけを差し替える。通常Animatorの選択・時計は継続する。
+	// nullptrは解除。normalizedTimeならclipの長さに対する0..1で指定し、選択成功時だけtrue。
+	bool SampleAttackBody(const std::string* clipName, float time, bool normalizedTime = false);
+	// 破壊で攻撃を終了したPoseを、次の有効な通常移動Blendが始まるまで見た目に保つ。
+	void BeginWeaponBreakLocomotionReturn();
+	// 新しい上位姿勢が入った場合だけ、進行中または開始待ちの破壊Blendを破棄する。
+	void CancelWeaponBreakLocomotionReturn();
+	// 一時判定専用。GPU更新や再生器の変更を伴わずモデル局所の骨姿勢を評価する。
+	bool SampleJointLocalForContact(const std::string& joint, const std::string& attackClip,
+		float attackTime, float deltaTime, Matrix4x4& result) const;
 	AnimationBlendCurve GetAnimationBlendCurve() const {
 		return animationPlayer_.GetBlendCurve();
 	}
@@ -242,7 +293,9 @@ public: //公開メンバ関数
 		Matrix4x4& worldMatrix
 	) const;
 private: //非公開メンバ関数
-	void DrawInternal(bool editorGhost, float coverage);
+	enum class MainMaterialPass { Normal, WithoutGlass, GlassOnly };
+	void DrawInternal(bool editorGhost, float coverage, std::optional<Object3dCommon::OcclusionPass> occlusion = {},
+		bool tag = false, MainMaterialPass materialPass = MainMaterialPass::Normal, float afterimageOpacity = 0.0f);
 
 	//座標変換行列用リソース作成関数
 	void CreateTransformationMatrixResource();
@@ -253,6 +306,7 @@ private: //非公開メンバ関数
 	void UpdateMaterialResources();
 	void UpdateMaterialResource(size_t index);
 	void UpdateAnimationPose();
+	bool ApplyLocomotionPose(Skeleton& pose, float extraTime = 0.0f) const;
 	void DispatchSkinningIfNeeded();
 	void UpdateInternal();
 private://メンバ変数
@@ -301,6 +355,12 @@ private://メンバ変数
 	std::string environmentTextureFilePath_;
 	AnimationPlayer animationPlayer_;
 	bool animationPoseDirty_ = true;
+	std::optional<size_t> attackBodyClip_;
+	float attackBodyTime_ = 0;
+	struct LocomotionSample { size_t clip; float seconds, rate; };
+	std::optional<LocomotionSample> locomotionPose_, locomotionFrom_, locomotionReturn_;
+	bool weaponBreakLocomotionReturn_ = false;
+	float locomotionBlendElapsed_ = 0.0f, locomotionBlendDuration_ = 0.0f;
 	// Skinning出力は姿勢が変化した時だけ更新し、同一フレームの各描画パスで共有する。
 	bool skinningDispatchPending_ = true;
 	D3D12_GPU_DESCRIPTOR_HANDLE textureOverrideHandle_{};

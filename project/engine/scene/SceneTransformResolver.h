@@ -8,6 +8,8 @@ class SceneDocument;
 struct SceneEntity;
 
 namespace SceneTransformResolver {
+	// 演出根の制作オフセットにだけ着弾面を合成する。保存するローカルTRSは書き換えない。
+	QuaternionTransform ResolveVisualLocalTransform(const SceneDocument& document, const SceneEntity& entity);
 	Transform ResolveScene2DTransform(
 		const SceneDocument& document,
 		const SceneEntity& entity

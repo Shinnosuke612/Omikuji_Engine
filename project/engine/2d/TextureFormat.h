@@ -58,6 +58,7 @@ inline std::string NormalizeExtension(std::string extension) {
 	return extension;
 }
 
+// ドットの有無と大文字・小文字を吸収する。未対応なら nullptr、対応時は静的な対応表の要素を返す。
 inline const Descriptor* FindByExtension(const std::string& extension) {
 	const std::string normalized = NormalizeExtension(extension);
 	const auto found = std::find_if(
@@ -70,10 +71,12 @@ inline const Descriptor* FindByExtension(const std::string& extension) {
 	return found == kFormats.end() ? nullptr : &(*found);
 }
 
+// パスの末尾の拡張子で検索する。ファイルの存在や内容は確認しない。
 inline const Descriptor* FindByPath(const std::filesystem::path& path) {
 	return FindByExtension(path.extension().string());
 }
 
+// 拡張子が対応表にあるかを判定する。画像がデコードできるかは判定しない。
 inline bool IsSupportedTexturePath(const std::filesystem::path& path) {
 	return FindByPath(path) != nullptr;
 }

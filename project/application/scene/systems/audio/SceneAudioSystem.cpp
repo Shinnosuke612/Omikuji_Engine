@@ -74,6 +74,32 @@ namespace {
 			component.audioSpatialMode == "ThreeDStereoArea";
 	}
 
+	float DopplerScale(const SceneComponent& component) {
+		if (component.audioStreamFromDisk || (component.audioSpatialMode != "ThreeD" &&
+			component.audioSpatialMode != "ThreeDPointDownmix") || !std::isfinite(component.audioDopplerScale)) return 0.0f;
+		return std::clamp(component.audioDopplerScale, 0.0f, 1.0f);
+	}
+
+	bool FinitePosition(const Vector3& p) {
+		return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+	}
+
+	bool AffectedByPoseChange(const SceneDocument& document, uint64_t entity,
+		const std::unordered_set<uint64_t>& discontinuities) {
+		if (discontinuities.empty()) return false;
+		for (size_t i = 0; entity && i < document.GetEntities().size(); ++i) {
+			if (discontinuities.contains(entity)) return true;
+			const auto* node = document.FindEntity(entity);
+			entity = node ? node->parentId : 0;
+		}
+		return false;
+	}
+
+	std::optional<Vector3> Velocity(const Vector3& now, const Vector3& previous, float elapsed) {
+		const auto velocity = Math::Multiply(Math::Subtract(now, previous), 1.0f / elapsed);
+		return FinitePosition(velocity) ? std::optional<Vector3>{velocity} : std::nullopt;
+	}
+
 	bool IsStreamCompatible(const SceneComponent& component) {
 		return component.audioStreamFromDisk &&
 			component.audioSpatialMode == "TwoD" && component.audioBus == "BGM";
@@ -99,6 +125,7 @@ void SceneAudioSystem::Preload(
 		binding.streamFromDisk != component.audioStreamFromDisk
 	) {
 		Audio::GetInstance()->SoundStop(binding.handle);
+		binding.previousPosition.reset();
 		binding.clip.reset();
 		binding.clipPath = component.audioClipPath;
 		binding.spatialMode = component.audioSpatialMode;
@@ -141,6 +168,8 @@ Audio::PlaybackHandle SceneAudioSystem::Play(
 	const SceneComponent& component,
 	Binding& binding
 ) {
+	binding.previousPosition.reset();
+	binding.initialSpatialPending = false;
 	if (component.audioClipPath.empty()) {
 		return {};
 	}
@@ -170,9 +199,11 @@ Audio::PlaybackHandle SceneAudioSystem::Play(
 	) {
 		return {};
 	}
+	binding.initialSpatialPending = component.audioPlayOnEnable && UsesSpatialPlayback(component);
 	return Audio::GetInstance()->PlayAudioClip(clip, {
 		ToAudioBus(component.audioBus), component.audioVolume,
-		component.audioPitch, component.audioLoop, true
+		component.audioPitch, component.audioLoop, true, DopplerScale(component) > 0.0f,
+		binding.initialSpatialPending
 	});
 }
 
@@ -180,17 +211,28 @@ void SceneAudioSystem::Sync(
 	const SceneDocument& document,
 	bool playing,
 	uint64_t sceneOwnerId,
-	bool activeScene
+	bool activeScene,
+	bool finalPose
 ) {
-	if (sceneOwnerId_ != 0 && sceneOwnerId_ != sceneOwnerId) {
+	if ((sceneOwnerId_ && sceneOwnerId_ != sceneOwnerId) ||
+		(documentGeneration_ && documentGeneration_ != document.GetContentGeneration())) {
 		Clear();
 	}
 	sceneOwnerId_ = sceneOwnerId;
+	documentGeneration_ = document.GetContentGeneration();
 	if (activeScene_ && !activeScene && sceneOwnerId_ != 0) {
+		StopAttackSfx();
 		Audio::GetInstance()->ReleasePersistentBgmOwner(sceneOwnerId_);
 	}
 	if (activeScene_ != activeScene) {
 		playSessionStarted_ = false;
+		ResetSpatialHistory();
+		for (auto& [key, binding] : bindings_) {
+			if (binding.playOnEnable) {
+				Audio::GetInstance()->SoundStop(binding.handle);
+				binding.wasActive = false;
+			}
+		}
 	}
 	activeScene_ = activeScene;
 	if (!playing) {
@@ -208,6 +250,7 @@ void SceneAudioSystem::Sync(
 			Binding& binding = bindings_[key];
 			binding.entityId = entity.id;
 			binding.componentLocalId = component.localId;
+			binding.playOnEnable = component.audioPlayOnEnable;
 			const bool wasPersistent = binding.persistent;
 			binding.persistent = IsPersistentBgm(component, activeScene_);
 			if (wasPersistent && !binding.persistent) {
@@ -215,8 +258,14 @@ void SceneAudioSystem::Sync(
 			}
 			const bool active = component.enabled &&
 				SceneEntityQuery::IsEntityActiveInHierarchy(document, entity);
-			if (active) {
+			if (active || (binding.playOnEnable && component.enabled)) {
 				Preload(component, binding);
+			}
+			// ActiveトラックとEventの最終結果を待つ。旧PlayOnStartは従来の先行Syncを使う。
+			if (binding.playOnEnable && !finalPose && !(binding.persistent && component.audioPlayOnStart)) continue;
+			if (!active) {
+				binding.previousPosition.reset();
+				Audio::GetInstance()->ResetSpatialPitch(binding.handle);
 			}
 			if (!active && binding.wasActive && component.audioStopOnDisable) {
 				if (binding.persistent) {
@@ -225,17 +274,27 @@ void SceneAudioSystem::Sync(
 					Audio::GetInstance()->SoundStop(binding.handle);
 				}
 			}
-			if (active && !playSessionStarted_ && component.audioPlayOnStart) {
+			const bool playOnStart = !playSessionStarted_ && component.audioPlayOnStart;
+			const bool playOnEnable = finalPose && activeScene_ && binding.playOnEnable && !binding.wasActive;
+			if (active && (!binding.playOnEnable || !binding.explicitRequest) && (playOnStart || playOnEnable)) {
 				if (binding.persistent) {
-					if (!persistentPlayOnStart) {
+					if (playOnEnable) {
+						Audio::GetInstance()->ResolvePersistentBgm({
+							sceneOwnerId_, key, component.audioClipPath,
+							{ToAudioBus(component.audioBus), component.audioVolume, component.audioPitch, component.audioLoop, true},
+							component.audioBgmFadeSeconds
+						});
+					} else if (!persistentPlayOnStart) {
 						persistentPlayOnStart = &component;
 						persistentPlayOnStartKey = key;
 					}
 				} else {
+					if (playOnEnable) Audio::GetInstance()->SoundStop(binding.handle);
 					binding.handle = Play(component, binding);
 				}
 			}
 			binding.wasActive = active;
+			if (finalPose) binding.explicitRequest = false;
 		}
 	}
 	for (auto iterator = bindings_.begin(); iterator != bindings_.end();) {
@@ -272,10 +331,15 @@ void SceneAudioSystem::Sync(
 	playSessionStarted_ = true;
 }
 
-void SceneAudioSystem::UpdateSpatial(
-	const SceneDocument& document,
-	const Camera* camera
-) {
+bool SceneAudioSystem::ListenerSample::SameSource(const ListenerSample& other) const {
+	return camera == other.camera && entity == other.entity && component == other.component &&
+		cameraEntity == other.cameraEntity && cameraPath == other.cameraPath &&
+		cameraFollowOwner == other.cameraFollowOwner && hybrid == other.hybrid && firstPerson == other.firstPerson;
+}
+
+void SceneAudioSystem::UpdateSpatial(const SceneDocument& document, const Camera* camera, float elapsedSeconds,
+	uint64_t cameraEntity, uint64_t cameraPath, uint64_t cameraFollowOwner, bool firstPerson,
+	const std::unordered_set<uint64_t>& discontinuities) {
 	const SceneEntity* listenerEntity = nullptr;
 	const SceneComponent* listenerComponent = nullptr;
 	for (const SceneEntity& entity : document.GetEntities()) {
@@ -294,6 +358,8 @@ void SceneAudioSystem::UpdateSpatial(
 	}
 
 	if (!camera && (!listenerComponent || listenerComponent->audioListenerMode != "Entity")) {
+		ResetSpatialHistory();
+		ResumePoseAudio();
 		return;
 	}
 	SpatialPose listener = camera
@@ -311,10 +377,30 @@ void SceneAudioSystem::UpdateSpatial(
 		}
 	}
 
+	if (!FinitePosition(listener.position)) {
+		// 無効な標本をパンへ渡さず、直前の定位のまま音程を戻す。
+		ResetSpatialHistory();
+		ResumePoseAudio();
+		return;
+	}
+	const bool entityPosition = listenerComponent &&
+		(listenerComponent->audioListenerMode == "Entity" || listenerComponent->audioListenerMode == "Hybrid");
+	const bool usesCamera = !entityPosition || listenerComponent->audioListenerMode == "Hybrid";
+	const ListenerSample current{listener.position, usesCamera ? camera : nullptr,
+		listenerEntity ? listenerEntity->id : 0, listenerComponent ? listenerComponent->localId : 0,
+		usesCamera ? cameraEntity : 0, usesCamera ? cameraPath : 0, usesCamera ? cameraFollowOwner : 0,
+		entityPosition && usesCamera, usesCamera && firstPerson};
+	const bool listenerCut = (entityPosition && AffectedByPoseChange(document, current.entity, discontinuities)) ||
+		(usesCamera && (AffectedByPoseChange(document, cameraEntity, discontinuities) ||
+			AffectedByPoseChange(document, cameraPath, discontinuities) ||
+			AffectedByPoseChange(document, cameraFollowOwner, discontinuities)));
+	const auto listenerVelocity = !poseAudioSuspended_ && previousListener_ &&
+		current.SameSource(*previousListener_) && !listenerCut && std::isfinite(elapsedSeconds) && elapsedSeconds > 0.0f
+		? Velocity(listener.position, previousListener_->position, elapsedSeconds) : std::nullopt;
+	previousListener_ = current;
+
 	for (const SceneEntity& entity : document.GetEntities()) {
-		const SpatialPose emitter = MakePose(
-			SceneTransformResolver::ResolveSceneWorldMatrix(document, entity)
-		);
+		std::optional<SpatialPose> emitter;
 		for (const SceneComponent& component : entity.components) {
 			if (
 				component.type != "AudioSource" ||
@@ -328,21 +414,63 @@ void SceneAudioSystem::UpdateSpatial(
 			if (found == bindings_.end() || !found->second.handle.IsValid()) {
 				continue;
 			}
-			Audio::GetInstance()->SetSpatialParameters(found->second.handle, {
+			if (!emitter) emitter = MakePose(SceneTransformResolver::ResolveSceneWorldMatrix(document, entity));
+			auto& binding = found->second;
+			if (!FinitePosition(emitter->position)) {
+				binding.previousPosition.reset();
+				Audio::GetInstance()->ResetSpatialPitch(binding.handle);
+				continue;
+			}
+			const float doppler = DopplerScale(component);
+			const auto emitterVelocity = doppler > 0.0f && listenerVelocity && binding.previousPosition &&
+				!AffectedByPoseChange(document, entity.id, discontinuities)
+				? Velocity(emitter->position, *binding.previousPosition, elapsedSeconds) : std::nullopt;
+			binding.previousPosition = doppler > 0.0f ? std::optional<Vector3>{emitter->position} : std::nullopt;
+			const bool localized = Audio::GetInstance()->SetSpatialParameters(binding.handle, {
 				listener.position,
 				listener.front,
 				listener.top,
-				emitter.position,
-				emitter.front,
-				emitter.top,
+				emitter->position,
+				emitter->front,
+				emitter->top,
 				component.audioMinimumDistance,
 				component.audioMaximumDistance,
 				component.audioSpatialMode == "ThreeDStereoArea"
 					? AudioSpatialLayout::StereoArea
 					: AudioSpatialLayout::Point,
-				component.audioStereoAreaWidth
+				component.audioStereoAreaWidth,
+				listenerVelocity.value_or(Vector3{}), emitterVelocity.value_or(Vector3{}),
+				emitterVelocity ? doppler : 0.0f
 			});
+			if (localized) binding.initialSpatialPending = false;
 		}
+	}
+	ResumePoseAudio();
+}
+
+void SceneAudioSystem::ResetSpatialHistory() {
+	previousListener_.reset();
+	for (auto& [key, binding] : bindings_) {
+		binding.previousPosition.reset();
+		Audio::GetInstance()->ResetSpatialPitch(binding.handle);
+	}
+}
+
+void SceneAudioSystem::SuspendPoseAudio() {
+	if (poseAudioSuspended_) return;
+	poseAudioSuspended_ = true;
+	ResetSpatialHistory();
+	for (auto& [key, binding] : bindings_) {
+		if (binding.playOnEnable) Audio::GetInstance()->SetScenePlaybackSuspended(binding.handle, true);
+	}
+}
+
+void SceneAudioSystem::ResumePoseAudio() {
+	// 新規の飛行Voiceも、初回の定位と音程を反映した後で開始する。
+	poseAudioSuspended_ = false;
+	for (auto& [key, binding] : bindings_) {
+		if (binding.playOnEnable && !binding.initialSpatialPending)
+			Audio::GetInstance()->SetScenePlaybackSuspended(binding.handle, false);
 	}
 }
 
@@ -400,6 +528,8 @@ bool SceneAudioSystem::ApplyRequests(const SceneDocument& document, const std::v
 		const uint64_t bindingKey = MakeBindingKey(entity->id, component->localId);
 		binding.entityId = entity->id;
 		binding.componentLocalId = component->localId;
+		binding.playOnEnable = component->audioPlayOnEnable;
+		binding.explicitRequest = true;
 		binding.persistent = IsPersistentBgm(*component, activeScene_);
 		if (request.type == SceneAudioRequestType::Play) {
 			if (binding.persistent) {
@@ -420,9 +550,13 @@ bool SceneAudioSystem::ApplyRequests(const SceneDocument& document, const std::v
 			if (binding.persistent) Audio::GetInstance()->StopPersistentBgm(sceneOwnerId_, bindingKey);
 			else Audio::GetInstance()->SoundStop(binding.handle);
 		} else if (request.type == SceneAudioRequestType::Pause) {
+			binding.previousPosition.reset();
+			Audio::GetInstance()->ResetSpatialPitch(binding.handle);
 			if (binding.persistent) Audio::GetInstance()->PausePersistentBgm(sceneOwnerId_, bindingKey);
 			else Audio::GetInstance()->Pause(binding.handle);
 		} else if (request.type == SceneAudioRequestType::Resume) {
+			binding.previousPosition.reset();
+			Audio::GetInstance()->ResetSpatialPitch(binding.handle);
 			if (binding.persistent) Audio::GetInstance()->ResumePersistentBgm(sceneOwnerId_, bindingKey);
 			else Audio::GetInstance()->Resume(binding.handle);
 		}
@@ -430,13 +564,33 @@ bool SceneAudioSystem::ApplyRequests(const SceneDocument& document, const std::v
 	return accepted;
 }
 
+void SceneAudioSystem::PlayAttackSfx(const std::string& clipPath) {
+	if (!activeScene_ || !playSessionStarted_ || clipPath.empty()) return;
+	auto* audio = Audio::GetInstance();
+	std::erase_if(attackVoices_, [&](const Audio::PlaybackHandle& handle) { return !audio->IsPlaying(handle); });
+	auto [clip, inserted] = attackClips_.try_emplace(clipPath);
+	if (inserted) clip->second = audio->LoadAudioFile(clipPath.c_str());
+	if (clip->second) {
+		const auto voice = audio->PlayAudioClip(clip->second, {AudioBus::SFX});
+		if (voice.IsValid()) attackVoices_.push_back(voice);
+	}
+}
+
+void SceneAudioSystem::StopAttackSfx() {
+	for (auto& voice : attackVoices_) Audio::GetInstance()->SoundStop(voice);
+	attackVoices_.clear();
+}
+
 void SceneAudioSystem::PrepareForSceneTransition() {
+	StopAttackSfx();
 	if (sceneOwnerId_ != 0) {
 		Audio::GetInstance()->BeginPersistentBgmSceneTransition(sceneOwnerId_);
 	}
 }
 
 void SceneAudioSystem::Clear() {
+	StopAttackSfx();
+	attackClips_.clear();
 	for (auto& [key, binding] : bindings_) {
 		Audio::GetInstance()->SoundStop(binding.handle);
 	}
@@ -444,6 +598,9 @@ void SceneAudioSystem::Clear() {
 		Audio::GetInstance()->ReleasePersistentBgmOwner(sceneOwnerId_);
 	}
 	bindings_.clear();
+	previousListener_.reset();
+	poseAudioSuspended_ = false;
+	documentGeneration_ = 0;
 	playSessionStarted_ = false;
 	activeScene_ = false;
 	sceneOwnerId_ = 0;
