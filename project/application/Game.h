@@ -20,6 +20,7 @@
 
 class WeaponTrailRenderer;
 class RaymarchVolumeRenderer;
+class SceneFactory;
 
 class SceneRenderTarget;
 class FullscreenCopy;
@@ -48,6 +49,8 @@ namespace SceneTransitionAsset { struct LoadLinkedAsset; }
 // 通常の起動入口は継承した Run()。初期化からフレームループ、終了処理まで Framework が順に呼び出す。
 class Game : public Framework {
 	GameCameraPreferences cameraPreferences_;
+	// SceneManagerへ貸し出すFactory。SceneとBootstrapより長く保持する。
+	std::unique_ptr<SceneFactory> sceneFactory_;
 public:
 	Game();
 	~Game() override;

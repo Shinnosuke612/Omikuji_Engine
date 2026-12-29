@@ -17,7 +17,6 @@
 #include "../audio/Audio.h"
 #include "../audio/MediaFoundationRuntime.h"
 #include "../debug/DebugRenderer.h"
-#include "../scene/AbstractSceneFactory.h"
 
 #include <algorithm>
 
@@ -134,9 +133,6 @@ void Framework::Update() {
 	// EditorのFrame開始は、GameがPlay/Stop/Pauseの入力を確定した後に行う。
 }
 void Framework::Finalize() {
-	delete sceneFactory_;
-	sceneFactory_ = nullptr;
-
 #if defined(_DEBUG) || defined(DEVELOPMENT)
 	DebugRenderer::GetInstance()->Finalize();
 

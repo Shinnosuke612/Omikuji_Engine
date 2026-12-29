@@ -1230,7 +1230,7 @@ void Game::Initialize() {
 		return;
 	}
 	cameraPreferences_.Load();
-	sceneFactory_ = new SceneFactory(cameraPreferences_);
+	sceneFactory_ = std::make_unique<SceneFactory>(cameraPreferences_);
 	std::string bootstrapError;
 	const auto configuration = GetCurrentBuildConfiguration();
 	const auto configuredMode = sceneCatalog_->GetStartupMode(configuration);
@@ -1243,7 +1243,7 @@ void Game::Initialize() {
 		editorBootstrap_ = new EditorBootstrap();
 		if (!editorBootstrap_->Initialize(
 			sceneCatalog_,
-			sceneFactory_,
+			sceneFactory_.get(),
 			*startScene,
 			bootstrapError
 		)) {
@@ -1263,7 +1263,7 @@ void Game::Initialize() {
 		runtimeBootstrap_ = new RuntimeBootstrap();
 		if (!runtimeBootstrap_->Initialize(
 			sceneCatalog_,
-			sceneFactory_,
+			sceneFactory_.get(),
 			*startScene,
 			bootstrapError
 		)) {
@@ -5551,6 +5551,7 @@ void Game::Finalize() {
 	runtimeBootstrap_ = nullptr;
 	delete sceneCatalog_;
 	sceneCatalog_ = nullptr;
+	sceneFactory_.reset();
 
 	// Game が所有する描画資源とシーンの破棄を終えてから、共通の描画基盤を終了する。
 	Framework::Finalize();
