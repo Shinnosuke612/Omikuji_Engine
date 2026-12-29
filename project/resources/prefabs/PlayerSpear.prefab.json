@@ -784,6 +784,7 @@
               "loopSafetyTimeout": 0.0,
               "motionEasing": "EaseInOut",
               "name": "Attack3",
+              "weaponBreakMode": "OnHit",
               "recovery": 0.4300000071525574,
               "sideDistance": 0.0,
               "softLockDistance": 18.0,

@@ -1,0 +1,1056 @@
+{
+  "assetId": "b23996ee-a1c3-4657-9456-648fbeacf220",
+  "debug": {
+    "jointAxisLength": 0.05999999865889549,
+    "jointRadius": 0.017999999225139618,
+    "showCameraDirection": false,
+    "showCameraPath": true,
+    "showCameraPathPointCameraDirection": true,
+    "showColliders": false,
+    "showJointAxes": false,
+    "showJointNames": false,
+    "showSkeleton": false
+  },
+  "entities": [
+    {
+      "active": true,
+      "components": [
+        {
+          "active": true,
+          "debugColor": [
+            0.8999999761581421,
+            0.30000001192092896,
+            0.25,
+            1.0
+          ],
+          "debugDrawMode": "Wireframe",
+          "debugSegments": 16,
+          "debugVisible": true,
+          "enabled": true,
+          "isTrigger": false,
+          "layer": 2147483647,
+          "localId": 2,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "shape": "Box",
+          "sizeMultiplier": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "sphereRadius": 0.5,
+          "type": "OBBCollider"
+        },
+        {
+          "bodyType": "Dynamic",
+          "drag": 0.0,
+          "enabled": true,
+          "freezePositionX": false,
+          "freezePositionY": false,
+          "freezePositionZ": false,
+          "friction": 0.0,
+          "gravityScale": 8.0,
+          "localId": 3,
+          "mass": 1.0,
+          "maxFallSpeed": 60.0,
+          "restitution": 0.0,
+          "type": "PhysicsBody",
+          "useGravity": true,
+          "velocity": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "enabled": true,
+          "flags": [],
+          "localId": 4,
+          "stats": [
+            {
+              "displayName": "HP",
+              "id": "hp",
+              "initial": 60.0,
+              "max": 60.0,
+              "min": 0.0
+            },
+            {
+              "displayName": "Poise",
+              "id": "poise",
+              "initial": 15.0,
+              "max": 15.0,
+              "min": 0.0
+            }
+          ],
+          "type": "StatSet"
+        },
+        {
+          "enabled": true,
+          "localId": 5,
+          "name": "Enemy",
+          "type": "Faction"
+        },
+        {
+          "attackActiveTime": 0.25,
+          "attackAnimationClip": 0,
+          "attackCooldown": 1.2000000476837158,
+          "attackHitBoxEntityId": 3,
+          "attackHitBoxEntityName": "SimpleEnemyAttackHitBox",
+          "attackPrefabAnimationClip": "",
+          "attackRange": 2.299999952316284,
+          "attackRecovery": 0.44999998807907104,
+          "attackWindup": 0.25,
+          "charge": {
+            "aimOffset": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "aimSeconds": 0.4000000059604645,
+            "aimVariation": 0.10000000149011612,
+            "axis": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "backAngle": 15.0,
+            "bodyAnimation": "BrawlerCharge",
+            "chargeOffset": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "cooldownSeconds": 1.0,
+            "cooldownVariation": 0.30000001192092896,
+            "distance": 16.0,
+            "firstWaitSeconds": 0.5,
+            "firstWaitVariation": 0.30000001192092896,
+            "forwardAngle": 25.0,
+            "leanSeconds": 0.10000000149011612,
+            "lockedSeconds": 0.25,
+            "lockedVariation": 0.05000000074505806,
+            "movementEasing": "EaseOut",
+            "pivot": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "poseEnabled": true,
+            "poseEntityId": 4,
+            "recoverySeconds": 0.5,
+            "returnSeconds": 0.25,
+            "speed": 20.0,
+            "startDistance": 0.0
+          },
+          "detectionRange": 60.0,
+          "enabled": true,
+          "healthStatId": "hp",
+          "interruption": {
+            "common": {
+              "combine": "Any",
+              "conditions": [
+                {
+                  "threshold": 10.0,
+                  "type": "SingleHpDamage"
+                }
+              ]
+            },
+            "countWindows": false,
+            "enabled": true,
+            "idleResetSeconds": 0.0,
+            "overrides": [
+              {
+                "enabled": false,
+                "rule": {
+                  "combine": "Any",
+                  "conditions": [
+                    {
+                      "threshold": 3.0,
+                      "type": "HitCount"
+                    }
+                  ]
+                }
+              },
+              {
+                "enabled": false,
+                "rule": {
+                  "combine": "Any",
+                  "conditions": [
+                    {
+                      "threshold": 3.0,
+                      "type": "HitCount"
+                    }
+                  ]
+                }
+              },
+              {
+                "enabled": false,
+                "rule": {
+                  "combine": "Any",
+                  "conditions": [
+                    {
+                      "threshold": 3.0,
+                      "type": "HitCount"
+                    }
+                  ]
+                }
+              }
+            ],
+            "phases": 7
+          },
+          "killRewardMode": "GuaranteedUpgradeDrop",
+          "localId": 6,
+          "loseRange": 60.0,
+          "moveSpeed": 12.0,
+          "movementMode": "PositioningCharge",
+          "positioning": {
+            "acceleration": 8.0,
+            "distance": 4.0,
+            "distanceVariation": 1.0,
+            "orbitRatio": 0.5,
+            "randomizeOnPlay": true,
+            "retreatRatio": 0.6000000238418579,
+            "seed": 1,
+            "spacing": 5.0,
+            "spacingVariation": 0.25,
+            "speedVariation": 0.0,
+            "tolerance": 1.0,
+            "variation": true
+          },
+          "targetEntityId": 0,
+          "targetEntityName": "",
+          "targetMode": "AutoPlayer",
+          "turnSpeed": 8.0,
+          "type": "EnemyBehavior"
+        },
+        {
+          "alignForwardToVelocity": true,
+          "alignmentRadius": 4.0,
+          "alignmentWeight": 0.800000011920929,
+          "attractorEntityId": 0,
+          "attractorTag": "",
+          "attractorWeight": 0.0,
+          "bankingStrength": 0.0,
+          "behaviorName": "LightMeleeEnemy",
+          "boundsEntityId": 0,
+          "boundsName": "",
+          "boundsWeight": 3.0,
+          "cohesionRadius": 5.0,
+          "cohesionWeight": 0.8999999761581421,
+          "enableLighting": true,
+          "enabled": true,
+          "flockAcceleration": 4.0,
+          "flockDecisionInterval": 0.25,
+          "flockTurnRate": 1.5,
+          "forwardAxis": "+Z",
+          "groupName": "LightMeleeEnemies",
+          "localId": 7,
+          "maxSpeed": 3.0,
+          "memberCatchupSpeed": 2.0,
+          "memberCenterFollow": 1.5,
+          "memberJitterFollowSpeed": 2.0,
+          "memberJitterFrequency": 0.8999999761581421,
+          "memberJitterStrength": 0.3499999940395355,
+          "memberJitterUpdateInterval": 0.5,
+          "memberLeashDistance": 4.0,
+          "memberLeashStrength": 1.5,
+          "memberSeparationBlend": 0.5,
+          "memberSeparationUpdateInterval": 0.10000000149011612,
+          "memberSpeedVariation": 0.15000000596046448,
+          "minSpeed": 3.0,
+          "movementMode": "GroundXZ",
+          "neighborLimit": 8,
+          "pitchFromVerticalVelocity": 1.0,
+          "profileName": "LightMelee",
+          "randomSeed": 1,
+          "randomizeSeedOnPlay": true,
+          "rotateAxisX": true,
+          "rotateAxisY": true,
+          "rotateAxisZ": false,
+          "rotationFollowSpeed": 12.0,
+          "schooling": false,
+          "schoolingBlend": 1.0,
+          "schoolingUpdateInterval": 0.0,
+          "schoolingUpdateJitter": 0.0,
+          "separationRadius": 1.5,
+          "separationWeight": 2.200000047683716,
+          "teamHeadingDirection": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "teamHeadingFollowSpeed": 2.5,
+          "teamHeadingFromAverage": true,
+          "teamHeadingWeight": 0.75,
+          "teamRotationFollowSpeed": 4.0,
+          "teamRotationWeight": 0.6000000238418579,
+          "teamSettingsOverride": false,
+          "turnSpeed": 2.5,
+          "type": "AgentBehavior",
+          "useTeamHeading": false,
+          "useTeamRotation": false,
+          "useWaterBounds": false,
+          "visualColor": [
+            0.25,
+            0.75,
+            1.0,
+            1.0
+          ],
+          "wanderChangeInterval": 4.0,
+          "wanderDirectionRange": 1.100000023841858,
+          "wanderStrength": 0.800000011920929,
+          "wanderVerticalRange": 0.18000000715255737
+        },
+        {
+          "clips": [
+            {
+              "duration": 1.0,
+              "loop": true,
+              "name": "Idle",
+              "playOnStart": true,
+              "tracks": [
+                {
+                  "easing": "Linear",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        1.0,
+                        1.0,
+                        1.0
+                      ]
+                    }
+                  ],
+                  "property": "LocalScale",
+                  "targetEntityId": 1,
+                  "targetEntityName": "SimpleEnemy"
+                }
+              ]
+            },
+            {
+              "duration": 0.20000000298023224,
+              "loop": false,
+              "name": "Hit",
+              "playOnStart": false,
+              "tracks": [
+                {
+                  "easing": "EaseOut",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        1.0,
+                        1.0,
+                        1.0
+                      ]
+                    },
+                    {
+                      "time": 0.07999999821186066,
+                      "value": [
+                        1.149999976158142,
+                        0.75,
+                        1.149999976158142
+                      ]
+                    },
+                    {
+                      "time": 0.20000000298023224,
+                      "value": [
+                        1.0,
+                        1.0,
+                        1.0
+                      ]
+                    }
+                  ],
+                  "property": "LocalScale",
+                  "targetEntityId": 1,
+                  "targetEntityName": "SimpleEnemy"
+                }
+              ]
+            },
+            {
+              "duration": 0.44999998807907104,
+              "loop": false,
+              "name": "Dead",
+              "playOnStart": false,
+              "tracks": [
+                {
+                  "easing": "EaseIn",
+                  "keyframes": [
+                    {
+                      "time": 0.0,
+                      "value": [
+                        1.0,
+                        1.0,
+                        1.0
+                      ]
+                    },
+                    {
+                      "time": 0.20000000298023224,
+                      "value": [
+                        1.100000023841858,
+                        0.3499999940395355,
+                        1.100000023841858
+                      ]
+                    },
+                    {
+                      "time": 0.44999998807907104,
+                      "value": [
+                        0.05000000074505806,
+                        0.05000000074505806,
+                        0.05000000074505806
+                      ]
+                    }
+                  ],
+                  "property": "LocalScale",
+                  "targetEntityId": 1,
+                  "targetEntityName": "SimpleEnemy"
+                }
+              ]
+            }
+          ],
+          "enabled": true,
+          "localId": 8,
+          "type": "PrefabAnimator"
+        },
+        {
+          "enabled": true,
+          "initialState": "Idle",
+          "localId": 9,
+          "resetOnDisable": true,
+          "states": [
+            {
+              "actionId": "",
+              "name": "Idle",
+              "parameters": []
+            },
+            {
+              "actionId": "Builtin.ReactionAnimation",
+              "name": "Hit",
+              "parameters": [
+                {
+                  "boolValue": false,
+                  "entityId": 1,
+                  "entityName": "SimpleEnemy",
+                  "floatValue": 0.0,
+                  "intValue": 0,
+                  "name": "AnimationTarget",
+                  "stringValue": "",
+                  "type": "Entity"
+                },
+                {
+                  "boolValue": false,
+                  "entityId": 0,
+                  "entityName": "",
+                  "floatValue": 0.20000000298023224,
+                  "intValue": 0,
+                  "name": "Duration",
+                  "stringValue": "",
+                  "type": "Float"
+                },
+                {
+                  "boolValue": false,
+                  "entityId": 0,
+                  "entityName": "",
+                  "floatValue": 0.0,
+                  "intValue": 0,
+                  "name": "Animation",
+                  "stringValue": "Hit",
+                  "type": "String"
+                },
+                {
+                  "boolValue": false,
+                  "entityId": 0,
+                  "entityName": "",
+                  "floatValue": 0.0,
+                  "intValue": 0,
+                  "name": "ReturnAnimation",
+                  "stringValue": "Idle",
+                  "type": "String"
+                },
+                {
+                  "boolValue": false,
+                  "entityId": 0,
+                  "entityName": "",
+                  "floatValue": 0.0,
+                  "intValue": 0,
+                  "name": "ReturnState",
+                  "stringValue": "Idle",
+                  "type": "String"
+                }
+              ]
+            },
+            {
+              "actionId": "Builtin.DeathAnimation",
+              "name": "Dead",
+              "parameters": [
+                {
+                  "boolValue": false,
+                  "entityId": 1,
+                  "entityName": "SimpleEnemy",
+                  "floatValue": 0.0,
+                  "intValue": 0,
+                  "name": "AnimationTarget",
+                  "stringValue": "",
+                  "type": "Entity"
+                },
+                {
+                  "boolValue": false,
+                  "entityId": 0,
+                  "entityName": "",
+                  "floatValue": 0.0,
+                  "intValue": 0,
+                  "name": "Animation",
+                  "stringValue": "Dead",
+                  "type": "String"
+                }
+              ]
+            }
+          ],
+          "type": "StateMachine"
+        },
+        {
+          "enabled": true,
+          "knockbackMultiplier": 1.350000023841858,
+          "localId": 10,
+          "minimumPoiseDamage": 0.0,
+          "poiseRecoveryDelay": 0.800000011920929,
+          "poiseStatId": "poise",
+          "stateDuration": 0.20000000298023224,
+          "stateName": "Hit",
+          "triggerMode": "PoiseBreak",
+          "type": "HitReaction"
+        },
+        {
+          "deactivateDelay": 0.44999998807907104,
+          "effectPath": "resources/particles/ring_burst.json",
+          "enabled": true,
+          "localId": 11,
+          "stateName": "Dead",
+          "type": "DeathPresentation"
+        },
+        {
+          "enabled": true,
+          "healthStatId": "hp",
+          "invulnerabilityDuration": 0.5,
+          "localId": 12,
+          "statsEntityId": 0,
+          "statsEntityName": "",
+          "type": "Health"
+        },
+        {
+          "enabled": true,
+          "localId": 1,
+          "particleRules": [
+            {
+              "particleEffectPath": "resources/particles/HitParticle.json",
+              "particleKnockbackVelocityMultiplier": 2.0,
+              "particleSpawnOffset": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "particleTrigger": "OnPlayerKnockback"
+            },
+            {
+              "particleEffectPath": "resources/particles/ring_burst.json",
+              "particleSpawnOffset": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "particleTrigger": "OnDamageReceived"
+            },
+            {
+              "particleEffectPath": "resources/particles/EnemyDeath.json",
+              "particleSpawnOffset": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "particleTrigger": "OnDeath"
+            }
+          ],
+          "type": "Particle"
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 1,
+      "locked": false,
+      "modelPath": "",
+      "name": "SimpleEnemy",
+      "parentId": 0,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "translate": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "active": true,
+      "components": [
+        {
+          "active": true,
+          "debugColor": [
+            1.0,
+            0.6000000238418579,
+            0.20000000298023224,
+            1.0
+          ],
+          "debugDrawMode": "Wireframe",
+          "debugSegments": 16,
+          "debugVisible": true,
+          "enabled": true,
+          "isTrigger": true,
+          "layer": 4294967295,
+          "localId": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "shape": "Box",
+          "sizeMultiplier": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "sphereRadius": 0.5,
+          "type": "OBBCollider"
+        },
+        {
+          "damageMultiplier": 1.0,
+          "enabled": true,
+          "healthStatId": "hp",
+          "localId": 2,
+          "statsEntityId": 1,
+          "statsEntityName": "SimpleEnemy",
+          "type": "HurtBox"
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 2,
+      "locked": false,
+      "modelPath": "",
+      "name": "SimpleEnemyHurtBox",
+      "parentId": 1,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "active": false,
+      "components": [
+        {
+          "active": true,
+          "debugColor": [
+            1.0,
+            0.10000000149011612,
+            0.10000000149011612,
+            1.0
+          ],
+          "debugDrawMode": "Wireframe",
+          "debugSegments": 16,
+          "debugVisible": true,
+          "enabled": true,
+          "isTrigger": true,
+          "layer": 4294967295,
+          "localId": 1,
+          "mask": 4294967295,
+          "offset": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "shape": "Box",
+          "sizeMultiplier": [
+            0.800000011920929,
+            0.800000011920929,
+            1.0
+          ],
+          "sphereRadius": 0.5,
+          "type": "OBBCollider"
+        },
+        {
+          "damage": 4.0,
+          "damageStatId": "hp",
+          "enabled": true,
+          "hitPolicy": "OncePerActivation",
+          "hitStopDuration": 0.0,
+          "ignoreSameFaction": true,
+          "knockback": 15.0,
+          "knockbackDirectionMode": "RadialFromAttacker",
+          "knockbackLocalDirection": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "localId": 2,
+          "ownerEntityId": 1,
+          "ownerEntityName": "SimpleEnemy",
+          "playerHitStunSeconds": 2.0,
+          "poiseDamage": 6.0,
+          "poiseStatId": "poise",
+          "reactionTag": "LightMelee",
+          "targetCooldown": 0.15000000596046448,
+          "type": "HitBox",
+          "verticalKnockback": 3.0
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 3,
+      "locked": false,
+      "modelPath": "",
+      "name": "SimpleEnemyAttackHitBox",
+      "parentId": 1,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "translate": [
+          0.0,
+          0.0,
+          1.399999976158142
+        ]
+      }
+    },
+    {
+      "active": true,
+      "components": [
+        {
+          "cullMode": "Back",
+          "enabled": true,
+          "environmentReflectionIntensity": 0.30000001192092896,
+          "environmentReflectionOverride": false,
+          "localId": 1,
+          "materialOverrides": [
+            {
+              "color": [
+                1.0,
+                0.9928540587425232,
+                0.15677964687347412,
+                1.0
+              ],
+              "colorOverrideEnabled": true,
+              "enabled": true,
+              "materialName": "Material 2",
+              "texturePath": "resources/human/white.png"
+            },
+            {
+              "color": [
+                0.07450980693101883,
+                0.07450980693101883,
+                0.07450980693101883,
+                0.7921568751335144
+              ],
+              "colorOverrideEnabled": true,
+              "enabled": true,
+              "materialName": "Brawler | Palette PBR",
+              "texturePath": ""
+            }
+          ],
+          "modelPath": "resources/characters/brawler/Brawler.glb",
+          "type": "MeshRenderer"
+        },
+        {
+          "blendCurve": "SmoothStep",
+          "boneClips": [
+            "resources/animations/enemy/BrawlerCharge.bone.json",
+            "resources/animations/enemy/BrawlerLightIdle.bone.json",
+            "resources/animations/enemy/BrawlerLightForward.bone.json",
+            "resources/animations/enemy/BrawlerLightBackward.bone.json",
+            "resources/animations/enemy/BrawlerLightLeft.bone.json",
+            "resources/animations/enemy/BrawlerLightRight.bone.json"
+          ],
+          "defaultClip": 0,
+          "enabled": true,
+          "localId": 2,
+          "locomotion": {
+            "back": {
+              "clip": "BrawlerLightBackward",
+              "referenceSpeed": 3.5999999046325684
+            },
+            "enabled": true,
+            "idleClip": "BrawlerLightIdle",
+            "motionOwnerEntityId": 1,
+            "run": {
+              "clip": "",
+              "referenceSpeed": 1.0
+            },
+            "strafeLeft": {
+              "clip": "BrawlerLightLeft",
+              "referenceSpeed": 3.0
+            },
+            "strafeRight": {
+              "clip": "BrawlerLightRight",
+              "referenceSpeed": 3.0
+            },
+            "walk": {
+              "clip": "BrawlerLightForward",
+              "referenceSpeed": 6.0
+            }
+          },
+          "loop": false,
+          "playOnStart": false,
+          "speed": 1.0,
+          "transitionDuration": 0.0,
+          "type": "Animator"
+        }
+      ],
+      "folder": false,
+      "folderTeamEnabled": false,
+      "id": 4,
+      "locked": false,
+      "modelPath": "resources/characters/brawler/Brawler.glb",
+      "name": "SimpleEnemyVisual",
+      "parentId": 1,
+      "sprite": {
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "flipX": false,
+        "flipY": false,
+        "size": [
+          100.0,
+          100.0
+        ],
+        "texturePath": ""
+      },
+      "team": "",
+      "transform": {
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          2.082207441329956,
+          2.082207441329956,
+          2.082207441329956
+        ],
+        "translate": [
+          0.0,
+          -1.0,
+          0.0
+        ]
+      }
+    }
+  ],
+  "lighting": {
+    "shadowMapSize": 1024
+  },
+  "postProcess": {
+    "baseExposure": 1.0,
+    "bloomBlurIterations": 4,
+    "bloomBlurRadius": 1.0,
+    "bloomDownsampleScale": 2,
+    "bloomEnabled": true,
+    "bloomIntensity": 0.699999988079071,
+    "bloomSoftKnee": 0.5,
+    "bloomThreshold": 1.0,
+    "boxBlurEnabled": false,
+    "boxBlurKernelSize": 3,
+    "boxBlurStrength": 1.0,
+    "chromaticAberrationCenter": [
+      0.5,
+      0.5
+    ],
+    "chromaticAberrationEnabled": false,
+    "chromaticAberrationFalloff": 1.5,
+    "chromaticAberrationIntensity": 0.003000000026077032,
+    "depthOfFieldBlurStrength": 1.0,
+    "depthOfFieldEnabled": false,
+    "depthOfFieldFarStrength": 1.0,
+    "depthOfFieldFocusDistance": 10.0,
+    "depthOfFieldFocusRange": 2.0,
+    "depthOfFieldMaxRadius": 4.0,
+    "depthOfFieldNearStrength": 0.0,
+    "dissolveEdgeColor": [
+      1.0,
+      0.4000000059604645,
+      0.30000001192092896,
+      1.0
+    ],
+    "dissolveEdgeWidth": 0.029999999329447746,
+    "dissolveEnabled": false,
+    "dissolveMaskIndex": 0,
+    "dissolveThreshold": 0.0,
+    "gaussianBlurEnabled": false,
+    "gaussianBlurKernelSize": 3,
+    "gaussianBlurSigma": 1.0,
+    "gaussianBlurStrength": 1.0,
+    "grayscaleEnabled": false,
+    "motionBlurEnabled": false,
+    "motionBlurMaxRadius": 24.0,
+    "motionBlurSamples": 8,
+    "motionBlurStrength": 0.5,
+    "noiseAmount": 0.25,
+    "noiseAnimate": true,
+    "noiseEnabled": false,
+    "noiseScale": 1.0,
+    "noiseSeed": 0.0,
+    "noiseSpeed": 1.0,
+    "outlineColor": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ],
+    "outlineDepthEnabled": true,
+    "outlineDepthWeight": 1.0,
+    "outlineEnabled": false,
+    "outlineLuminanceEnabled": false,
+    "outlineLuminanceWeight": 1.0,
+    "outlineSoftness": 0.05000000074505806,
+    "outlineThickness": 1.0,
+    "outlineThreshold": 0.10000000149011612,
+    "pixelationBlockSize": 4,
+    "pixelationEnabled": false,
+    "radialBlurCenter": [
+      0.5,
+      0.5
+    ],
+    "radialBlurEnabled": false,
+    "radialBlurSamples": 10,
+    "radialBlurWidth": 0.009999999776482582,
+    "toneMapMode": 0,
+    "underwaterDistortion": 0.012000000104308128,
+    "underwaterEnabled": false,
+    "underwaterFogDensity": 0.03500000014901161,
+    "underwaterIntensity": 0.6499999761581421,
+    "underwaterTintColor": [
+      0.019999999552965164,
+      0.44999998807907104,
+      0.6800000071525574,
+      1.0
+    ],
+    "vignetteEnabled": false,
+    "vignetteIntensity": 1.0,
+    "vignettePower": 0.800000011920929,
+    "vignetteScale": 16.0,
+    "waterRefractionEdgeSoftness": 0.07999999821186066,
+    "waterRefractionEnabled": false,
+    "waterRefractionStrength": 0.017999999225139618,
+    "waterRefractionTintColor": [
+      0.019999999552965164,
+      0.550000011920929,
+      0.8199999928474426,
+      1.0
+    ],
+    "waterRefractionTintStrength": 0.11999999731779099
+  },
+  "sceneName": "SimpleEnemy",
+  "teams": [],
+  "version": 41
+}

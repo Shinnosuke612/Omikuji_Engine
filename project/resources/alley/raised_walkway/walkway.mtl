@@ -1,0 +1,32 @@
+# Untextured, opaque concrete and muted metal for the raised walkway.
+newmtl ConcreteDeck
+Ka 0.078 0.081 0.083
+Kd 0.260 0.270 0.278
+Ks 0.055 0.055 0.055
+Ns 12.0
+d 1.0
+illum 2
+
+newmtl ConcreteFascia
+Ka 0.061 0.064 0.067
+Kd 0.202 0.213 0.223
+Ks 0.045 0.045 0.045
+Ns 10.0
+d 1.0
+illum 2
+
+newmtl MutedRail
+Ka 0.104 0.110 0.111
+Kd 0.348 0.365 0.371
+Ks 0.120 0.120 0.120
+Ns 22.0
+d 1.0
+illum 2
+
+newmtl MutedFoot
+Ka 0.079 0.084 0.086
+Kd 0.264 0.279 0.287
+Ks 0.090 0.090 0.090
+Ns 15.0
+d 1.0
+illum 2

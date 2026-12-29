@@ -2600,6 +2600,7 @@
               "loopSafetyTimeout": 0,
               "motionEasing": "EaseIn",
               "name": "SpinFinish",
+              "weaponBreakMode": "AfterLastHitWindow",
               "recovery": 0.16,
               "sideDistance": 0,
               "windup": 0.4

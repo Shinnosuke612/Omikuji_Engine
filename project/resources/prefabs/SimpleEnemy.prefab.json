@@ -827,18 +827,50 @@
           "modelPath": "resources/characters/brawler/Brawler.glb",
           "type": "MeshRenderer"
         },
-        {"blendCurve":"SmoothStep","boneClips":["resources/animations/enemy/BrawlerCharge.bone.json","resources/animations/enemy/BrawlerLightIdle.bone.json","resources/animations/enemy/BrawlerLightForward.bone.json","resources/animations/enemy/BrawlerLightBackward.bone.json","resources/animations/enemy/BrawlerLightLeft.bone.json","resources/animations/enemy/BrawlerLightRight.bone.json"],"defaultClip":0,"enabled":true,"localId":2,"loop":false,"playOnStart":false,"speed":1.0,"transitionDuration":0.0,
+        {
+          "blendCurve": "SmoothStep",
+          "boneClips": [
+            "resources/animations/enemy/BrawlerCharge.bone.json",
+            "resources/animations/enemy/BrawlerLightIdle.bone.json",
+            "resources/animations/enemy/BrawlerLightForward.bone.json",
+            "resources/animations/enemy/BrawlerLightBackward.bone.json",
+            "resources/animations/enemy/BrawlerLightLeft.bone.json",
+            "resources/animations/enemy/BrawlerLightRight.bone.json"
+          ],
+          "defaultClip": 0,
+          "enabled": true,
+          "localId": 2,
           "locomotion": {
+            "back": {
+              "clip": "BrawlerLightBackward",
+              "referenceSpeed": 3.5999999046325684
+            },
             "enabled": true,
-            "motionOwnerEntityId": 1,
             "idleClip": "BrawlerLightIdle",
-            "walk": { "clip": "BrawlerLightForward", "referenceSpeed": 6 },
-            "run": { "clip": "", "referenceSpeed": 1 },
-            "back": { "clip": "BrawlerLightBackward", "referenceSpeed": 3.6 },
-            "strafeLeft": { "clip": "BrawlerLightLeft", "referenceSpeed": 3 },
-            "strafeRight": { "clip": "BrawlerLightRight", "referenceSpeed": 3 }
+            "motionOwnerEntityId": 1,
+            "run": {
+              "clip": "",
+              "referenceSpeed": 1.0
+            },
+            "strafeLeft": {
+              "clip": "BrawlerLightLeft",
+              "referenceSpeed": 3.0
+            },
+            "strafeRight": {
+              "clip": "BrawlerLightRight",
+              "referenceSpeed": 3.0
+            },
+            "walk": {
+              "clip": "BrawlerLightForward",
+              "referenceSpeed": 6.0
+            }
           },
-          "type":"Animator"}
+          "loop": false,
+          "playOnStart": false,
+          "speed": 1.0,
+          "transitionDuration": 0.0,
+          "type": "Animator"
+        }
       ],
       "folder": false,
       "folderTeamEnabled": false,
@@ -875,9 +907,9 @@
           1.0
         ],
         "scale": [
-          2.082207555,
-          2.082207555,
-          2.082207555
+          2.082207441329956,
+          2.082207441329956,
+          2.082207441329956
         ],
         "translate": [
           0.0,

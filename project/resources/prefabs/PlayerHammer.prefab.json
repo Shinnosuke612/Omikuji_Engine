@@ -1307,6 +1307,7 @@
                 "duration": 0.14
               },
               "name": "HammerLeapSlam",
+              "weaponBreakMode": "OnHit",
               "recovery": 0.30000001192092896,
               "sideDistance": 0.0,
               "softLockDistance": 18.0,
