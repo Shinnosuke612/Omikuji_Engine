@@ -10,10 +10,12 @@
 #include <array>
 #include <cfloat>
 #include <cmath>
+#include <optional>
 
 namespace {
 	constexpr float kBounceVelocityThreshold = 0.01f;
 	constexpr float kGroundProbeDistance = 0.05f;
+	constexpr float kWalkableSlope = 0.26f; // 1:4の車路と姿勢計算の丸めを許容。
 	constexpr uint32_t kAxisSweepIterations = 10;
 	constexpr uint32_t kPenetrationResolveIterations = 4;
 	constexpr float kPenetrationEpsilon = 0.00001f;
@@ -332,7 +334,8 @@ float PhysicsWorld::EffectiveStepDelta(float deltaTime) {
 	return std::isfinite(deltaTime) ? std::clamp(deltaTime, 0.0f, 1.0f / 15.0f) : 0.0f;
 }
 
-void PhysicsWorld::Step(float deltaTime, std::unordered_map<const PhysicsBody*, Vector3>* acceptedPlanarDeltas) {
+void PhysicsWorld::Step(float deltaTime, std::unordered_map<const PhysicsBody*, Vector3>* acceptedPlanarDeltas,
+	const PhysicsBody* slopeWalker) {
 	if (acceptedPlanarDeltas) {
 		for (auto& entry : *acceptedPlanarDeltas) entry.second = {};
 	}
@@ -351,6 +354,8 @@ void PhysicsWorld::Step(float deltaTime, std::unordered_map<const PhysicsBody*, 
 		}
 		// Colliderは常にObject3d更新後のワールド行列を使って判定する。
 		body->SynchronizeTransform();
+		const bool allowSlopeWalk = body == slopeWalker && body->isGrounded &&
+			body->velocity.y <= 0.0f && body->useGravity && !body->freezePositionY;
 
 		if (body->useGravity) {
 			body->velocity = Math::Add(
@@ -393,6 +398,19 @@ void PhysicsWorld::Step(float deltaTime, std::unordered_map<const PhysicsBody*, 
 			const auto found = acceptedPlanarDeltas->find(body);
 			if (found != acceptedPlanarDeltas->end()) accepted = &found->second;
 		}
+		const auto beforeSlopeMove = body->transform->translate;
+		if (allowSlopeWalk && TryMoveAlongWalkableSlope(*body, {delta.x, 0.0f, delta.z})) {
+			if (accepted) {
+				const auto& end = body->transform->translate;
+				*accepted = {end.x - beforeSlopeMove.x, 0.0f, end.z - beforeSlopeMove.z};
+			}
+			body->isGrounded = true;
+			body->velocity.y = 0.0f;
+			const float friction = std::clamp(1.0f - body->friction, 0.0f, 1.0f);
+			body->velocity.x *= friction;
+			body->velocity.z *= friction;
+			continue;
+		}
 		const float beforeX = body->transform->translate.x;
 		IntegrateAxis(*body, delta.x, 0);
 		if (accepted) accepted->x = body->transform->translate.x - beforeX;
@@ -420,6 +438,90 @@ void PhysicsWorld::Step(float deltaTime, std::unordered_map<const PhysicsBody*, 
 		}
 		ResolveStaticPenetration(*body);
 	}
+}
+
+bool PhysicsWorld::TryMoveAlongWalkableSlope(PhysicsBody& body, const Vector3& planarDelta) const {
+	const float distance = std::hypot(planarDelta.x, planarDelta.z);
+	if (!std::isfinite(distance) || distance <= 0.0f || !body.collider ||
+		body.collider->IsTrigger() || body.collider->GetType() != Collider::Type::OBB) return false;
+	ColliderSweepShape moving;
+	if (!CaptureColliderSweepShape(*body.collider, moving)) return false;
+
+	struct Support {
+		float height, gradeDelta;
+		bool sloped;
+	};
+	const auto supportAt = [&](const Vector3& offset, float reach) -> std::optional<Support> {
+		auto probe = moving;
+		probe.center = Math::Add(probe.center, {offset.x, reach, offset.z});
+		const Vector3 down{0.0f, -2.0f * reach, 0.0f};
+		std::optional<Support> nearest;
+		for (const auto* collider : staticColliders_) {
+			if (!collider || collider == body.collider || collider->IsTrigger() ||
+				collider->GetType() != Collider::Type::OBB || !body.collider->CanCollideWith(*collider)) continue;
+			ColliderSweepShape surface;
+			if (!CaptureColliderSweepShape(*collider, surface)) continue;
+			auto up = surface.axis[1];
+			if (up.y < 0.0f) up = Math::Multiply(up, -1.0f);
+			if (up.y <= 0.0f || std::hypot(up.x, up.z) > kWalkableSlope * up.y) continue;
+
+			ColliderSweepHit hit;
+			if (SweepColliderTranslation(probe, down, surface, {}, hit) != ColliderSweepResult::Hit ||
+				hit.initialOverlap || hit.normal.y <= 0.0f ||
+				std::hypot(hit.normal.x, hit.normal.z) > kWalkableSlope * hit.normal.y) continue;
+			const float height = reach + down.y * hit.fraction;
+			if (!nearest || height > nearest->height) {
+				const float gradeDelta = -Math::Dot(hit.normal, planarDelta) / hit.normal.y;
+				nearest = Support{height, gradeDelta, std::hypot(up.x, up.z) > 0.001f};
+			}
+		}
+		return nearest;
+	};
+
+	const auto start = supportAt({}, kGroundProbeDistance);
+	if (!start) return false;
+	const float reach = kWalkableSlope * distance + kGroundProbeDistance;
+	const auto finish = supportAt(planarDelta, reach);
+	if (!finish || (!start->sloped && !finish->sloped)) return false;
+	// 支持を探す余白は段差の許容に使わず、歩行距離に見合う高さだけを採用する。
+	if (std::abs(finish->height - start->height) > kWalkableSlope * distance + kPenetrationSkin) return false;
+	const float height = finish->height + kPenetrationSkin;
+	const Vector3 origin = body.transform->translate;
+	const Vector3 end{origin.x + planarDelta.x, origin.y + height, origin.z + planarDelta.z};
+	const auto moveTo = [&](const Vector3& position) {
+		const auto movement = Math::Subtract(position, body.transform->translate);
+		if (IsPlanarCorrectionBlocked(body, movement)) return false;
+		body.transform->translate = position;
+		body.SynchronizeTransform();
+		return !CollidesWithStatic(body);
+	};
+
+	// 丘の上端では始点と終点を結ぶ直線が支持面を切る。坂と水平面の交点で掃引を分ける。
+	const float gradeDifference = start->gradeDelta - finish->gradeDelta;
+	const float crest = gradeDifference > 0.0f
+		? (finish->height - start->height - finish->gradeDelta) / gradeDifference : 0.0f;
+	if (crest > 0.0f && crest < 1.0f) {
+		const Vector3 middle{origin.x + planarDelta.x * crest,
+			origin.y + start->height + start->gradeDelta * crest + kPenetrationSkin,
+			origin.z + planarDelta.z * crest};
+		if (moveTo(middle) && moveTo(end)) return true;
+	} else if (moveTo(end)) {
+		return true;
+	}
+	body.transform->translate = origin;
+	body.SynchronizeTransform();
+	if (planarDelta.x != 0.0f && planarDelta.z != 0.0f) {
+		// 斜めに手すりへ当たっても、通れる軸は坂に沿って進める。
+		// 照会と経路検査は各軸でも同じ。単軸の失敗からは再試行しない。
+		const bool movedX = TryMoveAlongWalkableSlope(body, {planarDelta.x, 0.0f, 0.0f});
+		const bool movedZ = TryMoveAlongWalkableSlope(body, {0.0f, 0.0f, planarDelta.z});
+		if (movedX || movedZ) {
+			if (!movedX) body.velocity.x = 0.0f;
+			if (!movedZ) body.velocity.z = 0.0f;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool PhysicsWorld::IsPlacementBlocked(const PhysicsBody& body) const {

@@ -2,8 +2,11 @@
 #pragma once
 #include "../../engine/collision/Collider.h"
 #include "../../engine/math/Matrix4x4.h"
+#include "../../engine/scene/SceneDocument.h"
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <compare>
 #include <unordered_set>
 #include <vector>
 
@@ -22,6 +25,15 @@ struct SceneSpawnFrame {
 
 enum class SceneFiniteSpawnRun { Phase, OpeningMilestones, DistributedMilestones };
 
+enum class SceneAmbushSiteKind { LegacyEntrance, Coordinates };
+
+// 所有IDが同値でも、旧入口とDirectorの座標点を別の訪問として照合する。
+struct SceneAmbushSiteKey {
+	SceneAmbushSiteKind kind = SceneAmbushSiteKind::LegacyEntrance;
+	uint64_t ownerId = 0, pointId = 0;
+	auto operator<=>(const SceneAmbushSiteKey&) const = default;
+};
+
 struct SceneDistributedSpawnSettings {
 	float minDistance = 0.0f, maxDistance = 0.0f;
 	int concurrentLimit = 0;
@@ -38,13 +50,16 @@ struct SceneDistributedSpawnView {
 struct SceneDistributedSpawnWorld {
 	Vector3 playerPosition{};
 	std::vector<ColliderSweepShape> occupied;
+	// 現在のRuntimeの静的世界を同期照会する。Update/Publishの呼出をまたいで保持しない。
+	std::function<bool(const ColliderSweepShape&)> ambushStaticShapeClear;
+	std::function<bool(uint64_t, const Vector3&)> ambushHasSupport;
 };
 
 struct SceneSpawnUpdateContext {
 	float gameplayDeltaTime = 0.0f;
 	float presentationDeltaTime = 0.0f;
 	bool gameplayAllowed = true;
-	std::vector<uint64_t> preparationSpawnerIds;
+	std::vector<SceneSpawnPointKey> preparationSpawnPoints;
 	std::unordered_set<uint64_t> blockedEntityIds;
 	std::optional<SceneDistributedSpawnSettings> distributedSettings;
 	std::optional<SceneDistributedSpawnWorld> distributedWorld;

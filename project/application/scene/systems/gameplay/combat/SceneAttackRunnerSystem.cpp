@@ -1541,6 +1541,43 @@ float SceneAttackRunnerSystem::GetTime(uint64_t ownerEntityId) const {
 	return found == runtimes_.end() ? 0.0f : found->second.time;
 }
 
+float SceneAttackRunnerSystem::GetWeaponBreakDeadline(
+	const SceneDocument& document, uint64_t owner, uint64_t weapon, uint64_t execution) const {
+	const auto found = runtimes_.find(owner);
+	if (found == runtimes_.end()) return 0.0f;
+	const auto& run = found->second;
+	if (run.documentGeneration != document.GetContentGeneration() ||
+		run.attackExecutionId != execution || run.attackSetEntityId != weapon) return 0.0f;
+	const auto& definition = run.definition;
+	const float duration = GetDuration(definition);
+	if (definition.weaponBreakMode == SceneWeaponBreakMode::Timeline) {
+		return SceneAttackDefinition::IsValidWeaponBreakTime(definition.weaponBreakTime, duration)
+			? run.recoveryTiming.MapTime(definition.weaponBreakTime) : 0.0f;
+	}
+	if (definition.weaponBreakMode != SceneWeaponBreakMode::AfterLastHitWindow) return 0.0f;
+	// 槍着地は実床への接触更新に一回だけ評価される。その命中を受理した時点で最終判定済み。
+	if (run.spear.enabled && definition.name == "Attack3") return 0.0f;
+	float lastEnd = 0.0f;
+	for (size_t i = 0; i < definition.hitWindows.size(); ++i) {
+		if (run.swordDive && i != run.swordBackflip.impactWindowIndex) continue;
+		const auto& window = definition.hitWindows[i];
+		const auto* hitBox = document.FindEntity(window.hitBoxEntityId);
+		const auto* collider = hitBox ? SceneEntityQuery::FindEnabledComponent(*hitBox, "OBBCollider") : nullptr;
+		if (!std::isfinite(window.startTime) || !std::isfinite(window.endTime) ||
+			window.startTime < 0.0f || window.startTime >= duration || window.endTime <= window.startTime ||
+			!collider || !collider->colliderIsTrigger ||
+			!SceneEntityQuery::FindEnabledComponent(*hitBox, "HitBox") ||
+			run.invalidGeometryTargets.contains(hitBox->id)) continue;
+		if (!window.geometryTrack.keys.empty()) {
+			SceneAttackHitGeometryEvaluator::Issue issue;
+			if (!AttackGeometryTarget(document, hitBox, window) ||
+				!SceneAttackHitGeometryEvaluator::Validate(window, duration, collider->colliderShape, issue)) continue;
+		}
+		lastEnd = (std::max)(lastEnd, (std::min)(window.endTime, duration));
+	}
+	return run.recoveryTiming.MapTime(lastEnd);
+}
+
 float SceneAttackRunnerSystem::GetDuration(uint64_t ownerEntityId) const {
 	const auto found = runtimes_.find(ownerEntityId);
 	return found == runtimes_.end() ? 0.0f : found->second.recoveryTiming.Duration();

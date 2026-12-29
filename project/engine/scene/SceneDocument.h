@@ -2,13 +2,16 @@
 #pragma once
 
 #include <array>
+#include <compare>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "SceneSettings.h"
 #include "SceneMovementBounds.h"
@@ -404,6 +407,8 @@ struct SceneAttackCameraShakeSettings {
 	bool IsValid(float attackDuration) const;
 };
 
+enum class SceneWeaponBreakMode { OnHit, AfterLastHitWindow, Timeline };
+
 // AttackDefinitionはStateMachineから再生する攻撃時系列の共有データ。
 struct SceneAttackDefinition {
 	std::string name = "Attack";
@@ -440,6 +445,13 @@ struct SceneAttackDefinition {
 	float swingAudioTime = 0.0f;
 	std::string hitAudioClipPath;
 	std::optional<SceneAttackCameraShakeSettings> cameraShake;
+	// 新規技の既定。旧JSONで項目が欠ける場合は読込時にOnHitへ戻す。
+	SceneWeaponBreakMode weaponBreakMode = SceneWeaponBreakMode::AfterLastHitWindow;
+	// 明示のOnHitと旧データの省略は、既存の書式を保つために区別する。
+	bool weaponBreakModeExplicit = false;
+	// Timelineのみ有効。攻撃開始からの戦闘秒で、攻撃終了時刻を含む。
+	float weaponBreakTime = 0.0f;
+	static bool IsValidWeaponBreakTime(float time, float attackDuration);
 };
 
 struct SceneAnimationTrack {
@@ -518,9 +530,53 @@ struct SceneTextMotionClip {
 	std::vector<SceneTextMotionKeyframe> keyframes;
 };
 
+// 地点IDは所有Spawnerの中だけで有効。0は既存のEntity原点とComponent設定を指定する。
+struct SceneSpawnPointKey {
+	uint64_t spawnerEntityId = 0, pointId = 0;
+	auto operator<=>(const SceneSpawnPointKey&) const = default;
+};
+
+struct SceneSpawnPointKeyHash {
+	size_t operator()(const SceneSpawnPointKey& key) const noexcept {
+		const size_t owner = std::hash<uint64_t>{}(key.spawnerEntityId);
+		return owner ^ (std::hash<uint64_t>{}(key.pointId) + 0x9e3779b9u + (owner << 6) + (owner >> 2));
+	}
+};
+
+// positionは親Transformに追従しないワールド中心。半径・時間・予算は旧Spawnerと同じ単位。
+struct SceneEnemySpawnPoint {
+	uint64_t pointId = 0;
+	Vector3 position{};
+	std::string prefabPath;
+	int initialCount = 0, milestoneTotalCount = 0, maxAlive = 10;
+	float interval = 1.0f, radius = 3.0f;
+	bool autoStart = true;
+	std::string spawnAppearance = "Instant";
+	float spawnStartScale = 0.0f, spawnDuration = 0.5f;
+	std::string spawnCurve = "EaseOutCubic";
+};
+
+// 入口と足元はワールド座標。向きは+Zを0度にしたY軸回転、幅と高さは全長。
+struct SceneAmbushSiteCoordinates {
+	uint64_t pointId = 0;
+	Vector3 entrancePosition{};
+	float entranceYawDegrees = 0.0f, entranceWidth = 1.0f, entranceHeight = 1.0f;
+	Vector3 spawnPosition{};
+	float spawnYawDegrees = 0.0f;
+};
+
+// 座標を持たない旧行は入口・足元のEntity参照を使う。消費済み状態はRuntimeが所有する。
+struct SceneAmbushSite {
+	uint64_t entranceEntityId = 0, supportFloorEntityId = 0, spawnMarkerEntityId = 0;
+	float entryDepth = 2.5f;
+	std::string enemyPrefabPath;
+	std::optional<SceneAmbushSiteCoordinates> coordinates;
+};
+
 struct SceneGameFlowWave {
 	uint64_t spawnerEntityId = 0;
 	int count = 1;
+	uint64_t spawnPointId = 0;
 };
 
 struct SceneGameFlowPhase {
@@ -749,6 +805,7 @@ struct SceneComponent {
 	int gameFlowClearKillCount = 0; // KillMilestonesのみ。0は未設定で、無制限を表さない。
 	// 分散出現の距離はPlayerから出現点へのXZ距離。既存データは開幕準備を使う。
 	std::string gameFlowMilestoneSpawnPolicy = "OpeningPreparation";
+	std::vector<SceneAmbushSite> gameFlowAmbushSites;
 	float gameFlowMilestoneSpawnMinDistance = 18.0f;
 	float gameFlowMilestoneSpawnMaxDistance = 58.0f;
 	int gameFlowMilestoneConcurrentEnemyLimit = 12;
@@ -809,6 +866,10 @@ struct SceneComponent {
 	uint32_t thirdPersonOcclusionMask = 0xffffffffu;
 	// 主画面の建物ディザー被覆率の下限。保存は0〜1、Inspectorは百分率。
 	float thirdPersonBuildingFadeMinimumCoverage = 0.50f;
+	// 建物判定の終点を注視点からカメラ側へ戻す距離（ワールド単位）。
+	float thirdPersonBuildingFadeFocusInset = 0.0f;
+	// カメラから判定終点まで一定の片側幅（ワールド単位）。0は中心線。
+	float thirdPersonBuildingFadeRayHalfWidth = 0.0f;
 	float thirdPersonCombatFocusWeight = 0.0f;
 	float thirdPersonOcclusionPullInSmoothTime = 0.04f;
 	float thirdPersonOcclusionRecoverySmoothTime = 0.18f;
@@ -865,6 +926,8 @@ struct SceneComponent {
 	Quaternion hitGeometryBoxRotation{0, 0, 0, 1};
 	Vector4 colliderDebugColor = { 0.2f, 0.95f, 0.7f, 1.0f };
 	std::string colliderShape = "Box";
+	// 所有元は直上のモデルEntity。印のない既存Colliderは手作りとして保持する。
+	bool meshApproxGenerated = false;
 	float colliderSphereRadius = 0.5f;
 	bool colliderDebugVisible = true;
 	std::string colliderDebugDrawMode = "Wireframe";
@@ -1103,6 +1166,7 @@ struct SceneComponent {
 	float hitBoxPoiseDamage = 0.0f;
 	float hitBoxKnockback = 0.0f;
 	float hitBoxVerticalKnockback = 0.0f;
+	float hitBoxPlayerHitStunSeconds = 0.0f;
 	std::string hitBoxKnockbackDirectionMode = "RadialFromAttacker";
 	Vector3 hitBoxKnockbackLocalDirection = { 0.0f, 0.0f, 1.0f };
 	// Runtime専用。Attack Windowが切り替わった接触を別Hitとして扱うための世代番号。
@@ -1146,6 +1210,7 @@ struct SceneComponent {
 	uint64_t enemyTargetEntityId = 0;
 	std::string enemyTargetEntityName = "Player";
 	std::string enemySpawnerPrefabPath;
+	std::vector<SceneEnemySpawnPoint> enemySpawnerSpawnPoints;
 	int enemySpawnerInitialCount = 0;
 	// KillMilestonesに登録した地点の割当。初期出現分を含む正の値を使う。
 	int enemySpawnerMilestoneTotalCount = 0;
@@ -1168,6 +1233,7 @@ struct SceneComponent {
 	float enemyLoseRange = 18.0f;
 	float enemyAttackRange = 2.0f;
 	float enemyMoveSpeed = 3.0f;
+	std::string enemyKillRewardMode = "MilestoneProgress";
 	float enemyTurnSpeed = 8.0f;
 	float enemyAttackCooldown = 1.5f;
 	float enemyAttackWindup = 0.2f;
@@ -1291,6 +1357,16 @@ namespace ScenePrefabValueRefresh {
 	};
 }
 
+class SceneDocument;
+struct SceneResolvedEnemySpawnPoint {
+	SceneEnemySpawnPoint settings;
+	Vector3 distributedOrigin{};
+};
+
+// 有効なSpawnerと一意な地点を値で返す。階層のactive判定は実行方式ごとの呼出元が行う。
+// 旧キー0のpositionは従来のローカルtranslate、distributedOriginはワールド原点。座標行では両方とも設定値。
+std::optional<SceneResolvedEnemySpawnPoint> ResolveEnemySpawnPoint(const SceneDocument&, SceneSpawnPointKey);
+
 class SceneDocumentRead;
 class SceneDocument {
 public:
@@ -1301,6 +1377,8 @@ public:
 	// 失敗時は部分変更し得るためcallerが候補Documentを破棄する。
 	bool LoadReadCandidate(const SceneDocumentRead& candidate);
 	bool Save(const std::string& filePath);
+	// 制作中のPrefabを別の資産IDで新規保存。内部IDを維持し、既存ファイルの置換を拒否する。
+	bool SaveIndependentPrefabCopy(const std::string& filePath) const;
 
 	const std::optional<SceneVisualReference>& GetVisualReference() const { return visualReference_; }
 	// Scene制作値の変更時に派生した背景と面フレームを破棄し、Undo・保存に通知する。
@@ -1312,6 +1390,8 @@ public:
 
 	SceneEntity& CreateEntity(const std::string& name, uint64_t parentId = 0);
 	bool RemoveEntity(uint64_t id);
+	// Collider制作で既存Entityを保護するため、保存される参照IDと名前候補を収集する。
+	void CollectColliderAuthoringReferences(std::unordered_set<uint64_t>& ids, std::unordered_set<std::string>& names) const;
 	uint64_t DuplicateEntity(uint64_t id);
 	bool SaveEntityBranchAsPrefab(
 		uint64_t id,
@@ -1462,6 +1542,7 @@ private:
 		uint64_t value = 0;
 	};
 	bool LoadInternal(const std::string& filePath);
+	bool SaveInternal(const std::string& filePath, bool createOnly);
 	bool ApplyReadCandidate(const SceneDocumentRead& candidate);
 	void RebuildNextId();
 	void ValidateHierarchy();

@@ -673,15 +673,19 @@ namespace {
 		void SuspendComboInput(bool discard) override {
 			if (!hasHolds_) return;
 			if (discard) {
-				heldStarts_.clear();
-				comboQueued_ = conditional_ = holdReserved_ = false;
-				reservedState_.clear();
-				provisionalInput_.clear();
-				if (endHold_) endHold_->released = true;
+				DiscardComboReservation();
 			} else {
 				std::erase_if(heldStarts_, [](const auto& row) { return !ComboButtonDown(row.first); });
 				if (endHold_ && !ComboButtonDown(endHold_->input)) endHold_->released = true;
 			}
+		}
+
+		void DiscardComboReservation() override {
+			heldStarts_.clear();
+			comboQueued_ = conditional_ = holdReserved_ = false;
+			reservedState_.clear();
+			provisionalInput_.clear();
+			if (endHold_) endHold_->released = true;
 		}
 
 		void QueueCombo(StateContext& context, float time, float start, float end) {
@@ -806,6 +810,7 @@ namespace {
 
 	class BuiltinSpinLoopAttackState final : public IEntityStateAction {
 	public:
+		void DiscardComboReservation() override { followupDiscarded_ = true; }
 		void Enter(StateContext& context) override {
 			SceneEntity* target = context.GetEntityParameter("AnimationTarget");
 			started_ = target && context.StartAttack(
@@ -826,7 +831,7 @@ namespace {
 			const bool held = context.IsInputDown(
 				context.GetString("Input", "MouseLeft")
 			);
-			if (context.IsGuardHeld()) {
+			if (context.IsGuardHeld() || context.IsInputHitStunned() || followupDiscarded_) {
 				context.SetAttackLoopRequested(false);
 				if (context.IsAttackFinished()) context.RequestState(context.GetString("ReturnState", "Idle"));
 				return;
@@ -841,10 +846,12 @@ namespace {
 		void Exit(StateContext& context) override { context.StopAttack(); }
 	private:
 		bool started_ = false;
+		bool followupDiscarded_ = false;
 	};
 
 	class BuiltinSpinStartAttackState final : public IEntityStateAction {
 	public:
+		void DiscardComboReservation() override { followupDiscarded_ = true; }
 		void Enter(StateContext& context) override {
 			SceneEntity* target = context.GetEntityParameter("AnimationTarget");
 			started_ = target && context.StartAttack(
@@ -860,7 +867,7 @@ namespace {
 			if (!context.IsAttackFinished()) {
 				return;
 			}
-			if (context.IsGuardHeld()) {
+			if (context.IsGuardHeld() || context.IsInputHitStunned() || followupDiscarded_) {
 				context.StopAttack();
 				context.RequestState(context.GetString("ReturnState", "Idle"));
 				return;
@@ -877,6 +884,7 @@ namespace {
 		}
 	private:
 		bool started_ = false;
+		bool followupDiscarded_ = false;
 	};
 
 	class BuiltinDeathAnimationState final : public IEntityStateAction {
@@ -1307,7 +1315,8 @@ void SceneStateMachineSystem::Update(
 	const std::unordered_set<uint64_t>& blockedEntityIds,
 	bool acceptGameplayInput,
 	const SceneRunUpgradeModifiers& upgrades,
-	SceneParticleMovementObservation* movement
+	SceneParticleMovementObservation* movement,
+	uint64_t inputHitStunnedOwner
 ) {
 	auto findBinding = [&](uint64_t entityId) -> const SceneRuntimeObjectBinding* {
 		const auto found = std::find_if(
@@ -1340,7 +1349,8 @@ void SceneStateMachineSystem::Update(
 		context.finishBrokenWeapon_ = context.usesWeaponPickup_ && breakingWeapon_;
 		context.guardOwnsRight_ = context.realPlayer_ && guardOwner_ == entity.id;
 		context.guardHeld_ = context.guardOwnsRight_ && guardHeld_;
-		if (context.guardHeld_) context.acceptGameplayInput_ = false;
+		context.inputHitStunned_ = entity.id == inputHitStunnedOwner;
+		if (context.guardHeld_ || context.inputHitStunned_) context.acceptGameplayInput_ = false;
 		if (context.realPlayer_) context.playerMoveInput_ = player->GetMoveInputDirection();
 		return context;
 	};
@@ -1355,6 +1365,7 @@ void SceneStateMachineSystem::Update(
 		if (!next || next->name == runtime.currentState) {
 			return;
 		}
+		if (entity.id == inputHitStunnedOwner && IsWeaponAttackAction(next->actionId)) return;
 		if (entity.id == weaponOwner_) {
 			// 終端をまたいだ判定もCombatへ渡してから、Runtime側で破壊と状態リセットを行う。
 			if (breakingWeapon_ && fromAction && attackRunnerSystem.GetExecutionId(entity.id)) return;
@@ -1529,6 +1540,12 @@ void SceneStateMachineSystem::CollectLegacySkippedHitWindows(SceneDocument& docu
 
 void SceneStateMachineSystem::SuspendComboInput(bool discard) {
 	for (auto& entry : runtimes_) if (entry.second.action) entry.second.action->SuspendComboInput(discard);
+}
+
+void SceneStateMachineSystem::DiscardComboReservation(uint64_t owner) {
+	if (owner == weaponOwner_) deferredWeaponFollowup_.clear();
+	const auto found = runtimes_.find(owner);
+	if (found != runtimes_.end() && found->second.action) found->second.action->DiscardComboReservation();
 }
 
 const std::string* SceneStateMachineSystem::GetCurrentState(

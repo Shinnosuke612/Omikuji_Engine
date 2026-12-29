@@ -1448,11 +1448,13 @@ void Game::Initialize() {
 		modelPreviewCamera_->SetAspectRatio(1.0f);
 		modelPreviewCamera_->SetNearClip(0.01f);
 		modelPreviewCamera_->SetFarClip(10000.0f);
-		modelPreviewObject_ = new Object3d();
-		modelPreviewObject_->Initialize(Object3dCommon::GetInstance());
-		modelPreviewObject_->SetCamera(modelPreviewCamera_);
-		// Asset previews must not depend on the active scene's light bindings.
-		modelPreviewObject_->SetEnableLighting(false);
+		auto candidate = std::make_unique<Object3d>();
+		if (candidate->Initialize(Object3dCommon::GetInstance())) {
+			candidate->SetCamera(modelPreviewCamera_);
+			// モデル試写はアクティブなSceneの照明を借りない。
+			candidate->SetEnableLighting(false);
+			modelPreviewObject_ = candidate.release();
+		}
 		}
 		prefabPreviewRenderer_ = new PrefabPreviewRenderer();
 		if (!prefabPreviewRenderer_->Initialize(dxCommon_, srvManager_)) {
@@ -4852,8 +4854,7 @@ void Game::DrawModelPreview() {
 	if (
 		!imguiManager_ ||
 		!modelPreviewRenderTarget_ ||
-		!modelPreviewCamera_ ||
-		!modelPreviewObject_
+		!modelPreviewCamera_
 	) {
 		return;
 	}
@@ -4874,6 +4875,13 @@ void Game::DrawModelPreview() {
 	if (!imguiManager_->GetModelPreviewRequest(modelPath, yaw, pitch, zoom)) {
 		return;
 	}
+	if (!modelPreviewObject_) {
+		auto candidate = std::make_unique<Object3d>();
+		if (!candidate->Initialize(Object3dCommon::GetInstance())) return;
+		candidate->SetCamera(modelPreviewCamera_);
+		candidate->SetEnableLighting(false);
+		modelPreviewObject_ = candidate.release();
+	}
 
 	if (modelPath != modelPreviewPath_) {
 		ModelManager* modelManager = ModelManager::GetInstance();
@@ -4883,7 +4891,7 @@ void Game::DrawModelPreview() {
 			return;
 		}
 
-		modelPreviewObject_->SetModel(model);
+		if (!modelPreviewObject_->SetModel(model)) return;
 		modelPreviewObject_->SetScale({ 1.0f, 1.0f, 1.0f });
 		Vector3 boundsMin{};
 		Vector3 boundsMax{};
@@ -5000,13 +5008,13 @@ void Game::DrawBodyAnimationPreview() {
 		view->camera.SetNearClip(0.01f);
 		view->camera.SetFarClip(10000.0f);
 		view->camera.SetFovY(0.7f);
-		view->object.Initialize(Object3dCommon::GetInstance());
+		if (!view->object.Initialize(Object3dCommon::GetInstance())) return;
 		view->object.SetCamera(&view->camera);
 		bodyAnimationPreview_ = std::move(view);
 	}
 	auto& view = *bodyAnimationPreview_;
 	if (view.model != model || view.path != path) {
-		view.object.SetModel(model);
+		if (!view.object.SetModel(model)) return;
 		view.object.SetEnableLighting(false);
 		Vector3 boundsMin{}, boundsMax{}, center{};
 		float distance = 5.0f;

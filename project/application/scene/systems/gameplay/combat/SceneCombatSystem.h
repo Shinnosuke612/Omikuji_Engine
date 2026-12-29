@@ -183,6 +183,8 @@ struct SceneCombatHitEvent {
 	// この命中でHealthのHPが下限へ遷移した事実。非Poolは世代0、世代未解決はnullopt。
 	bool lethalHealthTransition = false;
 	std::optional<uint64_t> targetActivationSerial;
+	// 実際に評価したHitBoxの操作硬直秒。ガード処理は受理イベントを発行しない。
+	float playerHitStunSeconds = 0.0f;
 
 };
 

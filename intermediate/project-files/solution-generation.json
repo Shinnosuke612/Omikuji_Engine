@@ -5,11 +5,11 @@
       "path": "intermediate/project-files/WeaponHunter.Common.props"
     },
     {
-      "contentHash": "742DE80CC1B3FC5F",
+      "contentHash": "E85FA686BE396F88",
       "path": "intermediate/project-files/WeaponHunter.Engine.vcxproj"
     },
     {
-      "contentHash": "2749505AC6344571",
+      "contentHash": "72E1E406B7AEBF1A",
       "path": "intermediate/project-files/WeaponHunter.Engine.vcxproj.filters"
     },
     {
@@ -33,6 +33,6 @@
       "path": "intermediate/project-files/WeaponHunter.vcxproj.filters"
     }
   ],
-  "inputIdentity": "65CA083E32925A0E",
+  "inputIdentity": "FDCFA8FA80AB0209",
   "schemaVersion": 1
 }

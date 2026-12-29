@@ -54,7 +54,7 @@ AttackValues Values(const SceneAttackDefinition& a) {
 	return { a.windup, a.activeTime, a.recovery, a.forwardDistance, a.sideDistance,
 		a.facingRotateAngle, a.motionEasing, a.facingMode, a.facingTargetEntityName, a.facingTargetEntityId, a.bodyAnimation,
 		a.softLockEnabled, a.softLockDistance, a.softLockMaxAngleDegrees, a.sphereAxisScale,
-		a.swingAudioClipPath, a.swingAudioTime, a.hitAudioClipPath, a.cameraShake };
+		a.swingAudioClipPath, a.swingAudioTime, a.hitAudioClipPath, a.cameraShake, a.weaponBreakMode, a.weaponBreakTime };
 }
 SpinMovementModel ResolveSpinMovement(const SceneDocument& doc, uint64_t actorId, const std::string& stateName) {
 	SpinMovementModel model;
@@ -199,6 +199,9 @@ std::string DescribeIssue(const Issue& issue, EditorLanguage l) {
 	case IssueCode::InvalidCameraShake: message = Text(l,
 		"画面揺れの時刻は0秒から攻撃終了まで、強さと長さは0より大きい有限値にしてください。",
 		"Set the shake time between 0 and the attack end, with finite positive strength and duration."); break;
+	case IssueCode::InvalidWeaponBreakTime: message = Text(l,
+		"武器の破壊時刻は、タイムラインで0秒から攻撃終了までの有限値に設定してください。",
+		"Set the weapon break time to a finite value between 0 and the end of the attack in the timeline."); break;
 	case IssueCode::InvalidReaction: message = Text(l, "被弾設定を適用できません。倍率・時間・怯み値は0以上の有限値にし、耐性の識別名を確認してください。", "Reaction was not applied. Multiplier, times and poise damage must be finite and nonnegative; check the poise identifier."); break;
 	case IssueCode::InvalidState: message = Text(l, "その状態は存在しないか名前が重複しています。既存の一意なState、または「切り替えない」を選んでください。", "The state is missing or duplicated. Select a unique existing state or No state change."); break;
 	case IssueCode::InvalidTarget: message = Text(l, "向く対象が見つかりません。同じDocumentのEntityを選び直してください。", "Facing target not found. Select an entity in the same document."); break;
@@ -1032,6 +1035,13 @@ bool ValidateAndApplyValueEdit(SceneDocument& doc, const DocumentToken& current,
 		if ((r.fields & (Windup | ActiveTime | Recovery)) &&
 			(!nonnegative(windup) || !nonnegative(active) || !nonnegative(recovery) || !std::isfinite(windup + active + recovery))) return fail(IssueCode::InvalidTime);
 		const float duration = windup + active + recovery;
+		if (r.fields & (WeaponBreakTiming | Windup | ActiveTime | Recovery)) {
+			const bool editingBreak = (r.fields & WeaponBreakTiming) != 0;
+			const auto mode = editingBreak ? v.weaponBreakMode : a->weaponBreakMode;
+			const float time = editingBreak ? v.weaponBreakTime : a->weaponBreakTime;
+			if (mode == SceneWeaponBreakMode::Timeline && !SceneAttackDefinition::IsValidWeaponBreakTime(time, duration))
+				return fail(IssueCode::InvalidWeaponBreakTime);
+		}
 		if (r.fields & CameraShake) {
 			if (v.cameraShake && !v.cameraShake->IsValid(duration)) return fail(IssueCode::InvalidCameraShake);
 		} else if ((r.fields & (Windup | ActiveTime | Recovery)) && a->cameraShake &&
@@ -1112,6 +1122,11 @@ bool ValidateAndApplyValueEdit(SceneDocument& doc, const DocumentToken& current,
 		}
 		if (r.fields & HitAudio) assign(a->hitAudioClipPath, v.hitAudioClipPath);
 		if (r.fields & CameraShake) assign(a->cameraShake, v.cameraShake);
+		if (r.fields & WeaponBreakTiming) {
+			assign(a->weaponBreakMode, v.weaponBreakMode);
+			assign(a->weaponBreakModeExplicit, true);
+			assign(a->weaponBreakTime, v.weaponBreakMode == SceneWeaponBreakMode::Timeline ? v.weaponBreakTime : 0.0f);
+		}
 		if (r.fields & Windup) assign(a->windup,v.windup);
 		if (shiftTimes) a->hitWindows = std::move(shifted);
 		if (r.fields & BodyAnimation) assign(a->bodyAnimation, v.bodyAnimation);

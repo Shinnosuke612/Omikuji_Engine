@@ -5,6 +5,7 @@
 #include "SceneCatalog.h"
 #include "SceneDocument.h"
 #include "SceneEntityQuery.h"
+#include "SceneTransformResolver.h"
 #include "SceneUILayout.h"
 #include "SceneMenuLayout.h"
 #include "SceneInputKey.h"
@@ -419,6 +420,35 @@ bool AttackGeometryTarget(const SceneDocument& document, const SceneEntity* enti
 		return "FlowPreparation:MilestonePickupRoot";
 	}
 
+	// 奇襲枠は実際に使う敵原本を確認する。シーン内の配置IDをPrefabのローカルIDとして使わない。
+	bool CheckAmbushEnemyPrefab(const std::string& reference, bool& guaranteed) {
+		const auto logical = StringUtility::ToPath(reference);
+		if (!reference.ends_with(".prefab.json") || reference.find('\0') != std::string::npos ||
+			logical.has_root_path() || *logical.begin() != L"resources") return false;
+		for (const auto& part : logical) if (part == L"..") return false;
+		auto path = EditableResourcePath::ResolveResource(logical);
+		std::error_code ec;
+		if (!std::filesystem::is_regular_file(path,ec)) path = EditableResourcePath::ResolveForSave(logical);
+		SceneDocument prefab;
+		if (path.empty() || !prefab.Load(StringUtility::ToUtf8(path))) return false;
+		const auto& entities = prefab.GetEntities();
+		if (std::count_if(entities.begin(), entities.end(), [](const auto& e) { return !e.parentId; }) != 1) return false;
+		for (const auto& root : entities) {
+			if (root.parentId || !root.active) continue;
+			const auto* behavior = SceneEntityQuery::FindEnabledComponent(root, "EnemyBehavior");
+			if (!behavior) return false;
+			guaranteed = behavior->enemyKillRewardMode == "GuaranteedUpgradeDrop";
+			if (!guaranteed && behavior->enemyKillRewardMode != "MilestoneProgress") return false;
+			if (behavior->enemyMovementMode != "PositioningCharge") return true;
+			if (*ValidateEnemyChargeConfiguration(prefab, root, *behavior)) return false;
+			const auto* attack=behavior->enemyAttackHitBoxEntityId ? prefab.FindEntity(behavior->enemyAttackHitBoxEntityId) :
+				prefab.FindEntityByName(behavior->enemyAttackHitBoxEntityName);
+			const auto* hit=attack ? SceneEntityQuery::FindEnabledComponent(*attack,"HitBox") : nullptr;
+			return hit && std::isfinite(hit->hitBoxPlayerHitStunSeconds) && hit->hitBoxPlayerHitStunSeconds>=0;
+		}
+		return false;
+	}
+
 	// パネルが参照する実Playerの押下端を一つに絞り、他のGameplay行とのFの共有を拒む。
 	bool HasMilestonePickupBinding(const SceneDocument& document, uint64_t playerId) {
 		const auto fKey = ResolveSceneInputKey("F");
@@ -673,9 +703,20 @@ const char* SceneValidator::SpearSphereAxisIssue(const SceneDocument& document, 
 
 bool SceneValidator::IsKillMilestoneOpeningSpawner(const SceneDocument& document, const SceneEntity& entity, bool distributed) {
 	const auto* spawner = SceneEntityQuery::FindEnabledComponent(entity, "EnemySpawner");
-	return spawner && !entity.folder && SceneEntityQuery::IsEntityActiveInHierarchy(document, entity) &&
-		!spawner->enemySpawnerAutoStart && !spawner->enemySpawnerPrefabPath.empty() &&
-		(distributed || (spawner->enemySpawnerInitialCount > 0 && spawner->enemySpawnerInitialCount <= spawner->enemySpawnerMaxAlive));
+	if (!spawner || entity.folder || !SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) return false;
+	const auto eligible = [distributed](bool autoStart, const std::string& prefab, int initial, int maxAlive) {
+		return !autoStart && !prefab.empty() && (distributed || (initial > 0 && initial <= maxAlive));
+	};
+	if (spawner->enemySpawnerSpawnPoints.empty())
+		return eligible(spawner->enemySpawnerAutoStart, spawner->enemySpawnerPrefabPath, spawner->enemySpawnerInitialCount, spawner->enemySpawnerMaxAlive);
+	std::unordered_set<uint64_t> ids;
+	return std::all_of(spawner->enemySpawnerSpawnPoints.begin(), spawner->enemySpawnerSpawnPoints.end(), [&](const auto& point) {
+		return point.pointId && ids.insert(point.pointId).second && eligible(point.autoStart, point.prefabPath, point.initialCount, point.maxAlive);
+	});
+}
+
+bool SceneValidator::IsAmbushEnemyPrefab(const std::string& reference, bool& guaranteed) {
+	return CheckAmbushEnemyPrefab(reference, guaranteed);
 }
 
 bool SceneValidator::ValidateDocument(
@@ -695,6 +736,21 @@ bool SceneValidator::ValidateDocument(
 	};
 
 	std::unordered_map<uint64_t, const SceneEntity*> entitiesById;
+	const bool sceneRewardCheck = !filePath.ends_with(".prefab.json") && document.GetAssetId().empty();
+	std::optional<bool> hasRewardPickup;
+	const auto pickupConfigured = [&]() {
+		if (!hasRewardPickup.has_value()) {
+			const auto& all = document.GetEntities();
+			hasRewardPickup = std::any_of(all.begin(), all.end(), [&](const auto& e) {
+				const auto* flow = SceneEntityQuery::FindEnabledComponent(e, "GameFlowDirector");
+				return flow && SceneEntityQuery::IsEntityActiveInHierarchy(document,e) &&
+					flow->gameFlowProgressionMode == "KillMilestones" && flow->gameFlowMilestoneUpgradeMode == "Pickup" &&
+					!flow->gameFlowMilestoneUpgradePrefabPath.empty();
+			});
+		}
+		return *hasRewardPickup;
+	};
+	std::unordered_map<std::string,bool> spawnerDrops;
 	// 装飾用の素材欠落や参照切れでも、制作データを保存して選び直せる。
 	struct ParticleEffectCheck {
 		float frequency;
@@ -1266,6 +1322,47 @@ bool SceneValidator::ValidateDocument(
 					const auto spawnWarning = [&](std::string detail) {
 						addIssue(SceneValidationSeverity::Warning, owner.id, "FlowPreparation:" + std::move(detail));
 					};
+					std::unordered_set<uint64_t> entrances;
+					std::unordered_set<uint64_t> coordinateIds;
+					for (size_t i = 0; i < setting.gameFlowAmbushSites.size(); ++i) {
+						const auto& site = setting.gameFlowAmbushSites[i];
+						const auto warnRow = [&](const char* code) { spawnWarning(std::string(code) + " #" + std::to_string(i + 1)); };
+						const auto* entrance = document.FindEntity(site.entranceEntityId);
+						const auto* marker = document.FindEntity(site.spawnMarkerEntityId);
+						const auto* floor = componentAt(site.supportFloorEntityId, "OBBCollider");
+						const auto* body = componentAt(site.supportFloorEntityId, "PhysicsBody");
+						if (site.coordinates) {
+							const auto& c = *site.coordinates;
+							const auto finitePosition = [](const Vector3& p) {
+								return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+							};
+							if (site.entranceEntityId || site.spawnMarkerEntityId || !c.pointId || !coordinateIds.insert(c.pointId).second ||
+								!finitePosition(c.entrancePosition) || !finitePosition(c.spawnPosition) ||
+								!std::isfinite(c.entranceYawDegrees) || !std::isfinite(c.spawnYawDegrees) ||
+								!std::isfinite(c.entranceWidth) || c.entranceWidth <= 0.0f ||
+								!std::isfinite(c.entranceHeight) || c.entranceHeight <= 0.0f) warnRow("AmbushCoordinates");
+						} else if (!entrance || entrance->folder || !marker || marker->folder ||
+							site.entranceEntityId == site.spawnMarkerEntityId || site.supportFloorEntityId == site.entranceEntityId ||
+							site.supportFloorEntityId == site.spawnMarkerEntityId || !active(site.entranceEntityId) ||
+							!active(site.spawnMarkerEntityId) || !entrances.insert(site.entranceEntityId).second) warnRow("AmbushMarkers");
+						else {
+							Vector3 scale{}, position{};
+							Quaternion rotation{};
+							const auto gate = SceneTransformResolver::ResolveSceneWorldMatrix(document,*entrance);
+							const auto spawn = SceneTransformResolver::ResolveSceneWorldMatrix(document,*marker);
+							if (!DecomposeAffineMatrix(gate,scale,rotation,position) || !(std::abs(scale.x)>0 && std::abs(scale.y)>0) ||
+								!(std::hypot(gate.m[2][0],gate.m[2][2])>0.00001f*std::abs(scale.z)) ||
+								!DecomposeAffineMatrix(spawn,scale,rotation,position)) warnRow("AmbushTransform");
+						}
+						if (!floor || !floor->colliderActive || floor->colliderIsTrigger || !active(site.supportFloorEntityId) ||
+							(body && body->physicsBodyType != "Static")) warnRow("AmbushFloor");
+						if (!std::isfinite(site.entryDepth) || site.entryDepth <= 0) warnRow("AmbushDepth");
+						if (!filePath.ends_with(".prefab.json")) {
+							bool guaranteed = false;
+							if (!CheckAmbushEnemyPrefab(site.enemyPrefabPath, guaranteed)) warnRow("AmbushEnemy");
+							else if (guaranteed && setting.gameFlowMilestoneUpgradeMode != "Pickup") warnRow("AmbushReward");
+						}
+					}
 					if (!distributed && setting.gameFlowMilestoneSpawnPolicy != "OpeningPreparation")
 						spawnWarning("MilestoneSpawnPolicy");
 					if (distributed && (!std::isfinite(setting.gameFlowMilestoneSpawnMinDistance) ||
@@ -1294,24 +1391,29 @@ bool SceneValidator::ValidateDocument(
 							continue;
 						}
 						const auto* spawner = componentAt(id, "EnemySpawner");
-						if (distributed) {
-							const int group = spawner->enemySpawnerMilestoneTotalCount;
-							const int initial = spawner->enemySpawnerInitialCount;
-							if (group < 1 || group > 6 || group > spawner->enemySpawnerMaxAlive) {
+						const auto countPoint = [&](int group, int initial, int maxAlive) {
+							if (distributed && (group < 1 || group > 6 || group > maxAlive)) {
 								spawnWarning("MilestoneSpawnGroup " + std::to_string(id));
 								validTotals = false;
-								continue;
+								return;
 							}
-							if (initial != 0 && initial != group)
-								spawnWarning("MilestoneSpawnOpeningCount " + std::to_string(id));
-							else openingTotal += initial;
-							largestGroup = (std::max)(largestGroup, group);
-						} else if (spawner->enemySpawnerMilestoneTotalCount < spawner->enemySpawnerInitialCount) {
-							countIssue("MilestoneTotalCount " + std::to_string(id));
-							validTotals = false;
-							continue;
+							if (distributed) {
+								if (initial != 0 && initial != group) spawnWarning("MilestoneSpawnOpeningCount " + std::to_string(id));
+								else openingTotal += initial;
+								largestGroup = (std::max)(largestGroup, group);
+							} else if (group < initial) {
+								countIssue("MilestoneTotalCount " + std::to_string(id));
+								validTotals = false;
+								return;
+							}
+							total += group;
+						};
+						if (spawner->enemySpawnerSpawnPoints.empty()) {
+							countPoint(spawner->enemySpawnerMilestoneTotalCount, spawner->enemySpawnerInitialCount, spawner->enemySpawnerMaxAlive);
+						} else {
+							for (const auto& point : spawner->enemySpawnerSpawnPoints)
+								countPoint(point.milestoneTotalCount, point.initialCount, point.maxAlive);
 						}
-						total += spawner->enemySpawnerMilestoneTotalCount;
 					}
 					// 先置き全員と戦闘中の最大一群が、それぞれ全体上限に収まる必要がある。
 					const auto requiredLimit = (std::max)({int64_t{1}, int64_t{largestGroup}, openingTotal});
@@ -1372,12 +1474,13 @@ bool SceneValidator::ValidateDocument(
 				for (size_t phaseIndex = 0; !milestones && phaseIndex < setting.gameFlowPhases.size(); ++phaseIndex) {
 					const auto& phase = setting.gameFlowPhases[phaseIndex];
 					if (phase.id.empty() || !phaseIds.insert(phase.id).second || phase.waves.empty()) flowError("InvalidPhase");
-					std::unordered_set<uint64_t> spawnerIds;
+					std::unordered_set<SceneSpawnPointKey, SceneSpawnPointKeyHash> wavePoints;
 					for (const auto& wave : phase.waves) {
-						const auto* spawner = componentAt(wave.spawnerEntityId, "EnemySpawner");
-						if (!spawner || spawner->enemySpawnerAutoStart || spawner->enemySpawnerPrefabPath.empty() ||
-							wave.count <= 0 || !spawnerIds.insert(wave.spawnerEntityId).second || (briefing && !active(wave.spawnerEntityId))) flowError("WaveReference");
-						if (briefing && phaseIndex == 0 && spawner && wave.count > spawner->enemySpawnerMaxAlive) flowError("CapacityExceeded");
+						const SceneSpawnPointKey key{wave.spawnerEntityId, wave.spawnPointId};
+						const auto resolved = ResolveEnemySpawnPoint(document, key);
+						if (!resolved || resolved->settings.autoStart || resolved->settings.prefabPath.empty() || wave.count <= 0 ||
+							!wavePoints.insert(key).second || (briefing && !active(wave.spawnerEntityId))) flowError("WaveReference");
+						if (briefing && phaseIndex == 0 && resolved && wave.count > resolved->settings.maxAlive) flowError("CapacityExceeded");
 					}
 				}
 			}
@@ -1385,62 +1488,84 @@ bool SceneValidator::ValidateDocument(
 				auto spawnError = [&](const char* code) {
 					addIssue(SceneValidationSeverity::Error, owner.id, std::string("SpawnPreparation:") + code);
 				};
-				const bool validSettings = (setting.enemySpawnerSpawnAppearance == "Instant" || setting.enemySpawnerSpawnAppearance == "ScaleUp") &&
-					(setting.enemySpawnerSpawnCurve == "Linear" || setting.enemySpawnerSpawnCurve == "EaseOutCubic") &&
-					std::isfinite(setting.enemySpawnerSpawnStartScale) && setting.enemySpawnerSpawnStartScale >= 0.0f && setting.enemySpawnerSpawnStartScale <= 1.0f &&
-					std::isfinite(setting.enemySpawnerSpawnDuration) && (setting.enemySpawnerSpawnAppearance != "ScaleUp" || setting.enemySpawnerSpawnDuration > 0.0f);
-				if (!validSettings) spawnError("InvalidSettings");
-				if (validSettings && setting.enabled && setting.enemySpawnerSpawnAppearance == "ScaleUp") {
-					// ID再割当て前に参照を確認する。Assetを保存/移行しない。
-					SceneDocument prefab;
-					const auto path = EditableResourcePath::ResolveResource(StringUtility::ToPath(setting.enemySpawnerPrefabPath));
-					const bool loaded = !setting.enemySpawnerPrefabPath.empty() && prefab.Load(StringUtility::ToUtf8(path));
-					uint64_t root = 0;
-					for (const auto& entity : prefab.GetEntities()) if (entity.parentId == 0) {
-						if (root) { root = 0; break; }
-						root = entity.id;
+				std::unordered_set<std::string> inspectedScaleUpPrefabs;
+				const auto validatePresentation = [&](const std::string& prefabPath, const std::string& appearance, const std::string& curve,
+					float startScale, float duration) {
+					if (sceneRewardCheck && setting.enabled && !prefabPath.empty() && !pickupConfigured()) {
+						auto [result, inserted] = spawnerDrops.try_emplace(prefabPath,false);
+						if (inserted) {
+							bool guaranteed = false;
+							result->second = IsAmbushEnemyPrefab(prefabPath,guaranteed) && guaranteed;
+						}
+						if (result->second) addIssue(SceneValidationSeverity::Warning, owner.id, "FlowPreparation:AmbushReward");
 					}
-					if (!loaded || !root) spawnError("InvalidReference");
-					else {
-						auto internal = [&](uint64_t id, const std::string& name) {
-							if (!id && name.empty()) return true;
-							const auto* target = id ? prefab.FindEntity(id) : prefab.FindEntityByName(name);
-							if (!target) return false;
-							uint64_t current = target->id;
-							for (size_t depth = 0; current && depth <= prefab.GetEntities().size(); ++depth) {
-								if (current == root) return true;
-								const auto* parent = prefab.FindEntity(current);
-								current = parent ? parent->parentId : 0;
-							}
-							return false;
-						};
-						bool supported = true, hasMesh = false;
-						for (const auto& entity : prefab.GetEntities()) {
-							if (!internal(entity.id, {})) { supported = false; continue; }
-							for (const auto& c : entity.components) {
-								if (!c.enabled) continue;
-								if (c.type == "MeshRenderer" && !c.modelPath.empty()) hasMesh = true;
-								if (c.type == "PlayerBehavior" || c.type == "Camera" || c.type == "CameraPath" || c.type == "EnemySpawner" ||
-									c.type == "GameFlowDirector" || c.type == "MenuPanel" || c.type == "Projectile") supported = false;
-								if (c.type == "PrefabAnimator") for (const auto& clip : c.prefabAnimationClips) for (const auto& track : clip.tracks)
-									supported &= internal(track.targetEntityId, track.targetEntityName);
-								if (c.type == "HitBox") supported &= internal(c.hitBoxOwnerEntityId, c.hitBoxOwnerEntityName);
-								if (c.type == "Particle") for (const auto& rule : c.particleRules)
-									supported &= internal(rule.particleSpawnEntityId, rule.particleSpawnEntityName);
-								if (c.type == "HurtBox") supported &= internal(c.hurtBoxStatsEntityId, c.hurtBoxStatsEntityName);
-								if (c.type == "BoneAttachment") supported &= internal(c.boneAttachmentTargetEntityId, c.boneAttachmentTargetEntityName);
-								if (c.type == "EnemyBehavior") { supported &= internal(c.enemyAttackHitBoxEntityId, c.enemyAttackHitBoxEntityName); if (c.enemyCharge.poseEnabled) supported &= internal(c.enemyCharge.poseEntityId, ""); }
-								if (c.type == "StateMachine") for (const auto& state : c.stateMachineStates) for (const auto& parameter : state.parameters)
-									if (parameter.type == "Entity") supported &= internal(parameter.entityId, parameter.entityName);
-								if (c.type == "AttackSet") for (const auto& attack : c.attackDefinitions) {
-									supported &= internal(attack.animationTargetEntityId, attack.animationTargetEntityName) && internal(attack.hitBoxEntityId, attack.hitBoxEntityName);
-									for (const auto& window : attack.hitWindows) supported &= internal(window.hitBoxEntityId, window.hitBoxEntityName);
-									for (const auto& effect : attack.effectEvents) supported &= internal(effect.spawnEntityId, effect.spawnEntityName);
+					const bool validSettings = (appearance == "Instant" || appearance == "ScaleUp") &&
+						(curve == "Linear" || curve == "EaseOutCubic") &&
+						std::isfinite(startScale) && startScale >= 0.0f && startScale <= 1.0f &&
+						std::isfinite(duration) && (appearance != "ScaleUp" || duration > 0.0f);
+					if (!validSettings) spawnError("InvalidSettings");
+					if (validSettings && setting.enabled && appearance == "ScaleUp" && inspectedScaleUpPrefabs.insert(prefabPath).second) {
+						// ID再割当て前に参照を確認する。Assetを保存/移行しない。
+						SceneDocument prefab;
+						const auto path = EditableResourcePath::ResolveResource(StringUtility::ToPath(prefabPath));
+						const bool loaded = !prefabPath.empty() && prefab.Load(StringUtility::ToUtf8(path));
+						uint64_t root = 0;
+						for (const auto& entity : prefab.GetEntities()) if (entity.parentId == 0) {
+							if (root) { root = 0; break; }
+							root = entity.id;
+						}
+						if (!loaded || !root) spawnError("InvalidReference");
+						else {
+							auto internal = [&](uint64_t id, const std::string& name) {
+								if (!id && name.empty()) return true;
+								const auto* target = id ? prefab.FindEntity(id) : prefab.FindEntityByName(name);
+								if (!target) return false;
+								uint64_t current = target->id;
+								for (size_t depth = 0; current && depth <= prefab.GetEntities().size(); ++depth) {
+									if (current == root) return true;
+									const auto* parent = prefab.FindEntity(current);
+									current = parent ? parent->parentId : 0;
+								}
+								return false;
+							};
+							bool supported = true, hasMesh = false;
+							for (const auto& entity : prefab.GetEntities()) {
+								if (!internal(entity.id, {})) { supported = false; continue; }
+								for (const auto& c : entity.components) {
+									if (!c.enabled) continue;
+									if (c.type == "MeshRenderer" && !c.modelPath.empty()) hasMesh = true;
+									if (c.type == "PlayerBehavior" || c.type == "Camera" || c.type == "CameraPath" || c.type == "EnemySpawner" ||
+										c.type == "GameFlowDirector" || c.type == "MenuPanel" || c.type == "Projectile") supported = false;
+									if (c.type == "PrefabAnimator") for (const auto& clip : c.prefabAnimationClips) for (const auto& track : clip.tracks)
+										supported &= internal(track.targetEntityId, track.targetEntityName);
+									if (c.type == "HitBox") supported &= internal(c.hitBoxOwnerEntityId, c.hitBoxOwnerEntityName);
+									if (c.type == "Particle") for (const auto& rule : c.particleRules)
+										supported &= internal(rule.particleSpawnEntityId, rule.particleSpawnEntityName);
+									if (c.type == "HurtBox") supported &= internal(c.hurtBoxStatsEntityId, c.hurtBoxStatsEntityName);
+									if (c.type == "BoneAttachment") supported &= internal(c.boneAttachmentTargetEntityId, c.boneAttachmentTargetEntityName);
+									if (c.type == "EnemyBehavior") { supported &= internal(c.enemyAttackHitBoxEntityId, c.enemyAttackHitBoxEntityName); if (c.enemyCharge.poseEnabled) supported &= internal(c.enemyCharge.poseEntityId, ""); }
+									if (c.type == "StateMachine") for (const auto& state : c.stateMachineStates) for (const auto& parameter : state.parameters)
+										if (parameter.type == "Entity") supported &= internal(parameter.entityId, parameter.entityName);
+									if (c.type == "AttackSet") for (const auto& attack : c.attackDefinitions) {
+										supported &= internal(attack.animationTargetEntityId, attack.animationTargetEntityName) && internal(attack.hitBoxEntityId, attack.hitBoxEntityName);
+										for (const auto& window : attack.hitWindows) supported &= internal(window.hitBoxEntityId, window.hitBoxEntityName);
+										for (const auto& effect : attack.effectEvents) supported &= internal(effect.spawnEntityId, effect.spawnEntityName);
+									}
 								}
 							}
+							if (!supported || !hasMesh) spawnError("UnsupportedPrefab");
 						}
-						if (!supported || !hasMesh) spawnError("UnsupportedPrefab");
 					}
+				};
+				if (setting.enemySpawnerSpawnPoints.empty() || !setting.enemySpawnerPrefabPath.empty())
+					validatePresentation(setting.enemySpawnerPrefabPath, setting.enemySpawnerSpawnAppearance, setting.enemySpawnerSpawnCurve,
+						setting.enemySpawnerSpawnStartScale, setting.enemySpawnerSpawnDuration);
+				std::unordered_set<uint64_t> pointIds;
+				for (const auto& point : setting.enemySpawnerSpawnPoints) {
+					if (!point.pointId || !pointIds.insert(point.pointId).second || point.milestoneTotalCount < 0 || !std::isfinite(point.position.x) ||
+						!std::isfinite(point.position.y) || !std::isfinite(point.position.z) ||
+						!std::isfinite(point.interval) || !std::isfinite(point.radius)) spawnError("PointSettings");
+					validatePresentation(point.prefabPath, point.spawnAppearance, point.spawnCurve, point.spawnStartScale, point.spawnDuration);
 				}
 			}
 			auto menuError = [&](const std::string& message) {
@@ -3190,6 +3315,9 @@ bool SceneValidator::ValidateDocument(
 				for (const SceneAttackDefinition& attack : component.attackDefinitions) {
 					if (attack.cameraShake && !attack.cameraShake->IsValid(attack.windup + attack.activeTime + attack.recovery))
 						addIssue(SceneValidationSeverity::Warning, entity.id, "AttackCameraShake:Invalid / " + attack.name);
+					if (attack.weaponBreakMode == SceneWeaponBreakMode::Timeline &&
+						!SceneAttackDefinition::IsValidWeaponBreakTime(attack.weaponBreakTime, attack.windup + attack.activeTime + attack.recovery))
+						addIssue(SceneValidationSeverity::Error, entity.id, "AttackWeaponBreak:InvalidTime / " + attack.name);
 					if (!attack.swingAudioClipPath.empty()) {
 						const float duration = attack.windup + attack.activeTime + attack.recovery;
 						if (!IsAudioResourceReferenceAvailable(attack.swingAudioClipPath))
@@ -3376,6 +3504,8 @@ bool SceneValidator::ValidateDocument(
 					);
 				}
 				if (component.type == "HitBox") {
+					if (!std::isfinite(component.hitBoxPlayerHitStunSeconds) || component.hitBoxPlayerHitStunSeconds < 0)
+						addIssue(SceneValidationSeverity::Warning, entity.id, "EnemyCharge:PlayerHitStun");
 					validateEntityReference(
 						component.hitBoxOwnerEntityId,
 						"HitBox owner"
@@ -3418,6 +3548,10 @@ bool SceneValidator::ValidateDocument(
 					);
 				}
 			} else if (component.type == "EnemyBehavior") {
+				if (component.enemyKillRewardMode != "MilestoneProgress" && component.enemyKillRewardMode != "GuaranteedUpgradeDrop")
+					addIssue(SceneValidationSeverity::Warning, entity.id, "EnemyCharge:KillReward");
+				if (sceneRewardCheck && component.enabled && component.enemyKillRewardMode == "GuaranteedUpgradeDrop" && !pickupConfigured())
+					addIssue(SceneValidationSeverity::Warning, entity.id, "FlowPreparation:AmbushReward");
 				if (component.enemyMovementMode != "Legacy" && component.enemyMovementMode != "PositioningCharge")
 					addIssue(SceneValidationSeverity::Warning, entity.id, "EnemyPositioning:Mode");
 				if (component.enemyMovementMode == "PositioningCharge") {

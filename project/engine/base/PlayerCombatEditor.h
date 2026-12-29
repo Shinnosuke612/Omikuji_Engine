@@ -54,7 +54,7 @@ enum class IssueCode {
 	None, Stale, Locked, Playing, Missing, Ambiguous, Competing,
 	Legacy, UnknownAction, Disabled, ReceiverElsewhere, ReceiverMissing,
 	BodyMissing, FrozenAxes, HealthMissing, InvalidTime, InvalidDistance,
-	InvalidReaction, InvalidState, InvalidTarget, InvalidChoice, AddFailed, InvalidSpinMovement, AttackWindowOutOfRange, InvalidPoseValue, InvalidCombo, InvalidSoftLockRange, InvalidSpearSphereAxis, InvalidSwingAudioTime, InvalidCameraShake
+	InvalidReaction, InvalidState, InvalidTarget, InvalidChoice, AddFailed, InvalidSpinMovement, AttackWindowOutOfRange, InvalidPoseValue, InvalidCombo, InvalidSoftLockRange, InvalidSpearSphereAxis, InvalidSwingAudioTime, InvalidCameraShake, InvalidWeaponBreakTime
 };
 struct Issue { IssueCode code = IssueCode::None; std::string detail; size_t hitWindowNumber = 0, hitKeyNumber = 0; };
 
@@ -78,7 +78,7 @@ enum Field : uint64_t {
 	Trigger = 1ull << 12, MinimumPoise = 1ull << 13, PoiseStat = 1ull << 14,
 	PoiseDelay = 1ull << 15, State = 1ull << 16, SpinMoveSpeed = 1ull << 17, BodyAnimation = 1ull << 18,
 	SoftLockEnabled = 1ull << 19, SoftLockDistance = 1ull << 20, SoftLockMaxAngle = 1ull << 21, SphereAxisScale = 1ull << 22,
-	SwingAudio = 1ull << 23, HitAudio = 1ull << 24, CameraShake = 1ull << 25
+	SwingAudio = 1ull << 23, HitAudio = 1ull << 24, CameraShake = 1ull << 25, WeaponBreakTiming = 1ull << 26
 };
 struct AttackValues {
 	float windup = 0, activeTime = 0, recovery = 0, forward = 0, side = 0, angle = 0;
@@ -92,6 +92,8 @@ struct AttackValues {
 	float swingAudioTime = 0.0f;
 	std::string hitAudioClipPath;
 	std::optional<SceneAttackCameraShakeSettings> cameraShake;
+	SceneWeaponBreakMode weaponBreakMode = SceneWeaponBreakMode::OnHit;
+	float weaponBreakTime = 0.0f;
 };
 struct ReactionValues {
 	bool enabled = false;

@@ -513,7 +513,8 @@ void ScenePhysicsSystem::Step(
 	const SceneDocument* document,
 	const std::vector<SceneControlledMotion>& controlled,
 	std::vector<SceneControlledMotionResult>* results,
-	SceneParticleMovementObservation* movement
+	SceneParticleMovementObservation* movement,
+	bool walkingPlayer
 ) {
 	if (results) results->clear();
 	if (!playing) {
@@ -630,7 +631,9 @@ void ScenePhysicsSystem::Step(
 			shapes.push_back(shape);
 		}
 	}
-	physicsWorld_.Step(deltaTime, acceptedPlanarDeltas.empty() ? nullptr : &acceptedPlanarDeltas);
+	const auto* slopeWalker = walkingPlayer && advancePlayer && !restoredPlayerPose && playerEntity &&
+		!playerEntity->parentId ? &player->GetPhysicsBody() : nullptr;
+	physicsWorld_.Step(deltaTime, acceptedPlanarDeltas.empty() ? nullptr : &acceptedPlanarDeltas, slopeWalker);
 	// controlled contactとCombatが読む前に、同じ実ColliderとObjectを補正位置へ同期する。
 	if (boundsStepStart && !ConstrainPlayer(*player, *document, *playerEntity, *bounds, &restoredPlayerPose)) {
 		auto& body = player->GetPhysicsBody();

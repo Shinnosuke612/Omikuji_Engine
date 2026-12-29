@@ -18,7 +18,8 @@ struct SceneGameFlowTextRequest { uint64_t entityId = 0; std::string text; };
 enum class SceneGameFlowMotionRequestType { Play, Reset };
 struct SceneGameFlowMotionRequest { uint64_t entityId = 0; std::string clipId; SceneGameFlowMotionRequestType type = SceneGameFlowMotionRequestType::Play; };
 struct SceneGameFlowWaveRequest {
-	uint64_t spawnerEntityId = 0, generation = 0;
+	SceneSpawnPointKey point{};
+	uint64_t generation = 0;
 	int count = 0;
 	bool holdUntilGameplay = false;
 	int openingCount = 0;
@@ -37,7 +38,7 @@ struct SceneGameFlowResult {
 	std::vector<SceneGameFlowWaveRequest> waveRequests;
 	std::vector<SceneGameFlowEntityRequest> entityRequests;
 	// 開始前は、この有限Waveだけをpresentation時計で進める。
-	std::vector<uint64_t> preparationSpawnerIds;
+	std::vector<SceneSpawnPointKey> preparationSpawnPoints;
 	std::optional<SceneDistributedSpawnSettings> distributedSpawn;
 	ScenePreparationDiagnostic diagnostic;
 };
@@ -49,6 +50,7 @@ struct SceneMilestonePickupRight {
 	uint64_t milestone = 0;
 	Vector3 deathPosition{};
 	SceneMilestonePickupState state = SceneMilestonePickupState::Pending;
+	bool guaranteedDrop = false;
 };
 
 struct SceneMilestoneHudProgress {
@@ -79,8 +81,17 @@ public:
 	double GetBattleElapsedSeconds() const { return elapsedSeconds_; }
 #endif
 	// 同じRun内の敵ルート・出現世代を一度だけ数え、Spawnerの枠を確定すべき時だけtrue。
-	bool RecordKill(uint64_t enemyRoot, uint64_t activation, const Vector3& deathPosition);
+	// 一更新分の致死をまとめ、勝敗確定時にこの更新の確定ドロップだけを表示に残す。
+	void BeginMilestoneKillBatch() { milestonePickupSerialBeforeBatch_ = nextMilestonePickupSerial_; }
+	// 敵原本の確定報酬と、有限枠の集計資格を別々に受理する。
+	bool RecordKill(uint64_t enemyRoot, uint64_t activation, const Vector3& deathPosition,
+		bool guaranteedDrop, bool countsTowardClear);
 	bool UsesMilestonePickups() const { return milestonePickupMode_; }
+	// 既存の勝利演出中は最終奇襲の現物だけ表示する。取得や選択は受け付けない。
+	bool ShowsTerminalMilestoneDrop() const {
+		return killMilestones_ && !milestonePickupRights_.empty() &&
+			(state_ == SceneGameFlowState::ResultDelay || terminalDefeatDrop_);
+	}
 	uint64_t DirectorEntityId() const { return directorEntityId_; }
 	const std::string& MilestonePickupPrefab() const { return milestonePickupPrefab_; }
 	const std::vector<SceneMilestonePickupRight>& MilestonePickupRights() const { return milestonePickupRights_; }
@@ -120,7 +131,7 @@ private:
 	int countdownValue_ = 0;
 	uint64_t nextGeneration_ = 1;
 	std::vector<uint64_t> activeWaveGenerations_;
-	std::vector<uint64_t> activeSpawnerIds_;
+	std::vector<SceneSpawnPointKey> activeSpawnPoints_;
 	bool preparedFirstWave_ = false;
 	uint64_t documentGeneration_ = 0;
 	uint64_t diagnosticSerial_ = 0;
@@ -133,7 +144,10 @@ private:
 	uint64_t upgradePanel_ = 0, nextSelectionSerial_ = 0;
 	std::vector<SceneUpgradePoolEntry> upgradePool_;
 	bool killMilestones_ = false, milestoneUpgradesDisabled_ = false;
-	uint64_t kills_ = 0, resolvedMilestones_ = 0, milestonePlayerId_ = 0;
+	uint64_t kills_ = 0, regularKills_ = 0, resolvedMilestones_ = 0, milestonePlayerId_ = 0;
+	uint64_t nextMilestonePickupSerial_ = 0;
+	uint64_t milestonePickupSerialBeforeBatch_ = 0;
+	bool terminalDefeatDrop_ = false;
 	uint64_t milestoneKillTarget_ = 0;
 	int killsPerUpgrade_ = 1;
 	std::unordered_map<uint64_t, uint64_t> lastKillActivations_;

@@ -281,6 +281,20 @@ private:
 	uint64_t movementBoundsReportedGeneration_ = 0;
 	void ReportPreparationDiagnostic(const ScenePreparationDiagnostic& diagnostic, uint64_t& sourceSerial);
 	std::optional<SceneDistributedSpawnWorld> CaptureDistributedSpawnWorld(SceneDocument& document);
+	struct AmbushEntranceSample {
+		uint64_t floor = 0;
+		Vector3 foot{};
+	};
+	std::optional<AmbushEntranceSample> SampleAmbushEntrance() const;
+	void ObserveAmbushEntrance(const SceneDocument& document, const std::vector<SceneAmbushSite>& sites,
+		const std::optional<AmbushEntranceSample>& before, const Vector3& voluntaryDelta);
+	uint64_t ambushSiteGeneration_ = 0;
+	std::optional<SceneAmbushSiteKey> ambushVisit_;
+	// 攻撃側が指定した操作硬直。受け手の既存反応、HP無敵、重力とは別の戦闘時計。
+	struct PlayerHitStun {
+		uint64_t generation = 0, owner = 0;
+		float remaining = 0.0f;
+	} playerHitStun_;
 	bool IsLiveCombatEnemy(const SceneDocument& document, const SceneEntity& entity, const SceneSpawnFrame& frame) const;
 	void UpdateCombatFocus(const SceneDocument& document, float deltaTime);
 	void ClearCombatFocus();
@@ -290,17 +304,18 @@ private:
 		uint64_t generation = 0;
 		float elapsed = 0.0f, duration = 0.0f, strength = 0.0f;
 	} attackShake_;
-	struct NearbyCombatEnemy {
+	struct EnemyDirectionCandidate {
 		uint64_t id = 0, incarnation = 0;
 		Vector3 position{};
 		float distance = 0.0f;
 	};
-	void CollectNearbyCombatEnemies(
-		const SceneDocument& document, const SceneSpawnFrame& frame, const Vector3& playerPosition);
+	void CollectEnemyDirectionCandidates(
+		const SceneDocument& document, const SceneSpawnFrame& frame, const Vector3& playerPosition, bool collectGuide);
 	void UpdateEnemyDirectionGuide(const SceneDocument& document, const Camera& camera,
 		const std::unordered_map<uint64_t, float>& outlinedBuildings);
 	bool CanShowEnemyDirectionGuide(const SceneDocument& document) const;
-	std::vector<NearbyCombatEnemy> nearbyCombatEnemies_;
+	std::vector<EnemyDirectionCandidate> enemyDirectionCandidates_;
+	size_t nearbyCombatEnemyCount_ = 0;
 #if defined(DEVELOPMENT)
 	std::chrono::steady_clock::time_point nextEnemyDirectionTrace_{};
 #endif
@@ -473,6 +488,14 @@ private:
 	// 装備・内容世代・新規実行に固定。発行済みスローは攻撃が終わっても独立に満了する。
 	SceneWeaponBreakDamage weaponBreakDamage_{};
 	SceneWeaponBreakHitSettings weaponBreakSettings_{};
+	struct PendingWeaponBreak {
+		uint64_t generation = 0, player = 0, weapon = 0, execution = 0;
+		float deadline = 0.0f; // 回復短縮を反映した現実行内の戦闘秒。
+		Vector3 hitPosition{}, impactDirection{};
+		std::string particlePath;
+		float slowScale = 1.0f, slowSeconds = 0.0f;
+	};
+	std::optional<PendingWeaponBreak> pendingWeaponBreak_;
 	float weaponBreakSlowRemaining_ = 0.0f, weaponBreakSlowScale_ = 1.0f;
 	float weaponSwapSlowRemaining_ = 0.0f, weaponSwapSlowScale_ = 1.0f;
 	double weaponSwapSlowFadeElapsed_ = 0.0, weaponSwapSlowFadeSeconds_ = 0.0;
@@ -548,9 +571,12 @@ private:
 	void AdvanceWeaponPickupFlight(SceneDocument& document, float unscaledDelta,
 		const std::unordered_set<uint64_t>& strongReactions);
 	void ObserveWeaponPickupHits(SceneDocument& document, const std::vector<SceneCombatHitEvent>& hits, bool breakPhase,
-		const std::unordered_map<uint64_t, Matrix4x4>& sampledWeaponWorlds);
+		const std::unordered_map<uint64_t, Matrix4x4>& sampledWeaponWorlds,
+		const std::vector<SceneAttackTimeInterval>& attackIntervals, uint64_t advancedExecution, float advancedDeadline);
+	void CommitPendingWeaponBreak(SceneDocument& document, bool breakPhase, bool showEffects,
+		const Matrix4x4* sampledWorld = nullptr, bool allowFracture = true);
 	void PrepareSceneFractures(const SceneDocument* document);
-	void AcceptFractureContacts(const SceneDocument& document, const std::vector<SceneFractureContact>& contacts);
+	void AcceptFractureContacts(SceneDocument& document, const std::vector<SceneFractureContact>& contacts);
 	bool SpawnSceneFracture(const SceneEntity& entity, const Vector3& position, const Vector3& direction,
 		const Matrix4x4* objectWorldAtContact = nullptr);
 	void BreakPickupWeapon(SceneDocument& document, bool breakPhase);

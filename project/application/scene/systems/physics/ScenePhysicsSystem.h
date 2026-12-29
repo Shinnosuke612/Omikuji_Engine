@@ -97,6 +97,7 @@ public:
 	// controlledは同Frameのworld XZ区間。既存の重力/通常移動後に連続接触を解き、結果だけを返す。
 	// 不正形状/非可逆parentは当該突進を停止。resultsは初めにclearし、DamageやEntity追加は行わない。
 	// movementは任意の同Frame観測。通った自発変位をローカル座標で積算し、境界復元を不連続として記録する。
+	// walkingPlayerは戦闘や外力に上書きされていない通常のPlayer移動だけに指定する。
 	void Step(
 		Player* player,
 		const std::vector<SceneRuntimeObjectBinding>& bindings,
@@ -105,7 +106,8 @@ public:
 		const SceneDocument* document = nullptr,
 		const std::vector<SceneControlledMotion>& controlled = {},
 		std::vector<SceneControlledMotionResult>* results = nullptr,
-		SceneParticleMovementObservation* movement = nullptr
+		SceneParticleMovementObservation* movement = nullptr,
+		bool walkingPlayer = false
 	);
 	// Object同期後に採取する。Playerの行列は実Bodyへ一時同期し、借用行列を復元する。
 	// document/設定/速度は変更しない。戻り値はSceneやColliderを所有・参照しない。

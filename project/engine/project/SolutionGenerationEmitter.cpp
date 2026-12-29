@@ -252,8 +252,10 @@ namespace {
 			const bool isJsonPchCreator = target.kind == SolutionGenerationTargetKind::Engine && IsProjectSourcePath(file.projectRelativePath, L"engine/pch/JsonPch.cpp");
 			const std::string objectFileName = isJsonPchCreator ? "$(IntDir)cg_json_pch.obj" : GeneratedObjectFileName(file.projectRelativePath);
 			if (!beginCompileItem(file.projectRelativePath, objectFileName)) return false;
-			// DebugのEditor UIは標準COFFのセクション上限を超えるため、この翻訳単位だけ拡張形式にする。
-			if (target.kind == SolutionGenerationTargetKind::Engine && IsProjectSourcePath(file.projectRelativePath, L"engine/base/ImGuiManager.cpp")) {
+			// Debugで標準COFFのセクション上限を超える翻訳単位にだけ拡張形式を使う。
+			if (target.kind == SolutionGenerationTargetKind::Engine &&
+				(IsProjectSourcePath(file.projectRelativePath, L"engine/base/ImGuiManager.cpp") ||
+					IsProjectSourcePath(file.projectRelativePath, L"engine/scene/SceneDocument.cpp"))) {
 				output << "<AdditionalOptions Condition=\"'$(Configuration)|$(Platform)'=='Debug|x64'\">/bigobj %(AdditionalOptions)</AdditionalOptions>";
 			}
 			if (hasJsonPchSources && (isJsonPchCreator || IsJsonPchConsumer(file.projectRelativePath))) {
@@ -414,7 +416,7 @@ bool SolutionGenerationEmitter::EmitPreview(const SolutionGenerationModel& model
 
 std::string SolutionGenerationEmitter::ComputeInputIdentity(const SolutionGenerationModel& model) const {
 	std::ostringstream input;
-	input << (model.outputLayout == SolutionGenerationLayout::ProjectFilesV2 ? "cg3.solution-generation/input/v12\nlayout=project-files-v2\n" : "cg3.solution-generation/input/v11\nlayout=grouped-v1\n");
+	input << (model.outputLayout == SolutionGenerationLayout::ProjectFilesV2 ? "cg3.solution-generation/input/v12\nlayout=project-files-v2\n" : "cg3.solution-generation/input/v12\nlayout=grouped-v1\n");
 	if (model.outputLayout == SolutionGenerationLayout::ProjectFilesV2) input << "policy=" << kPolicyRevision << '\n';
 	std::error_code relativeError;
 	const std::filesystem::path artifactRelativeDirectory = std::filesystem::relative(model.artifactDirectory, model.projectRoot, relativeError).lexically_normal();

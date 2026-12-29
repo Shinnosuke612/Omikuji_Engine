@@ -702,6 +702,49 @@ PreparedPublishStatus TextureManager::TryPublishCompletedTexture(
 	return fail("Failed to publish the completed texture.");
 }
 
+bool TextureManager::TryRegisterPrecomputedSrgbDds(const std::string& textureKey,
+	const uint8_t* data, size_t dataSize, size_t width, size_t height, size_t mipLevels) {
+	if (HasTexture(textureKey)) return true;
+	constexpr size_t maxSide = 4096;
+	constexpr size_t dx10HeaderBytes = 148;
+	constexpr size_t fourCcOffset = 84;
+	constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+	if (!data || width == 0 || height == 0 || width > maxSide || height > maxSide ||
+		dataSize < dx10HeaderBytes || std::memcmp(data, "DDS ", 4) != 0 ||
+		std::memcmp(data + fourCcOffset, "DX10", 4) != 0) return false;
+
+	// 4096上限で積を抑え、ヘッダーが示す単面の全段と実ファイルの長さを割当前に照合する。
+	size_t expectedSize = dx10HeaderBytes;
+	size_t fullMipCount = 0;
+	for (size_t w = width, h = height;; w = (std::max)(w / 2, size_t{1}), h = (std::max)(h / 2, size_t{1})) {
+		expectedSize += w * h * 4;
+		++fullMipCount;
+		if (w == 1 && h == 1) break;
+	}
+	if (fullMipCount < 2 || mipLevels != fullMipCount || dataSize != expectedSize) return false;
+	const auto matches = [&](const DirectX::TexMetadata& metadata) {
+		return metadata.dimension == DirectX::TEX_DIMENSION_TEXTURE2D && !metadata.IsCubemap() &&
+			metadata.arraySize == 1 && metadata.depth == 1 && metadata.format == format &&
+			metadata.width == width && metadata.height == height && metadata.mipLevels == mipLevels;
+	};
+	DirectX::TexMetadata header{};
+	if (FAILED(DirectX::GetMetadataFromDDSMemory(data, dataSize, DirectX::DDS_FLAGS_NONE, header)) || !matches(header))
+		return false;
+	DirectX::ScratchImage image;
+	if (FAILED(DirectX::LoadFromDDSMemory(data, dataSize, DirectX::DDS_FLAGS_NONE, nullptr, image)) ||
+		!matches(image.GetMetadata()) || image.GetImageCount() != mipLevels) return false;
+	for (size_t mip = 0, w = width, h = height; mip < mipLevels; ++mip) {
+		const auto* level = image.GetImage(mip, 0, 0);
+		if (!level || !level->pixels || level->width != w || level->height != h || level->format != format ||
+			level->rowPitch != w * 4 || level->slicePitch != w * h * 4) return false;
+		w = (std::max)(w / 2, size_t{1});
+		h = (std::max)(h / 2, size_t{1});
+	}
+	if (!RegisterTexture(textureKey, image, image.GetMetadata())) return false;
+	failedTextureKeys.erase(textureKey);
+	return true;
+}
+
 bool TextureManager::RegisterTexture(
 	const std::string& textureKey,
 	const DirectX::ScratchImage& loadedImage,

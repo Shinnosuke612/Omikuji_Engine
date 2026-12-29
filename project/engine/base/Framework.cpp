@@ -170,6 +170,7 @@ void Framework::Finalize() {
 	imguiManager_ = nullptr;
 #endif
 
+	if (dxCommon_) dxCommon_->ResolveObjectDrawsBeforeSrvShutdown();
 	delete srvManager_;
 	srvManager_ = nullptr;
 

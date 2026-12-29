@@ -636,6 +636,7 @@ void SceneCombatSystem::Update(
 		auto& fact = hitEvents_.back();
 		fact.acceptedHitSerial = ++acceptedSerial_; fact.contentGeneration = contentGeneration_;
 		fact.hitBoxId = hit.entity->id; fact.windowSerial = hit.component->hitBoxAttackWindowSerial;
+		fact.playerHitStunSeconds = hit.component->hitBoxPlayerHitStunSeconds;
 		fact.activationId = activations_.at({fact.hitBoxId, fact.windowSerial});
 		fact.controlledAttack = candidate.swept != nullptr;
 		const auto spawn=spawnGenerations_.find(hitOwner->id);

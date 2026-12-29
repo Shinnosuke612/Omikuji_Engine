@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <functional>
 #if defined(DEVELOPMENT)
 #include <format>
@@ -85,6 +86,28 @@ namespace {
 				<< override.texturePath << ';';
 		}
 		return stream.str();
+	}
+
+	std::vector<Object3d::MaterialOverride> BuildObjectMaterialOverrides(
+		const std::vector<SceneMeshMaterialOverride>& overrides
+	) {
+		std::vector<Object3d::MaterialOverride> result;
+		result.reserve(overrides.size());
+		for (const auto& value : overrides) {
+			result.push_back({value.materialName, value.enabled, value.colorOverrideEnabled,
+				value.color, value.texturePath});
+		}
+		return result;
+	}
+
+	void SyncModelLocalTransform(const SceneDocument& document, const SceneEntity& entity, Object3d& object) {
+		auto& transform = object.GetTransform();
+		const auto local = SceneTransformResolver::ResolveVisualLocalTransform(document, entity);
+		transform.scale = local.scale;
+		transform.rotate = MakeEulerFromQuaternion(local.rotate);
+		transform.translate = local.translate;
+		transform.useQuaternionRotation = true;
+		transform.quaternionRotate = local.rotate;
 	}
 
 	Object3dCommon::CullMode ToObjectCullMode(const std::string& cullMode) {
@@ -298,7 +321,7 @@ struct SceneObjectSystem::FractureState {
 	};
 	struct Piece {
 		Vector3 pivot{};
-		std::unique_ptr<Model> model;
+		std::shared_ptr<Model> model;
 		std::array<std::unique_ptr<Object3d>, kCopies> objects;
 		std::array<Motion, kCopies> motion;
 	};
@@ -685,13 +708,7 @@ void SceneObjectSystem::SyncModelSettings(SceneDocument* document, const SceneEn
 		deathParticipants_.erase(entity.id);
 	}
 
-	Transform& runtimeTransform = runtime.object->GetTransform();
-	const auto local = SceneTransformResolver::ResolveVisualLocalTransform(*document, entity);
-	runtimeTransform.scale = local.scale;
-	runtimeTransform.rotate = MakeEulerFromQuaternion(local.rotate);
-	runtimeTransform.translate = local.translate;
-	runtimeTransform.useQuaternionRotation = true;
-	runtimeTransform.quaternionRotate = local.rotate;
+	SyncModelLocalTransform(*document, entity, *runtime.object);
 	const bool isWaterVolume = HasComponent(entity, "WaterVolume");
 	runtime.object->SetCullMode(
 		isWaterVolume
@@ -757,24 +774,18 @@ void SceneObjectSystem::SyncModelSettings(SceneDocument* document, const SceneEn
 	const std::string materialOverrideSignature =
 		BuildMaterialOverrideSignature(materialOverrides);
 	if (runtime.materialOverrideSignature != materialOverrideSignature) {
-		std::vector<Object3d::MaterialOverride> objectOverrides;
-		objectOverrides.reserve(materialOverrides.size());
-		for (const SceneMeshMaterialOverride& override : materialOverrides) {
-			objectOverrides.push_back({
-				override.materialName,
-				override.enabled,
-				override.colorOverrideEnabled,
-				override.color,
-				override.texturePath
-			});
-		}
-		runtime.object->SetMaterialOverrides(objectOverrides);
+		runtime.object->SetMaterialOverrides(BuildObjectMaterialOverrides(materialOverrides));
 		runtime.materialOverrideSignature = materialOverrideSignature;
 	}
 	if (HasComponent(entity, "PlayerBehavior")) {
 		runtime.object->SetDissolve(0.0f);
 	}
 
+	SyncModelPhysics(entity, runtime, physicsSystem, editing);
+}
+
+void SceneObjectSystem::SyncModelPhysics(const SceneEntity& entity, ModelRuntime& runtime,
+	ScenePhysicsSystem& physicsSystem, bool editing) {
 	SyncColliderSettings(entity, runtime);
 	const SceneComponent* physicsBody = FindEnabledComponent(entity, "PhysicsBody");
 	const bool wasPhysicsBody = runtime.hasPhysicsBody;
@@ -874,42 +885,62 @@ void SceneObjectSystem::SyncModelsInternal(
 		const bool hasRenderer = !modelPath.empty();
 		requiredIds.insert(entity.id);
 		auto found = models_.find(entity.id);
-		if (
-			found != models_.end() &&
-			(
-				found->second.modelPath != modelPath ||
-				found->second.hasRenderer != hasRenderer
-			)
-		) {
-			models_.erase(found);
-			found = models_.end();
-		}
-
-		if (found == models_.end()) {
+		const bool firstModel = found == models_.end();
+		if (firstModel || found->second.modelPath != modelPath || found->second.hasRenderer != hasRenderer) {
 #if defined(DEVELOPMENT)
 			EnemySpawnTrace::ObjectScope spawnTrace(document->GetContentGeneration(), entity.id);
-			EnemySpawnTrace::Timer construction(EnemySpawnTrace::Stage::ObjectCreate);
 #endif
-			ModelRuntime runtime{};
-			runtime.object = std::make_unique<Object3d>();
-			runtime.object->Initialize(Object3dCommon::GetInstance());
+			ModelRuntime unpublished{};
+			auto& runtime = firstModel ? unpublished : found->second;
+			std::string nextPath;
+			std::string nextSignature;
+			const auto prepare = [&]() {
+				try {
+					if (firstModel) {
 #if defined(DEVELOPMENT)
-			construction.Stop();
+						EnemySpawnTrace::Timer construction(EnemySpawnTrace::Stage::ObjectCreate);
 #endif
-			if (hasRenderer) {
+						unpublished.object = std::make_unique<Object3d>();
+						if (!unpublished.object->Initialize(Object3dCommon::GetInstance())) {
+							Logger::Log("Object3d buffer initialization failed for entity " + std::to_string(entity.id) + "\n");
+							return false;
+						}
+					}
+					static const std::vector<SceneMeshMaterialOverride> noOverrides;
+					const auto& sourceOverrides = meshRenderer ? meshRenderer->meshMaterialOverrides : noOverrides;
+					nextPath = modelPath;
+					nextSignature = BuildMaterialOverrideSignature(sourceOverrides);
+					if (!hasRenderer) return firstModel || runtime.object->SetModel(nullptr);
+					const auto overrides = BuildObjectMaterialOverrides(sourceOverrides);
 #if defined(DEVELOPMENT)
-				const auto loadStart = measuredBackground ? AlleyObjectWork::Clock::now() : AlleyObjectWork::Clock::time_point{};
+					const auto loadStart = measuredBackground ? AlleyObjectWork::Clock::now() : AlleyObjectWork::Clock::time_point{};
 #endif
-				ModelManager::GetInstance()->LoadModel(modelPath);
+					ModelManager::GetInstance()->LoadModel(modelPath);
 #if defined(DEVELOPMENT)
-				if (measuredBackground) measuredBackground->modelLoads[entity.id] = AlleyObjectWork::Clock::now() - loadStart;
+					if (measuredBackground) measuredBackground->modelLoads[entity.id] = AlleyObjectWork::Clock::now() - loadStart;
 #endif
-				runtime.object->SetModel(modelPath);
+					return runtime.object->SetModel(modelPath, overrides);
+				} catch (const std::exception&) {
+					return false;
+				}
+			};
+			if (!prepare()) {
+				if (!firstModel) {
+					// モデルの設定を再試行する間も、既存個体の移動と物理同期は続ける。
+					SyncModelLocalTransform(*document, entity, *runtime.object);
+					SyncModelPhysics(entity, runtime, physicsSystem, editing);
+				}
+				continue;
 			}
-			runtime.modelPath = modelPath;
+
+			// 公開済みのObject、Collider、Bodyを動かさず、成功したモデルの識別だけを更新する。
+			runtime.modelPath.swap(nextPath);
+			runtime.materialOverrideSignature.swap(nextSignature);
 			runtime.hasRenderer = hasRenderer;
 			runtime.replayIncarnation = nextReplayIncarnation_++;
-			found = models_.emplace(entity.id, std::move(runtime)).first;
+			runtime.animatorInitialized = false;
+			runtime.animatorBoneClipPaths.clear();
+			if (firstModel) found = models_.emplace(entity.id, std::move(unpublished)).first;
 		}
 
 		SyncModelSettings(document, entity, found->second, physicsSystem,
@@ -1227,9 +1258,12 @@ RuntimePrepareStep SceneObjectSystem::StepProgressiveEditObjects(const SceneDocu
 					if (ready && model->HasSkinning() && firstFramePresented && !sameModel) {
 						// スキン資源は初回描画後に一個体だけ既存の初期化で作る。
 						auto object = std::make_unique<Object3d>();
-						object->Initialize(Object3dCommon::GetInstance());
+						if (!object->Initialize(Object3dCommon::GetInstance()) || !object->SetModel(model)) {
+							failedEditMeshes_[entity.id] = signature;
+							diagnostic = "Failed to initialize Object3d for the prepared skinned model.";
+							return Step::Failed;
+						}
 						object->SetCamera(&camera);
-						object->SetModel(model);
 						std::vector<Object3d::MaterialOverride> overrides;
 						for (const auto& v : mesh->meshMaterialOverrides)
 							overrides.push_back({v.materialName, v.enabled, v.colorOverrideEnabled, v.color, v.texturePath});
@@ -1342,13 +1376,13 @@ void SceneObjectSystem::SyncSprites(const SceneDocument* document) {
 		}
 
 		if (found == sprites_.end()) {
-			textures.LoadTexture(spriteRenderer->texturePath);
+			if (!textures.LoadTexture(spriteRenderer->texturePath)) continue;
 			SpriteRuntime runtime{};
 			runtime.sprite = std::make_unique<Sprite>();
-			runtime.sprite->Initialize(
+			if (!runtime.sprite->Initialize(
 				SpriteCommon::GetInstance(),
 				spriteRenderer->texturePath
-			);
+			)) continue;
 			runtime.texturePath = spriteRenderer->texturePath;
 			found = sprites_.emplace(entity.id, std::move(runtime)).first;
 		}
@@ -1745,7 +1779,8 @@ bool SceneObjectSystem::PrepareModelFracture(const std::string& assetKey, const 
 		constexpr uint64_t align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 		const auto allocated = [align](uint64_t bytes) { return ((bytes + align - 1) / align) * align; };
 		const uint64_t materials = source->GetMaterialSlots().size() + 1;
-		const uint64_t constants = (materials + FractureState::kCopies * (3 + materials)) * align;
+		// 破片は主ビューの一対を基本3本とは別に固定する。
+		const uint64_t constants = (materials + FractureState::kCopies * (5 + materials)) * align;
 		uint64_t preparedBytes = 0;
 		for (const auto& piece : asset.pieces)
 			preparedBytes += constants + allocated(piece.vertices.size() * sizeof(Model::VertexData)) +
@@ -1784,13 +1819,15 @@ bool SceneObjectSystem::PrepareModelFracture(const std::string& assetKey, const 
 			// 断面と外面を同じModelのスロットに載せ、材質上書きは各表示個体にだけ持たせる。
 			const uint64_t bytes = data.vertices.size() * sizeof(Model::VertexData) + data.indices.size() * sizeof(uint32_t);
 			std::unique_ptr<ModelBuild> build;
+			std::unique_ptr<Model> preparedPiece;
 			FractureState::Piece output;
 			if (!manager->TryBeginPrepared(prepared, build, diagnostic) ||
 				Model::StepPrepared(*build, {bytes + 4096, 16}, diagnostic) != PreparedBuildStep::Ready ||
-				!Model::TryTakePrepared(*build, output.model)) {
+				!Model::TryTakePrepared(*build, preparedPiece)) {
 				if (diagnostic.empty()) diagnostic = "Fracture geometry could not be published in its preparation budget.";
 				return false;
 			}
+			output.model = std::move(preparedPiece);
 			output.pivot = piece.pivot;
 			for (auto& object : output.objects) {
 				object = std::make_unique<Object3d>();
@@ -1805,6 +1842,7 @@ bool SceneObjectSystem::PrepareModelFracture(const std::string& assetKey, const 
 					if (diagnostic.empty()) diagnostic = "A fracture draw slot exceeded its preparation budget.";
 					return false;
 				}
+				object->SetFractureModelOwner(output.model);
 			}
 			candidate.pieces.push_back(std::move(output));
 		}
@@ -2177,8 +2215,9 @@ void SceneObjectSystem::DrawUISprite(uint64_t entityId, const Matrix4x4& unitQua
 	if (found == sprites_.end() || !found->second.sprite) return;
 	SpriteCommon::GetInstance()->SetCommonRenderState(target, true);
 	found->second.sprite->UpdateUI(unitQuadToClip, color);
-	found->second.sprite->Draw(editorView);
-	if (hudQuads && color.w > 0.0f) hudQuads->push_back(unitQuadToClip);
+	if (found->second.sprite->Draw(editorView) && hudQuads && color.w > 0.0f) {
+		hudQuads->push_back(unitQuadToClip);
+	}
 }
 
 void SceneObjectSystem::CollectShadowCasters(
@@ -2348,4 +2387,21 @@ void SceneObjectSystem::RefreshTransforms(const SceneDocument& document, const s
 	for (const auto& entity : document.GetEntities()) {
 		for (uint64_t id : changedTargets) if (entity.id == id || document.IsDescendantOf(entity.id, id)) { refresh(entity.id); break; }
 	}
+}
+
+void SceneObjectSystem::RefreshSwordLandingPose(const SceneDocument& document, uint64_t owner, uint64_t weapon,
+	const SceneAttackRunnerSystem& attacks) {
+	std::vector<uint64_t> roots;
+	if (owner) roots.push_back(owner);
+	if (weapon && weapon != owner) roots.push_back(weapon);
+	for (const auto id : roots) {
+		if (auto* runtime = FindModelRuntime(id); runtime && runtime->object) {
+			float time = 0.0f;
+			const auto* clip = runtime->hasAnimator
+				? attacks.GetBodyAnimation(id, document.GetContentGeneration(), time) : nullptr;
+			runtime->object->SampleAttackBody(clip, time);
+		}
+	}
+	// 既存の親子順に骨とTransformを再計算し、後続のAttachmentに渡す。
+	RefreshTransforms(document, roots);
 }

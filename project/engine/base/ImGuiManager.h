@@ -18,6 +18,7 @@
 #include "../math/Vector4.h"
 #include "../scene/PrefabAssetRegistry.h"
 #include "../scene/PrefabEditorSession.h"
+#include "MeshColliderAuthoring.h"
 #include "../scene/SceneUIEditorView.h"
 #include "../scene/ScenePreparationDiagnostic.h"
 #include "../particle/ParticleEffectEditor.h"
@@ -609,6 +610,27 @@ private:
 	void CreateDockSpace();
 	void BuildDefaultLayout();
 	void DrawHierarchyWindow(const char* sceneName);
+	void OpenMeshColliderPlan(const SceneDocument& document, uint64_t entity, bool folder, bool prefab);
+	void DrawMeshColliderDialog();
+	void DrawMeshColliderEntry(SceneDocument& document, SceneEntity& entity, bool prefab, SceneComponent* collider);
+	std::optional<MeshColliderAuthoring::Plan> meshColliderPlan_;
+	// Sceneの現在の表示だけに属する。履歴・文書差替え後に同じ数値IDを再利用しない。
+	struct CollisionPartLocation {
+		uint64_t epoch = 0, generation = 0, owner = 0, part = 0;
+	};
+	struct CollisionPartRequest {
+		CollisionPartLocation location;
+		bool back = false;
+	};
+	std::optional<CollisionPartLocation> collisionPartReturn_;
+	std::optional<CollisionPartRequest> collisionPartRequest_;
+	std::optional<CollisionPartLocation> collisionPartOpen_;
+	bool collisionPartWarning_ = false;
+	void DrawCollisionPartLinks(const SceneDocument& doc, const SceneEntity& entity);
+	void FinishCollisionPartNavigation();
+	bool meshColliderOpen_ = false, meshColliderPrefab_ = false;
+	uint64_t meshColliderEpoch_ = 0;
+	std::string meshColliderPrefabPath_;
 	void DrawInspectorWindow();
 	// 要求は値で保持し、各Inspectorの構造操作が終わってから既存Undo枠へ適用する。
 	PlayerCombatEditor::DocumentToken MakePlayerCombatToken(const SceneDocument& document, bool prefab) const;
@@ -1006,6 +1028,63 @@ private:
 	void DrawConsoleWindow();
 	void DrawLoadedScenesWindow();
 	void DrawPrefabWindow();
+	void DrawModelMaterialOverrides(SceneDocument& document, SceneComponent& component, bool prefab);
+	bool DrawEnemyPrefabAuthoring(std::string& openRequest);
+	void RefreshEnemyPrefabChoices();
+	std::string enemyCopyName_;
+	std::vector<std::string> ambushPrefabChoices_;
+	// 地点は実Entityではない。参照と座標は適用までこの画面が所有し、履歴には確定したSceneだけを渡す。
+	enum class AmbushOperation { Edit, Add, Duplicate };
+	enum class AmbushPick { None, Floor, Entrance, Spawn };
+	struct AmbushEdit {
+		uint64_t director = 0, component = 0, epoch = 0, generation = 0, revision = 0;
+		size_t index = 0;
+		int rowOffset = 0;
+		AmbushOperation operation = AmbushOperation::Edit;
+		AmbushPick pick = AmbushPick::None;
+		SceneAmbushSite original{}, values{};
+		std::optional<Vector3> entrance, spawn;
+	};
+	AmbushEdit ambushEdit_{};
+	// 仮想地点の選択とギズモはSceneのEntity選択から独立させ、明示適用まで正本に触れない。
+	struct NormalSpawnEdit {
+		uint64_t owner = 0, component = 0, epoch = 0, generation = 0, revision = 0;
+		uint64_t sourcePointId = 0, floor = 0;
+		SceneEnemySpawnPoint point{};
+		int rowOffset = 0;
+		bool newRow = false, chooseOrigin = false, pickFloor = false;
+	};
+	NormalSpawnEdit normalSpawn_{};
+	bool spawnEntranceSelected_ = true;
+	int spawnGizmoOperation_ = 0; // W: XYZ / E: Y回転 / R: 入口の幅・高さ
+
+	bool spawnSceneClickHandled_ = false;
+	std::unordered_set<uint64_t> issuedSpawnPointIds_;
+	uint64_t NextSpawnPointId();
+	void OpenNormalSpawn(uint64_t owner, uint64_t pointId, bool duplicate = false);
+	void DrawSpawnOwnerMenu(bool ambush, bool create);
+	void DrawNormalSpawnInspector();
+	void DrawNormalSpawnRows(const SceneEntity& owner, const SceneComponent& component);
+	void ApplyNormalSpawn(bool remove);
+	void SyncNormalSpawn();
+	void DrawSpawnPointScene(float x, float y, float width, float height, bool hovered);
+	bool ConvertAmbushToCoordinates();
+	bool HasSpawnDraftEdits() const;
+	bool DiscardPendingSpawnDraft();
+	struct AmbushInspectorLink {
+		uint64_t epoch=0,generation=0,director=0,component=0,target=0,point=0,entrance=0;
+	};
+	std::optional<AmbushInspectorLink> ambushInspectorLink_;
+	bool ambushWaitRelease_ = false;
+	std::string ambushWarning_;
+	void SelectAmbushSite(uint64_t director, uint64_t component, size_t index, AmbushOperation operation);
+	void RestoreAmbushSelection();
+	void SyncAmbushSelection();
+	void DrawAmbushInspector();
+	bool DrawAmbushFields(SceneDocument& document, SceneAmbushSite& site, bool draft);
+	void DrawAmbushOverlay(float x, float y, float width, float height);
+	void PickAmbushPoint(float x, float y, float width, float height);
+	void ApplyAmbushSite(bool remove);
 	void DrawPrefabInspectorWindow();
 	void RequestOpenPrefab(const std::string& filePath, int historyIndex = -1);
 	bool OpenPrefab(const std::string& filePath, int historyIndex = -1);

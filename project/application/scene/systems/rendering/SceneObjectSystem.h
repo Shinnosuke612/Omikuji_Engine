@@ -107,6 +107,9 @@ public:
 	// Agent・Physics・Environmentへ渡す非所有参照を、Object同期直後に再構築する。
 	// 変更対象と子のlocal/worldだけ同期。Animation/Asset/Physics/Pool世代は進めない。
 	void RefreshTransforms(const SceneDocument& document, const std::vector<uint64_t>& changedTargets);
+	// 着地直後の既存Playerと武器枝だけを、時計やBindingを更新せず再評価する。
+	void RefreshSwordLandingPose(const SceneDocument& document, uint64_t owner, uint64_t weapon,
+		const SceneAttackRunnerSystem& attacks);
 	void BuildBindings(
 		SceneDocument& document,
 		std::vector<SceneRuntimeObjectBinding>& bindings
@@ -205,6 +208,7 @@ private:
 		bool allowAnimatorAutoPlay, bool editing, bool advanceAnimation,
 		std::unordered_set<uint64_t>& initialAnimationPoseIds);
 	void SyncColliderSettings(const SceneEntity&, ModelRuntime&, const Matrix4x4* world = nullptr);
+	void SyncModelPhysics(const SceneEntity&, ModelRuntime&, ScenePhysicsSystem&, bool editing);
 	void SyncModelsInternal(
 		SceneDocument* document,
 		ScenePhysicsSystem& physicsSystem,

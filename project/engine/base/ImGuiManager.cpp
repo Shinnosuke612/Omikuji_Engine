@@ -2,6 +2,7 @@
 #include "ImGuiManager.h"
 #include "../scene/SceneAttackHitGeometryEvaluator.h"
 #include "../collision/OBBCollider.h"
+#include "../collision/SphereCollider.h"
 #include "../project/ProjectAccessLock.h"
 #include "EditorComponentCatalog.h"
 #include "PostProcessSettingsEditor.h"
@@ -76,8 +77,26 @@
 #include <map>
 
 namespace {
+	// ロード時のJSON診断と、適用・開始設定確認の診断を同じ原因と対処で案内する。
+	const char* SpawnCoordinateIssueText(EditorLanguage language,std::string_view issue) {
+		if (issue.find("SpawnPreparation:PointSettings")!=std::string_view::npos)
+			return SelectEditorText(language,"通常スポナーの地点ごとに正の重複しないID、XYZの3数値、有効な半径・間隔・出現設定を指定してください。",
+				"Give each normal spawn point a unique positive ID, three XYZ values and valid radius, interval and spawn settings.");
+		if (issue.find("FlowPreparation:AmbushCoordinates")!=std::string_view::npos)
+			return SelectEditorText(language,"奇襲地点の旧参照か座標の一方を使い、正の重複しない地点ID、入口と足元のXYZ・向き、正の幅と高さを指定してください。",
+				"Use either legacy references or coordinates. Give each ambush site a unique positive ID, entrance and feet XYZ and facing, and positive width and height.");
+		return nullptr;
+	}
+
 	// 編集画面で扱う診断を翻訳し、その他は既存の文面を使う。
 	std::string AttackGeometryIssueText(EditorLanguage language, const std::string& issue) {
+		if (const char* message=SpawnCoordinateIssueText(language,issue)) return message;
+		if (issue.find("EnemyCharge:PlayerHitStun") != std::string::npos)
+			return SelectEditorText(language, "攻撃判定のプレイヤー操作硬直に0以上の秒数を数値で設定してください。","Set player input stun on the HitBox to a nonnegative number of seconds.");
+		if (issue.find("EnemyCharge:KillReward") != std::string::npos)
+			return SelectEditorText(language, "敵の撃破報酬に通常進捗または強化を必ずドロップの方式名を設定してください。","Set the enemy kill reward mode to MilestoneProgress or GuaranteedUpgradeDrop.");
+		if (issue.find("FlowPreparation:Ambush") != std::string::npos)
+			return SelectEditorText(language, "ゲーム進行の奇襲地点は行の配列で保存します。各行のEntity ID、数値の距離、敵Prefabの参照を確認してください。","Check the ambush site list. Each row takes integer entity IDs, a numeric entry depth and an enemy prefab path.");
 		if (issue.find("Particle:AmbiguousLegacyVariantOverride") != std::string::npos) {
 			return SelectEditorText(language,
 				"Prefab Variantを開けません。Particleの旧差分は継承元の設定が1行のときだけ適用できます。継承元を1行に戻し、Variantを開いて保存してから設定を増減してください。",
@@ -691,6 +710,10 @@ namespace {
 	}
 
 	const char* EnemyPositioningIssue(EditorLanguage language, const std::string& issue) {
+		if (issue == "EnemyCharge:KillReward") return SelectEditorText(language,
+			"「撃破報酬」で通常進捗または強化を必ずドロップを選んでください。", "Choose Milestone progress or Guaranteed upgrade drop under Kill reward.");
+		if (issue == "EnemyCharge:PlayerHitStun") return SelectEditorText(language,
+			"プレイヤーの操作硬直には0以上の有限の秒数を指定してください。", "Enter a finite, nonnegative player input stun duration.");
 		if (issue == "EnemyCharge:TargetMode") return SelectEditorText(language, "対象の探し方を認識できません。「プレイヤーを自動で探す」などの有効な方式へ切り替えてください。", "Unknown target mode. Select a supported mode such as Auto Player.");
 		if (issue == "EnemyCharge:TargetAmbiguous") return SelectEditorText(language, "対象名を適用できません。同名のEntityが複数あります。一意の名前か「プレイヤーを自動で探す」を使用してください。", "Cannot apply this name: multiple Entities match. Use a unique name or Auto Player.");
 		if (issue == "EnemyCharge:LegacyTarget") return SelectEditorText(language, "保存されたIDと対象名が一致していません。現在はID側が優先されます。プレイヤーを狙う場合は自動方式へ切り替えてください。", "The saved ID and name disagree. The ID currently wins. Use Auto Player to target the player.");
@@ -1462,6 +1485,18 @@ namespace {
 		return EditableResourcePath::Resolve("resources");
 	}
 
+	// 明示して開いた制作元の新Prefabは、直接起動時にも古いexe横コピーへ引き戻さない。
+	std::filesystem::path PrefabEditorReadPath(const std::string& file) {
+		const auto requested=PathFromUtf8(file).lexically_normal();
+		const auto runtime=EditableResourcePath::ResolveResource(requested).lexically_normal();
+		const auto source=EditableResourcePath::ResolveForSave(runtime);
+		if (source.empty()) return runtime;
+		std::error_code ec;
+		if (requested==source || (!std::filesystem::exists(runtime,ec) && !ec && std::filesystem::is_regular_file(source,ec)))
+			return source;
+		return runtime;
+	}
+
 	constexpr char kEditorSettingsPath[] = "editor_settings.json";
 
 	const char* GetAudioSpatialModeDisplayName(const std::string& mode) {
@@ -1925,6 +1960,18 @@ namespace {
 		ImGui::PopTextWrapPos();
 		if (ImGui::Button(SelectEditorText(language, "閉じる", "Close"))) ImGui::CloseCurrentPopup();
 		ImGui::EndPopup();
+	}
+
+	bool DrawPlayerHitStun(EditorLanguage language, float& value) {
+		const char* label = SelectEditorText(language, "プレイヤーの操作硬直（秒）", "Player input stun (seconds)");
+		const char* warning = SelectEditorText(language, "硬直時間を適用できません###StunWarning", "Cannot apply stun duration###StunWarning");
+		float candidate = value;
+		const bool edited = ImGui::DragFloat(label, &candidate, 0.01f);
+		const bool valid = std::isfinite(candidate) && candidate >= 0;
+		if (edited && !valid) ImGui::OpenPopup(warning);
+		if (edited && valid) value = candidate;
+		DrawParticleWarning(language, warning, EnemyPositioningIssue(language, "EnemyCharge:PlayerHitStun"));
+		return edited && valid;
 	}
 
 	const char* AudioDopplerScaleIssue(EditorLanguage language) {
@@ -2636,8 +2683,8 @@ namespace {
 					rejectedSwapSlow = true;
 				}
 			}
-			ImGui::TextWrapped("%s", text("持ち替えスローの実秒は、最後の耐久を消費した命中で武器が壊れた瞬間から数えます。0秒で無効です。",
-				"The break swap timer counts real seconds from the hit that breaks the weapon. Set it to zero to disable slow motion."));
+			ImGui::TextWrapped("%s", text("持ち替えスローの実秒は、武器が壊れた瞬間から数えます。破壊時刻は技ごとに設定できます。0秒でスローを無効にします。",
+				"The break swap timer counts real seconds from when the weapon breaks. Break timing is set per attack. Set the duration to zero to disable slow motion."));
 			ImGui::TextWrapped("%s", text("例として、通常の拾得距離が20で倍率が2なら、スロー中だけ40になります。倍率1で通常と同じ距離です。",
 				"For example, a normal pickup distance of 20 and a multiplier of 2 gives a range of 40 during slow motion. A multiplier of 1 keeps the normal range."));
 			if (!component.weaponPickupMountEntityId) ImGui::TextWrapped("%s", WeaponAuthoringIssue(language, "WeaponPickup:Mount"));
@@ -2706,8 +2753,8 @@ namespace {
 				"武器Prefabのルートに拾得武器を追加し、表示名・最大耐久・アイコン・装備姿勢を保存します。地上での姿勢は配置側のTransform、攻撃は武器Prefab内のAttackSet・クリップ・HitBoxで編集します。",
 				"Add Pickup Weapon to the weapon prefab root and save its name, maximum durability, icon, and mounted pose. Edit its ground pose on the placed instance and its attacks in the weapon prefab's AttackSet, clips, and hit boxes."));
 			ImGui::TextWrapped("%s", text(
-				"拾得武器の破壊打強化は耐久1で開始した攻撃に適用されます。最初にHPを減らした命中で追加停止と専用粒子が一度だけ発生し、破壊打強化のスローは、停止明けから設定した実時間だけ続きます。専用CPU粒子を未指定にすると通常の命中演出が使われます。武器Prefabまたは配置側のSceneに保存してください。",
-				"Break-hit settings apply to an attack started at one durability. The first hit that reduces HP adds hit stop and spawns the dedicated effect once. The break-hit bonus has its own slow motion, which starts after hit stop and lasts for the configured duration in real seconds. Leave the CPU effect unassigned to use the regular hit effect. Save the weapon prefab or the scene containing the placed weapon."));
+				"拾得武器の破壊打強化は耐久1で開始した攻撃に適用されます。最初にHPを減らした命中で追加停止が一度だけ発生します。専用粒子と破壊打強化のスローは、技ごとの破壊時刻に合わせて始まります。専用CPU粒子を未指定にすると通常の命中演出が使われます。武器Prefabまたは配置側のSceneに保存してください。",
+				"Break-hit settings apply to an attack started at one durability. The first hit that reduces HP adds hit stop once. The dedicated particles and break-hit slow motion start when the weapon breaks at the attack's configured timing. Leave the CPU effect unassigned to use the regular hit effect. Save the weapon prefab or the scene containing the placed weapon."));
 			ImGui::TextWrapped("%s", text(
 				"実Playerに武器拾得を追加し、装備先を設定します。初期武器を空にすると手ぶらで開始します。EventTriggerのGameplay「キーを押したとき」に拾得要求を1件設定します。試作の割当はEです。",
 				"Add Weapon Pickup to the actual Player and select its mount. Leave the initial weapon unassigned to start unarmed. Add one Request Weapon Pickup to a Gameplay On Key Pressed event. The prototype uses E."));
@@ -2718,8 +2765,8 @@ namespace {
 				"武器HUDでは同じScreenOverlayの枠・文字を指定します。武器アイコンを最大耐久と同数の横区画に分けて点灯します。手ぶら中は候補の印に指定したSpriteを使って方角を案内します。拾得可能な対象には割当キーを表示します。SpriteRendererやTextRenderer・UITransformで外観を調整し、SceneまたはPrefabを保存します。",
 				"In Weapon HUD, bind sprite slots and text on the same ScreenOverlay canvas. The weapon icon lights up in horizontal bands based on its maximum durability. While unarmed, the candidate marker sprite is reused for direction cues. The assigned key identifies the available pickup. Edit the appearance with SpriteRenderer, TextRenderer and UITransform, then save the scene or prefab."));
 			ImGui::TextWrapped("%s", text(
-				"武器の飛来時間は、拾得キーで選んだ武器が手元に届くまでの時間です。最後の耐久を消費する有効命中で武器が即座に壊れ、試作ではその時点からEで次の武器を呼び寄せられます。同時に持ち替えスローと画面効果が始まり、設定した実秒（試作では3.5秒）を数えます。新しい武器を装備するか、設定時間が過ぎると両方が終了します。持ち替えスローは0秒で無効です。「破壊スロー中の拾得距離倍率」はスロー中だけ通常の拾得距離に掛かります。通常20・倍率2ならスロー中は40、倍率1なら通常と同じ距離です。",
-				"Weapon flight time controls how long the selected pickup takes to reach the mount. The damaging hit that uses up the weapon's last durability point breaks it immediately. In the prototype, you can press E as soon as it breaks to call in the next weapon. Slow motion and the screen effect start on that hit, and so does the timer (3.5 real seconds in the prototype). Both effects end when you equip a new weapon or the timer expires. Set the break swap duration to zero to disable slow motion. The pickup distance multiplier applies to normal pickup distance only while the slow motion is active. A normal distance of 20 and a multiplier of 2 gives a range of 40. A multiplier of 1 keeps the normal range."));
+				"武器の飛来時間は、拾得キーで選んだ武器が手元に届くまでの時間です。有効命中で最後の耐久を使うと、技ごとに設定した時刻に武器が壊れます。武器が壊れた時点から次の武器を呼び寄せられ、持ち替えスローと画面効果の設定時間を実秒で数えます。新しい武器を装備するか、設定時間が過ぎると両方が終了します。持ち替えスローは0秒で無効です。「破壊スロー中の拾得距離倍率」はスロー中だけ通常の拾得距離に掛かります。通常20・倍率2ならスロー中は40、倍率1なら通常と同じ距離です。",
+				"Weapon flight time controls how long the selected pickup takes to reach the mount. After a damaging hit uses the last point of durability, the weapon breaks at the timing set for that attack. When it breaks, the next weapon can be called in and the slow-motion and screen-effect timer starts in real seconds. Both effects end when you equip a new weapon or the timer expires. Set the duration to zero to disable slow motion. The pickup distance multiplier applies only during slow motion. A normal distance of 20 and a multiplier of 2 gives a range of 40. A multiplier of 1 keeps the normal range."));
 			ImGui::TextWrapped("%s", text(
 				"「入り時間（実秒）」を0にすると、持ち替えスローと対応する画面効果が即時に目標値へ切り替わります。0より大きい場合は、指定時間で通常状態から目標値へ移ります。入り時間は持ち替えスロー全体の時間に含まれ、武器は破壊直後から呼び寄せられます。",
 				"Set Fade-in Time to 0 to apply the target speed and supported screen effects immediately. A positive value transitions from normal to the target over that time. Fade-in is included in the total duration, and weapon pickup is available as soon as the weapon breaks."));
@@ -5006,6 +5053,8 @@ void ImGuiManager::DrawEditorWorkspace(
 	const char* sceneName
 ) {
 	prefabKeyboardFocusThisFrame_ = false;
+	SyncNormalSpawn();
+	SyncAmbushSelection();
 	RestorePrefabWorkspace();
 	UpdateAnimationRotationModeDraft();
 	spatialToolbarHovered_ = false;
@@ -5308,7 +5357,7 @@ void ImGuiManager::DrawEditorWorkspace(
 		ImGui::EndDragDropTarget();
 	}
 
-	DrawSceneGizmo(
+	if (!ambushEdit_.director && !normalSpawn_.owner) DrawSceneGizmo(
 		sceneMin.x,
 		sceneMin.y,
 		sceneMax.x - sceneMin.x,
@@ -5316,7 +5365,10 @@ void ImGuiManager::DrawEditorWorkspace(
 		textureWidth,
 		textureHeight
 	);
-	const bool spatialPointPicked = DrawSceneSpatialPreviewOverlay(sceneMin.x, sceneMin.y,
+	spawnSceneClickHandled_ = false;
+	DrawSpawnPointScene(sceneMin.x,sceneMin.y,sceneMax.x-sceneMin.x,sceneMax.y-sceneMin.y,sceneImageHovered);
+	DrawAmbushOverlay(sceneMin.x, sceneMin.y, sceneMax.x-sceneMin.x, sceneMax.y-sceneMin.y);
+	const bool spatialPointPicked = !normalSpawn_.owner && !ambushEdit_.director && DrawSceneSpatialPreviewOverlay(sceneMin.x, sceneMin.y,
 		sceneMax.x - sceneMin.x, sceneMax.y - sceneMin.y);
 	if (sceneAxisVisible_) {
 		Camera* camera = Object3dCommon::GetInstance()
@@ -5336,7 +5388,7 @@ void ImGuiManager::DrawEditorWorkspace(
 		editorSession_ &&
 		editorSession_->IsEditing() &&
 		ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-		!spatialPointPicked &&
+		!spatialPointPicked && !spawnSceneClickHandled_ &&
 		!HasSceneSpatialPreviewPointSelection() &&
 		!spatialToolbarHovered_ &&
 		!ImGuizmo::IsUsing() &&
@@ -5348,7 +5400,9 @@ void ImGuiManager::DrawEditorWorkspace(
 			mouse.x <= sceneMin.x + 420.0f &&
 			mouse.y >= sceneMin.y &&
 			mouse.y <= sceneMin.y + 40.0f;
-		if (!overSceneToolbar) {
+		if (!overSceneToolbar && !ambushWaitRelease_ && ambushEdit_.pick != AmbushPick::None) {
+			PickAmbushPoint(sceneMin.x, sceneMin.y, sceneMax.x-sceneMin.x, sceneMax.y-sceneMin.y);
+		} else if (!overSceneToolbar && !ambushWaitRelease_ && !normalSpawn_.pickFloor && ambushEdit_.pick==AmbushPick::None) {
 			PickSceneEntity(
 				sceneMin.x,
 				sceneMin.y,
@@ -5368,7 +5422,7 @@ void ImGuiManager::DrawEditorWorkspace(
 	}
 
 	sceneViewInputActive_ =
-		(gameInputOwned_ || sceneImageHovered || ImGui::IsWindowFocused()) &&
+		!spawnSceneClickHandled_ && (gameInputOwned_ || sceneImageHovered || ImGui::IsWindowFocused()) &&
 		!ImGuizmo::IsUsing() &&
 		!ImGuizmo::IsOver();
 	// 黒帯もレイアウト上のitemで確保し、SetCursorScreenPosの未確定境界を残さない。
@@ -5433,6 +5487,8 @@ void ImGuiManager::DrawEditorWorkspace(
 		ImGui::SetWindowFocus(returnToPrefab ? "Prefab" : "Scene");
 	}
 	DrawPrefabWorkspaceDialogs();
+	DrawMeshColliderDialog();
+	FinishCollisionPartNavigation();
 	ApplyAttackAuthoringEdits();
 	ApplyAttackHitBoxRequest();
 	ApplyPlayerComboRequest();
@@ -5443,6 +5499,13 @@ void ImGuiManager::DrawEditorWorkspace(
 	DrawTimeInputWarning();
 	DrawWeaponPrefabDialogs();
 	DrawSpawnPreparationWarning();
+	const char* ambushPopup = SelectEditorText(editorLanguage_, "出現地点の編集###AmbushEditWarning", "Spawn point editing###AmbushEditWarning");
+	if (!ambushWarning_.empty()) ImGui::OpenPopup(ambushPopup);
+	if (ImGui::BeginPopupModal(ambushPopup, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+		ImGui::TextWrapped("%s", ambushWarning_.c_str());
+		if (ImGui::Button("OK")) { ambushWarning_.clear(); ImGui::CloseCurrentPopup(); }
+		ImGui::EndPopup();
+	}
 	DrawProjectAccessWarning();
 	// タブ非表示や同Frameの警告Popupをcaptureへ反映する。
 	SynchronizeGameInput();
@@ -6688,6 +6751,21 @@ bool ImGuiManager::HasUnsavedPrefabChanges() const {
 		(weaponRoundTrip_.originSession && weaponRoundTrip_.originSession->IsDirty());
 }
 
+namespace {
+bool SceneMouseRay(float x, float y, float width, float height, Vector3& nearPoint, Vector3& farPoint) {
+	const auto* common = Object3dCommon::GetInstance();
+	const auto* camera = common ? common->GetDefaultCamera() : nullptr;
+	if (!camera || width <= 1 || height <= 1) return false;
+	const auto mouse = ImGui::GetMousePos();
+	const float u = (mouse.x-x)/width, v = (mouse.y-y)/height;
+	if (u < 0 || u > 1 || v < 0 || v > 1) return false;
+	const auto inverse = Inverse(Multiply(camera->GetViewMatrix(),camera->GetProjectionMatrix()));
+	nearPoint = TransformCoord({2*u-1,1-2*v,0}, inverse);
+	farPoint = TransformCoord({2*u-1,1-2*v,1}, inverse);
+	return Math::Length(Math::Subtract(farPoint, nearPoint)) > 0.000001f;
+}
+}
+
 bool ImGuiManager::PickSceneEntity(
 	float x,
 	float y,
@@ -6705,36 +6783,8 @@ bool ImGuiManager::PickSceneEntity(
 
 	if (PickUILayoutEntity(editorSession_->GetEditDocument(), false, x,y,width,height)) return true;
 	if (drawingUIEditorView_ && GetSceneUIEditorView().Isolated()) return false;
-	Camera* camera = Object3dCommon::GetInstance()
-		? Object3dCommon::GetInstance()->GetDefaultCamera()
-		: nullptr;
-	if (!camera) {
-		return false;
-	}
-
-	const ImVec2 mouse = ImGui::GetMousePos();
-	const float normalizedX = (mouse.x - x) / width;
-	const float normalizedY = (mouse.y - y) / height;
-	if (
-		normalizedX < 0.0f ||
-		normalizedX > 1.0f ||
-		normalizedY < 0.0f ||
-		normalizedY > 1.0f
-	) {
-		return false;
-	}
-
-	const float ndcX = normalizedX * 2.0f - 1.0f;
-	const float ndcY = 1.0f - normalizedY * 2.0f;
-	const Matrix4x4 inverseViewProjection = Inverse(
-		Multiply(camera->GetViewMatrix(), camera->GetProjectionMatrix())
-	);
-	const Vector3 nearPoint =
-		TransformCoord({ ndcX, ndcY, 0.0f }, inverseViewProjection);
-	const Vector3 farPoint =
-		TransformCoord({ ndcX, ndcY, 1.0f }, inverseViewProjection);
-	const Vector3 rayDirection =
-		Math::Normalize(Math::Subtract(farPoint, nearPoint));
+	Vector3 nearPoint{}, farPoint{};
+	if (!SceneMouseRay(x,y,width,height,nearPoint,farPoint)) return false;
 
 	SceneDocument& document = editorSession_->GetEditDocument();
 	uint64_t bestEntityId = 0;
@@ -6866,13 +6916,23 @@ void ImGuiManager::FocusSceneCameraOnSelection() {
 			targetIds.push_back(selectedEntityId_);
 		}
 	}
-	if (targetIds.empty()) {
-		return;
+	std::optional<Vector3> focusPoint;
+	if (normalSpawn_.owner) focusPoint=normalSpawn_.point.position;
+	else if (ambushEdit_.director) {
+		const auto& site=ambushEdit_.values;
+		if (site.coordinates) focusPoint=spawnEntranceSelected_?site.coordinates->entrancePosition:site.coordinates->spawnPosition;
+		else {
+			focusPoint=spawnEntranceSelected_?ambushEdit_.entrance:ambushEdit_.spawn;
+			if (!focusPoint) targetIds.push_back(spawnEntranceSelected_?site.entranceEntityId:site.spawnMarkerEntityId);
+		}
 	}
-
 	Vector3 center{};
 	std::vector<Vector3> positions;
-	positions.reserve(targetIds.size());
+	positions.reserve(targetIds.size()+1);
+	if (focusPoint && std::isfinite(focusPoint->x) && std::isfinite(focusPoint->y) && std::isfinite(focusPoint->z)) {
+		center=*focusPoint;
+		positions.push_back(center);
+	}
 	for (uint64_t entityId : targetIds) {
 		const SceneEntity* entity = document.FindEntity(entityId);
 		if (!entity) {
@@ -7766,6 +7826,11 @@ namespace {
 }
 
 bool ImGuiManager::CanSaveSceneSpatialDraft() {
+	if (HasSpawnDraftEdits()) {
+		ambushWarning_=SelectEditorText(editorLanguage_,"地点の変更はまだ適用されていません。「適用」するか候補を閉じてからSceneを保存してください。",
+			"The point draft has pending changes. Apply or close it before saving the scene.");
+		return false;
+	}
 	if (editorSession_ && editorSession_->IsEditing()) {
 		const auto& scene = editorSession_->GetEditDocument();
 		if (HasPendingPlayerWeaponSave(scene)) {
@@ -9835,9 +9900,21 @@ void ImGuiManager::DrawAuthoringEditorMenu() {
 	inspectorEntry(text("プレイヤー###AuthoringPlayer", "Player###AuthoringPlayer"), "PlayerBehavior",
 		text("編集中のSceneまたはPrefabでPlayerBehaviorを持つEntityを用意してください。",
 			"Use an entity with PlayerBehavior in the current scene or an open prefab."), true, true, true);
-	inspectorEntry(text("敵###AuthoringEnemy", "Enemy###AuthoringEnemy"), "EnemyBehavior",
-		text("編集中のSceneまたはPrefabでEnemyBehaviorを持つEntityを用意してください。",
-			"Use an entity with EnemyBehavior in the current scene or an open prefab."), true, true);
+	if (ImGui::BeginMenu(text("敵###AuthoringEnemy", "Enemy###AuthoringEnemy"), canChangeTarget)) {
+		if (ImGui::MenuItem(text("小型敵から制作…", "Author from SimpleEnemy…")))
+			prefabToOpen = "resources/prefabs/SimpleEnemy.prefab.json";
+		if (ImGui::BeginMenu(text("制作するPrefabを開く", "Open prefab for authoring"))) {
+			if (ImGui::IsWindowAppearing()) RefreshEnemyPrefabChoices();
+			for (const auto& path : ambushPrefabChoices_)
+				if (ImGui::MenuItem(path.c_str())) prefabToOpen=path;
+			ImGui::EndMenu();
+		}
+		inspectorEntry(text("配置・編集中の敵", "Placed or open enemy"), "EnemyBehavior",
+			text("SceneまたはPrefabで敵を選んでください。", "Choose an enemy in the scene or open prefab."), true, true);
+		DrawSpawnOwnerMenu(false,false);
+		DrawSpawnOwnerMenu(true,false);
+		ImGui::EndMenu();
+	}
 
 	if (ImGui::MenuItem(text("破片素材###AuthoringModelFracture", "Fracture Asset###AuthoringModelFracture"), nullptr, false, canChangeTarget)) {
 		const auto selected = PathFromUtf8(selectedProjectFile_);
@@ -10157,7 +10234,7 @@ void ImGuiManager::DrawPlaybackControls() {
 	ImGui::SameLine();
 	ImGui::BeginDisabled(
 		!editorSession_->IsEditing() ||
-		!editorSession_->CanUndo()
+		(!editorSession_->CanUndo() && !HasSpawnDraftEdits())
 	);
 	const bool undoRequested = ImGui::SmallButton("Undo");
 	ImGui::EndDisabled();
@@ -10174,8 +10251,11 @@ void ImGuiManager::DrawPlaybackControls() {
 			attackHitCommand_ = undoRequested ? 2 : 3;
 		} else {
 			CancelSceneSpatialDraft(true);
-			if (undoRequested) editorSession_->Undo();
-			else editorSession_->Redo();
+			if (!DiscardPendingSpawnDraft()) {
+				if (undoRequested) editorSession_->Undo();
+				else editorSession_->Redo();
+				RestoreAmbushSelection();
+			}
 		}
 	}
 
@@ -10387,6 +10467,352 @@ void ImGuiManager::DrawLoadedScenesWindow() {
 	ImGui::End();
 }
 
+void ImGuiManager::OpenMeshColliderPlan(const SceneDocument& document,uint64_t id,bool folder,bool prefab) {
+	meshColliderPlan_=MeshColliderAuthoring::Inspect(document,id,folder,sceneCatalog_,
+		prefab || !editorSession_ ? std::string{} : editorSession_->GetEditSceneId());
+	meshColliderPrefab_=prefab;
+	meshColliderEpoch_=editorSession_?editorSession_->GetEditSceneEpoch():0;
+	meshColliderPrefabPath_=prefab?prefabEditorSession_->GetFilePath():std::string{};
+	meshColliderOpen_=true;
+}
+
+void ImGuiManager::DrawMeshColliderEntry(SceneDocument& doc,SceneEntity& entity,bool prefab,SceneComponent* collider) {
+	const auto tr=[&](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	const bool generated=collider && collider->meshApproxGenerated;
+	ImGui::BeginDisabled(!editorSession_ || !editorSession_->IsEditing() || entity.locked);
+	if (ImGui::Button(tr("メッシュからColliderを作成###MeshColliderOne","Generate Colliders from Mesh###MeshColliderOne")))
+		OpenMeshColliderPlan(doc,generated?entity.parentId:entity.id,false,prefab);
+	if (generated) {
+		bool protectedBranch=doc.IsPrefabVariant();
+		const SceneEntity* e=&entity;
+		for (size_t depth=0;e && depth<=doc.GetEntities().size();++depth) {
+			protectedBranch |= e->locked || e->runtimeOnly || !e->prefabLinks.empty() || e->prefabInstanceRootId!=0 ||
+				!e->prefabAssetId.empty() || !e->prefabSourcePath.empty();
+			e=doc.FindEntity(e->parentId);
+		}
+		ImGui::BeginDisabled(protectedBranch);
+		if (ImGui::Button(tr("手動判定に切り替える","Keep as Manual Collider"))) {
+			collider->meshApproxGenerated=false;
+			doc.MarkDirty();
+		}
+		ImGui::EndDisabled();
+	}
+	ImGui::EndDisabled();
+}
+
+namespace {
+bool HasCollisionPartList(const SceneEntity& owner) {
+	const auto* mesh = FindComponent(owner, "MeshRenderer");
+	return !owner.folder && !owner.runtimeOnly && mesh && !mesh->modelPath.empty();
+}
+
+bool IsBuildingCollisionPart(const SceneEntity& owner, const SceneEntity& entity) {
+	if (!HasCollisionPartList(owner) || entity.folder || entity.runtimeOnly) return false;
+	const auto* collider = FindComponent(entity, "OBBCollider");
+	if (!collider) return false;
+	if (entity.id == owner.id) return true;
+	if (entity.parentId != owner.id || collider->colliderIsTrigger) return false;
+	return std::all_of(entity.components.begin(), entity.components.end(), [](const SceneComponent& c) {
+		return c.type == "OBBCollider" || (c.type == "PhysicsBody" && c.physicsBodyType == "Static");
+	});
+}
+} // namespace
+
+void ImGuiManager::DrawCollisionPartLinks(const SceneDocument& doc, const SceneEntity& entity) {
+	const auto text = [this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	const auto epoch = editorSession_->GetEditSceneEpoch();
+	const auto generation = doc.GetContentGeneration();
+	const bool pendingOther = meshColliderPlan_.has_value() || ImGuizmo::IsUsing() ||
+		spatialDraft_.kind != SpatialDraftKind::None || rotationModeDraft_.active || ImGui::GetDragDropPayload();
+	ImGui::BeginDisabled(pendingOther);
+	if (collisionPartReturn_) {
+		const auto& from = *collisionPartReturn_;
+		const auto* owner = doc.FindEntity(from.owner);
+		if (from.epoch == epoch && from.generation == generation && from.part == entity.id && owner &&
+			IsBuildingCollisionPart(*owner, entity) && ImGui::Button(text("元の建物へ戻る","Back to Building"))) {
+			collisionPartRequest_ = CollisionPartRequest{from,true};
+		}
+	}
+	if (HasCollisionPartList(entity)) {
+		std::vector<const SceneEntity*> parts;
+		if (IsBuildingCollisionPart(entity,entity)) parts.push_back(&entity);
+		// Hierarchyと同じ兄弟順。親IDで結び、隣の建物・フォルダーに置かれた坂や判定を取り込まない。
+		for (const auto& child : doc.GetEntities())
+			if (child.parentId == entity.id && IsBuildingCollisionPart(entity,child)) parts.push_back(&child);
+		if (!parts.empty()) {
+			const bool returning = collisionPartOpen_ && collisionPartOpen_->owner == entity.id &&
+				collisionPartOpen_->generation == generation && collisionPartOpen_->epoch == epoch;
+			ImGui::PushID(std::to_string(entity.id).c_str());
+			const auto title = std::string(text("衝突部品","Collision Parts")) + " (" + std::to_string(parts.size()) + ")###CollisionParts";
+			if (returning) ImGui::SetNextItemOpen(true,ImGuiCond_Always);
+			const bool open = ImGui::CollapsingHeader(title.c_str());
+			if (returning) { ImGui::SetScrollHereY(.25f); collisionPartOpen_.reset(); }
+			if (open) for (const auto* part : parts) {
+				const auto* collider = FindComponent(*part,"OBBCollider");
+				std::string label = part->id == entity.id ? std::string(text("このEntity","This Entity"))+" / "+part->name : part->name;
+				label += " (#"+std::to_string(part->id)+")";
+				if (!part->active) label += text(" [Entity無効]"," [Entity inactive]");
+				const auto* parent = doc.FindEntity(part->parentId);
+				if (parent && !IsEntityActiveInHierarchy(doc,*parent)) label += text(" [親が非アクティブ]"," [Parent inactive]");
+				if (!collider->enabled) label += text(" [Component無効]"," [Component disabled]");
+				if (!collider->colliderActive) label += text(" [判定無効]"," [Collider inactive]");
+				if (part->locked) label += text(" [ロック中]"," [Locked]");
+				if (collider->colliderIsTrigger) label += " [Trigger]";
+				if (collider->meshApproxGenerated) label += text(" [自動生成]"," [Generated]");
+				ImGui::PushID(std::to_string(part->id).c_str());
+				if (ImGui::Selectable((label+"###CollisionPart").c_str())) {
+					collisionPartRequest_ = CollisionPartRequest{{epoch,generation,entity.id,part->id},false};
+				}
+				ImGui::PopID();
+			}
+			ImGui::PopID();
+		}
+	}
+	ImGui::EndDisabled();
+}
+
+void ImGuiManager::FinishCollisionPartNavigation() {
+	const auto request = std::exchange(collisionPartRequest_, std::nullopt);
+	const bool scene = editorSession_ && editorSession_->IsEditing() && !prefabKeyboardFocusThisFrame_ &&
+		selectedProjectFile_.empty() && selectedEntityId_ != 0 && selectedEntityIds_.size() <= 1;
+	const auto valid = [&](const CollisionPartLocation& location) {
+		if (!scene || location.epoch != editorSession_->GetEditSceneEpoch()) return false;
+		const auto& doc = editorSession_->GetEditDocument();
+		if (location.generation != doc.GetContentGeneration()) return false;
+		const auto* owner = doc.FindEntity(location.owner);
+		const auto* part = doc.FindEntity(location.part);
+		return owner && part && IsBuildingCollisionPart(*owner,*part);
+	};
+	if (collisionPartReturn_ && (!valid(*collisionPartReturn_) || collisionPartReturn_->part != selectedEntityId_))
+		collisionPartReturn_.reset();
+	if (collisionPartOpen_ && (!scene || collisionPartOpen_->epoch != editorSession_->GetEditSceneEpoch() ||
+		collisionPartOpen_->generation != editorSession_->GetEditDocument().GetContentGeneration() ||
+		collisionPartOpen_->owner != selectedEntityId_)) collisionPartOpen_.reset();
+	if (request) {
+		const auto& loc = request->location;
+		const uint64_t from = request->back ? loc.part : loc.owner, to = request->back ? loc.owner : loc.part;
+		if (!valid(loc) || from != selectedEntityId_ || meshColliderPlan_ || ImGuizmo::IsUsing() ||
+			spatialDraft_.kind != SpatialDraftKind::None || rotationModeDraft_.active || ImGui::GetDragDropPayload()) {
+			collisionPartWarning_ = true;
+		} else {
+			const char* type = request->back ? "MeshRenderer" : "OBBCollider";
+			RevealAuthoringComponent(to,false,type);
+			// Revealが攻撃下書きの保護で拒否された時は、元の選択と戻り先をそのまま使う。
+			if (authoringInspectorReveal_.entityId == to && !authoringInspectorReveal_.prefab &&
+				authoringInspectorReveal_.component == type && selectedEntityId_ == to) {
+				hierarchyRevealRequested_ = true;
+				collisionPartReturn_.reset();
+				if (request->back) {
+					collisionPartOpen_ = loc;
+					authoringInspectorReveal_ = {}; // 次フレームのスクロール先はMesh欄の下ではなく部品一覧。
+				} else if (loc.owner != loc.part) collisionPartReturn_ = loc;
+			}
+		}
+	}
+	const char* popup = SelectEditorText(editorLanguage_,"衝突部品への移動###CollisionPartWarning","Collision part navigation###CollisionPartWarning");
+	if (collisionPartWarning_) { ImGui::OpenPopup(popup); collisionPartWarning_=false; }
+	if (ImGui::BeginPopupModal(popup,nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+		ImGui::TextWrapped("%s",SelectEditorText(editorLanguage_,
+			"衝突部品へ移動できません。編集中の操作を終え、現在のSceneで建物と部品を選び直してください。",
+			"Cannot open the collision part. Finish the current edit and select the building and part again in this scene."));
+		if (ImGui::Button("OK")) ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+	}
+}
+
+void ImGuiManager::DrawMeshColliderDialog() {
+	if (!meshColliderPlan_) return;
+	using namespace MeshColliderAuthoring;
+	const bool ja=editorLanguage_==EditorLanguage::Japanese;
+	const auto tr=[&](const char* jp,const char* en){return ja?jp:en;};
+	const char* title=tr("メッシュからColliderを作成###MeshColliderPlan","Generate Colliders from Mesh###MeshColliderPlan");
+	if (meshColliderOpen_) { ImGui::OpenPopup(title); meshColliderOpen_=false; }
+	ImGui::SetNextWindowSize({670,500},ImGuiCond_Appearing);
+	bool open=true;
+	if (!ImGui::BeginPopupModal(title,&open)) { if (!ImGui::IsPopupOpen(title)) meshColliderPlan_.reset(); return; }
+	auto& plan=*meshColliderPlan_;
+	auto* doc=meshColliderPrefab_?(prefabEditorSession_ && prefabEditorSession_->IsOpen() &&
+		prefabEditorSession_->GetFilePath()==meshColliderPrefabPath_?&prefabEditorSession_->GetDocument():nullptr):
+		(editorSession_ && editorSession_->GetEditSceneEpoch()==meshColliderEpoch_?&editorSession_->GetEditDocument():nullptr);
+	const bool stale=!doc || !editorSession_ || !editorSession_->IsEditing() ||
+		doc->GetContentGeneration()!=plan.generation || doc->GetRevision()!=plan.revision;
+	if (stale) ImGui::TextWrapped("%s",Explain(Issue::Stale,ja));
+	ImGui::BeginChild("MeshColliderRows",{0,-ImGui::GetFrameHeightWithSpacing()*1.4f},ImGuiChildFlags_Borders);
+	bool any=false;
+	const auto noModel=std::find_if(plan.rows.begin(),plan.rows.end(),[](const Row& r){return r.issue==Issue::NoModel;});
+	for (auto it=plan.rows.begin(); it!=noModel; ++it) {
+		auto& row=*it;
+		ImGui::PushID(std::to_string(row.id).c_str());
+		ImGui::BeginDisabled(stale || row.issue!=Issue::None);
+		ImGui::Checkbox(tr("適用","Apply"),&row.selected);
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		ImGui::Text("%s (#%llu)",row.name.c_str(),static_cast<unsigned long long>(row.id));
+		ImGui::TextWrapped("%s",row.model.c_str());
+		if (!row.solids.empty() && ImGui::BeginTable("ExistingSolids",3,ImGuiTableFlags_SizingStretchProp)) {
+			ImGui::TableSetupColumn(tr("既存判定","Existing collider"),ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableSetupColumn("##exclude",ImGuiTableColumnFlags_WidthFixed,ImGui::CalcTextSize(tr("変更から除外","Exclude from changes")).x+ImGui::GetFrameHeight()+12);
+			ImGui::TableSetupColumn("##change",ImGuiTableColumnFlags_WidthFixed,24);
+			for (auto& s:row.solids) {
+				const auto key=std::to_string(s.entity)+"/"+std::to_string(s.component);
+				ImGui::PushID(key.c_str());
+				ImGui::TableNextRow();
+				ImGui::TableSetColumnIndex(1);
+				ImGui::BeginDisabled(stale || row.geometryIssue!=Issue::None || s.protectedSolid || (!s.generated && !s.active));
+				if (ImGui::Checkbox(tr("変更から除外","Exclude from changes"),&s.excluded)) {
+					MeshColliderAuthoring::Resolve(row);
+					if (row.issue!=Issue::None) row.selected=false;
+				}
+				ImGui::EndDisabled();
+				ImGui::TableSetColumnIndex(0);
+				ImGui::TextWrapped("%s (#%llu)  %s",s.name.c_str(),static_cast<unsigned long long>(s.entity),
+					s.protectedSolid?tr("保護中","Protected"):s.generated?tr("自動生成","Generated"):
+					s.active?tr("手作り","Manual"):tr("無効","Disabled"));
+				const bool changes=!stale && row.selected && row.issue==Issue::None && s.change!=Change::Keep;
+				if (changes) {
+					const char* detail=s.change==Change::Disable?tr("元の判定を無効化し、設定を保持","Disable original and keep settings"):
+						s.change==Change::Remove?tr("余分な生成子を削除","Remove surplus generated child"):
+						tr("生成子の形状・設定を更新","Update generated shape and settings");
+					ImGui::TextWrapped("%s",detail);
+					ImGui::TableSetColumnIndex(2);
+					// 変更が確定した既存判定の行だけに、アイコンフォント不要の円弧矢印を置く。
+					const auto origin=ImGui::GetCursorScreenPos();
+					ImGui::Dummy({22,20});
+					auto* draw=ImGui::GetWindowDrawList();
+					const auto color=ImGui::GetColorU32(ImGuiCol_Text);
+					draw->PathArcTo({origin.x+10,origin.y+10},6,.4f,5.8f,18);
+					draw->PathStroke(color,0,1.6f);
+					draw->AddTriangleFilled({origin.x+16,origin.y+4},{origin.x+11,origin.y+7},{origin.x+17,origin.y+9},color);
+					ImGui::SetItemTooltip("%s\n%s",tr("既存判定を置き換えます","Replaces existing colliders"),detail);
+				}
+				ImGui::PopID();
+			}
+			ImGui::EndTable();
+		}
+		const bool ready=row.issue==Issue::None;
+		any|=ready && row.selected;
+		if (ready) {
+			const auto create=static_cast<size_t>(std::count_if(row.planned.begin(),row.planned.end(),[](const PlannedBox& b){return !b.reuse;}));
+			const auto count=[&](Change action) {
+				return static_cast<size_t>(std::count_if(row.solids.begin(),row.solids.end(),[&](const Solid& s){return s.change==action;}));
+			};
+			const auto update=count(Change::Update), disable=count(Change::Disable), remove=count(Change::Remove);
+			if (!create && !update && !disable && !remove)
+				ImGui::TextWrapped("%s",tr("変更なし・既存の判定を維持します。","No changes. Existing colliders will be kept."));
+			else
+				ImGui::TextWrapped(tr("%s　%zu箱　新規 %zu / 更新 %zu / 無効化 %zu / 削除 %zu",
+					"%s   %zu boxes   Create %zu / update %zu / disable %zu / remove %zu"),
+					row.selected?tr("生成可能・適用予定","Ready / selected"):tr("生成可能・選択した場合","Ready / if selected"),
+					row.planned.size(),create,update,disable,remove);
+		} else {
+			ImGui::TextWrapped("%s  %s",tr("保留・適用不可","On hold / unavailable"),Explain(row.issue,ja));
+			for (const auto& s:row.solids) if (row.problemSolid==s.entity)
+				ImGui::TextWrapped("%s  %s (#%llu)",tr("確認する判定","Check collider"),s.name.c_str(),static_cast<unsigned long long>(s.entity));
+		}
+		const auto diagnostic=[&](const Box& face) {
+			const auto& p=face.center;
+			const auto& h=face.half;
+			ImGui::TextWrapped(tr("モデル内の確認範囲（%c面） X %.5g ～ %.5g / Y %.5g ～ %.5g / Z %.5g ～ %.5g",
+				"Check model-local %c face   X %.5g to %.5g / Y %.5g to %.5g / Z %.5g to %.5g"),
+				"XYZ"[face.axis],p.x-h.x,p.x+h.x,p.y-h.y,p.y+h.y,p.z-h.z,p.z+h.z);
+		};
+		if (row.problemFace) diagnostic(*row.problemFace);
+		else if (!row.surfaceIssues.empty()) {
+			for (const auto& problem:row.surfaceIssues) {
+				if (problem.reason!=row.issue) ImGui::TextWrapped("%s",Explain(problem.reason,ja));
+				diagnostic(problem.face);
+			}
+		}
+		else if (!row.missing.empty()) diagnostic(row.missing.front());
+		if ((!row.boxes.empty() || !row.missing.empty() || row.problemFace || !row.solids.empty()) &&
+			ImGui::TreeNode(ready?tr("生成面のプレビュー","Preview planned surfaces"):
+				tr("途中候補と保留箇所を見る","Preview incomplete surfaces and issues"))) {
+			const auto project=[scale=row.worldScale](Vector3 p) {
+				p={p.x*scale.x,p.y*scale.y,p.z*scale.z};
+				return ImVec2(p.x-.55f*p.z,-p.y+.22f*(p.x+p.z));
+			};
+			struct Wire {std::array<ImVec2,8> vertices; ImU32 color;};
+			std::vector<Wire> wires;
+			ImVec2 low{FLT_MAX,FLT_MAX},high{-FLT_MAX,-FLT_MAX};
+			const auto wire=[&](const Box& b,ImU32 color) {
+				Wire w{};
+				w.color=color;
+				for (int i=0;i<8;++i) {
+					auto p=project({b.center.x+((i&1)?b.half.x:-b.half.x),b.center.y+((i&2)?b.half.y:-b.half.y),
+						b.center.z+((i&4)?b.half.z:-b.half.z)});
+					if (!std::isfinite(p.x) || !std::isfinite(p.y)) return;
+					w.vertices[i]=p;
+					low.x=(std::min)(low.x,p.x); high.x=(std::max)(high.x,p.x);
+					low.y=(std::min)(low.y,p.y); high.y=(std::max)(high.y,p.y);
+				}
+				wires.push_back(w);
+			};
+			const auto surface=[&](const Box& b){wire(b,b.axis==1?IM_COL32(95,215,135,255):IM_COL32(100,165,245,255));};
+			if (ready) for (const auto& b:row.planned) surface(b.bounds);
+			else for (const auto& b:row.boxes) surface(b);
+			for (const auto& s:row.solids) if (s.active && (s.excluded || !ready)) wire(s.bounds,IM_COL32(255,195,70,200));
+			// プレビューの線数だけを制限する。判定の保全検証には全領域を使う。
+			const size_t shown=64;
+			for (size_t i=0;i<(std::min)(shown,row.openings.size());++i) wire(row.openings[i],IM_COL32(195,145,255,210));
+			for (size_t i=0;i<(std::min)(shown,row.missing.size());++i) wire(row.missing[i],IM_COL32(255,92,95,255));
+			for (const auto& problem:row.surfaceIssues) wire(problem.face,IM_COL32(255,92,95,255));
+			if (row.problemFace) wire(*row.problemFace,IM_COL32(255,92,95,255));
+			const auto pos=ImGui::GetCursorScreenPos();
+			const float width=(std::max)(10.f,ImGui::GetContentRegionAvail().x);
+			const float scale=(std::min)((width-8)/(std::max)(high.x-low.x,.00001f),154.f/(std::max)(high.y-low.y,.00001f));
+			ImGui::Dummy({width,164});
+			for (auto& w:wires) {
+				for (auto& p:w.vertices) p={pos.x+4+(p.x-low.x)*scale,pos.y+4+(p.y-low.y)*scale};
+				for (int k=0;k<8;++k) for (int bit:{1,2,4}) if (!(k&bit))
+					ImGui::GetWindowDrawList()->AddLine(w.vertices[k],w.vertices[k|bit],w.color);
+			}
+			ImGui::TextWrapped("%s",tr("緑は支持面、青は壁、黄は残す判定、紫は開口・空隙、赤は確認が必要な範囲です。",
+				"Green shows supports, blue walls, yellow retained colliders, violet openings and red areas that need review."));
+			if (row.openings.size()>shown || row.missing.size()>shown)
+				ImGui::TextWrapped("%s",tr("開口と確認範囲は先頭64件に加え、保留理由ごとの代表箇所を示します。",
+					"Preview shows the first 64 openings and areas to review, plus an example for each hold reason."));
+			ImGui::TreePop();
+		}
+		ImGui::Separator();
+		ImGui::PopID();
+	}
+	if (noModel!=plan.rows.end()) {
+		const auto label=std::string(tr("モデルなし・適用不可","No model / unavailable"))+" ("+std::to_string(plan.rows.end()-noModel)+")";
+		if (ImGui::TreeNode(label.c_str())) {
+			for (auto it=noModel;it!=plan.rows.end();++it)
+				ImGui::TextDisabled("%s (#%llu)",it->name.c_str(),static_cast<unsigned long long>(it->id));
+			ImGui::TreePop();
+		}
+	}
+	ImGui::EndChild();
+	ImGui::BeginDisabled(stale || !any);
+	static std::string rejection;
+	const char* warning=tr("Colliderを適用できません###MeshColliderReject","Cannot apply colliders###MeshColliderReject");
+	if (ImGui::Button(tr("選択した配置に適用","Apply to Selected Models"))) {
+		uint64_t failed=0;
+		if (meshColliderPrefab_) prefabEditorSession_->BeginEditFrame();
+		else editorSession_->BeginEditFrame();
+		const auto previous=doc->GetRevision();
+		const auto issue=Apply(*doc,plan,failed,sceneCatalog_,
+			meshColliderPrefab_ ? std::string{} : editorSession_->GetEditSceneId());
+		if (meshColliderPrefab_) prefabEditorSession_->EndEditFrame(true);
+		else { editorSession_->EndEditFrame(true); if (doc->GetRevision()!=previous) editorSession_->RequestSceneReload(); }
+		if (issue==Issue::None) open=false;
+		else {
+			const auto target=std::find_if(plan.rows.begin(),plan.rows.end(),[&](const Row& r){return r.id==failed;});
+			rejection=target==plan.rows.end()?std::string{}:target->name+" (#"+std::to_string(failed)+")\n";
+			rejection+=Explain(issue,ja);
+			ImGui::OpenPopup(warning);
+		}
+	}
+	ImGui::EndDisabled(); ImGui::SameLine();
+	if (ImGui::Button(tr("閉じる","Close"))) open=false;
+	DrawParticleWarning(editorLanguage_,warning,rejection.c_str());
+	if (!open) ImGui::CloseCurrentPopup();
+	ImGui::EndPopup();
+	if (!open) meshColliderPlan_.reset();
+}
+
 void ImGuiManager::DrawHierarchyWindow(const char* sceneName) {
 	ImGui::Begin(
 		SelectEditorText(
@@ -10423,15 +10849,13 @@ void ImGuiManager::DrawHierarchyWindow(const char* sceneName) {
 		bool createFolderRequested = false;
 		bool createCameraPathRequested = false;
 		uint64_t createParentId = 0;
-		if (ImGui::SmallButton("+")) {
-			createRequested = true;
-		}
-		if (ImGui::IsItemHovered()) {
-			ImGui::SetTooltip("%s", SelectEditorText(
-				editorLanguage_,
-				"空のEntityを作成",
-				"Create Empty Entity"
-			));
+		if (ImGui::SmallButton("+")) ImGui::OpenPopup("AddSpawnLocation");
+		if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",SelectEditorText(editorLanguage_,"Entity・出現地点を追加","Add an entity or spawn point"));
+		if (ImGui::BeginPopup("AddSpawnLocation")) {
+			if (ImGui::MenuItem(SelectEditorText(editorLanguage_,"空のEntityを作成","Create empty entity"))) createRequested=true;
+			DrawSpawnOwnerMenu(false,true);
+			DrawSpawnOwnerMenu(true,true);
+			ImGui::EndPopup();
 		}
 		ImGui::SameLine();
 		if (ImGui::SmallButton(SelectEditorText(
@@ -10816,7 +11240,11 @@ void ImGuiManager::DrawHierarchyWindow(const char* sceneName) {
 						entityVisibleInFilter(candidate.id);
 				}
 			));
-			const bool hasChildren = childCount > 0;
+			const auto* ambushDirector = FindEnabledComponent(*entity, "GameFlowDirector");
+			const bool showSites = editorSession_->IsEditing() && ambushDirector &&
+				ambushDirector->gameFlowProgressionMode == "KillMilestones";
+			const auto* spawner = editorSession_->IsEditing() ? FindComponent(*entity,"EnemySpawner") : nullptr;
+			const bool hasChildren = childCount > 0 || showSites || spawner;
 			const bool editable = editorSession_->IsEditing() && !entity->locked;
 
 			ImGui::PushID(static_cast<int>(entity->id));
@@ -11082,6 +11510,13 @@ void ImGuiManager::DrawHierarchyWindow(const char* sceneName) {
 				editable &&
 				ImGui::BeginPopupContextItem("EntityContext")
 			) {
+				if (spawner && ImGui::MenuItem(SelectEditorText(editorLanguage_,"通常の出現地点を追加","Add normal spawn point")))
+					OpenNormalSpawn(entityId,0);
+				if (showSites && ImGui::MenuItem(SelectEditorText(editorLanguage_,"奇襲地点を追加","Add ambush site")))
+					SelectAmbushSite(entityId,ambushDirector->localId,ambushDirector->gameFlowAmbushSites.size(),AmbushOperation::Add);
+				if (entity->folder && ImGui::MenuItem(SelectEditorText(editorLanguage_,
+					"メッシュからColliderを作成###MeshColliderFolder", "Generate Colliders from Mesh###MeshColliderFolder")))
+					OpenMeshColliderPlan(document,entity->id,true,false);
 				if (ImGui::MenuItem(SelectEditorText(
 					editorLanguage_,
 					"子Entityを作成###CreateChildEntity",
@@ -11134,6 +11569,23 @@ void ImGuiManager::DrawHierarchyWindow(const char* sceneName) {
 			}
 
 			if (hasChildren && open) {
+				if (spawner) DrawNormalSpawnRows(*entity,*spawner);
+				if (showSites) {
+					const auto& sites = ambushDirector->gameFlowAmbushSites;
+					for (size_t i = 0; i < sites.size(); ++i) {
+						ImGui::PushID(static_cast<int>(i));
+						const auto label = std::string(SelectEditorText(editorLanguage_, "奇襲地点 ", "Ambush Site ")) + std::to_string(i+1);
+						const bool selected = ambushEdit_.director == entityId && ambushEdit_.index == i &&
+							ambushEdit_.operation == AmbushOperation::Edit;
+						if (ImGui::Selectable(label.c_str(), selected))
+							SelectAmbushSite(entityId, ambushDirector->localId, i, AmbushOperation::Edit);
+						ImGui::PopID();
+					}
+					ImGui::BeginDisabled(!editable);
+					if (ImGui::SmallButton(SelectEditorText(editorLanguage_, "奇襲地点を追加", "Add ambush site")))
+						SelectAmbushSite(entityId, ambushDirector->localId, sites.size(), AmbushOperation::Add);
+					ImGui::EndDisabled();
+				}
 				for (const SceneEntity& child : document.GetEntities()) {
 					if (
 						child.parentId == entity->id &&
@@ -12141,6 +12593,12 @@ void ImGuiManager::DrawComponentPicker(
 			"FolderへComponentは追加できません。",
 			"Components cannot be added to a folder."
 		);
+	}
+	if (!closePicker && targetEntity && editorSession_ && editorSession_->IsEditing() && !targetEntity->locked &&
+		FindComponent(*targetEntity,"MeshRenderer") && !FindComponent(*targetEntity,"OBBCollider") &&
+		ImGui::Button(SelectEditorText(editorLanguage_,"メッシュからColliderを作成","Generate Colliders from Mesh"))) {
+		OpenMeshColliderPlan(*document,targetEntity->id,false,!sceneTarget);
+		closePicker=true;
 	}
 	constexpr EditorComponentCategory categories[] = {
 		EditorComponentCategory::Rendering,
@@ -15135,6 +15593,11 @@ std::string ImGuiManager::LocalizeSceneRestartIssue(const std::string& issue) co
 }
 
 std::string ImGuiManager::LocalizeGameFlowIssue(const std::string& issue) const {
+	if (const char* message=SpawnCoordinateIssueText(editorLanguage_,issue)) return message;
+	const auto row = issue.find(" #");
+	if (row != std::string::npos && issue.starts_with("FlowPreparation:Ambush"))
+		return std::string(SelectEditorText(editorLanguage_, "奇襲地点 ", "Ambush site ")) + issue.substr(row+1) +
+			"  " + LocalizeGameFlowIssue(issue.substr(0,row));
 	constexpr std::string_view spawnerCountIssue = "FlowPreparation:InvalidSettings MilestoneTotalCount ";
 	if (issue.starts_with(spawnerCountIssue)) {
 		return std::string(SelectEditorText(editorLanguage_,
@@ -15194,6 +15657,13 @@ std::string ImGuiManager::LocalizeGameFlowIssue(const std::string& issue) const 
 	if (issue.starts_with("UpgradeSelection:")) return UpgradeSelectionIssueText(editorLanguage_, issue);
 	struct Message { const char* code; const char* ja; const char* en; };
 	static const Message messages[] = {
+		{"AmbushSites", "奇襲地点を地点行の一覧で指定してください。", "Use a list of ambush site rows."},
+		{"AmbushMarkers", "有効な入口と別の出現点を選んでください。入口は地点間で重複できません。", "Choose distinct active entrance and spawn markers. Use each entrance once."},
+		{"AmbushTransform", "入口の幅・高さに有効な横幅と高さを設定し、ローカル+Zを路地の内向きにしてください。出現点の拡縮・向きも確認してください。", "Give the entrance nonzero width and height, point local +Z into the alley, and check the spawn marker transform."},
+		{"AmbushFloor", "「奇襲が発動する床」に、有効な静的Boxの床を選んでください。", "Select an active solid static box for the floor that triggers the ambush."},
+		{"AmbushDepth", "入口の内側への距離に0より大きい有限値を入力してください。", "Enter a finite entry depth greater than zero."},
+		{"AmbushEnemy", "敵Prefabを選び、ルートの敵行動と、体当たり用の子の攻撃判定を確認してください。", "Select an enemy prefab with an enabled root Enemy Behavior and a valid child hitbox for charge attacks."},
+		{"AmbushReward", "ゲーム進行を討伐方式・金平糖を拾得にし、ドロップPrefabと取得操作を設定してください。", "Use Kill Milestones and Collect Pickup, then assign the drop prefab and pickup action."},
 		{"InvalidSettings", "開始方法または時間の設定が不正です。開始数は1〜9、案内・カウントダウン間隔・計測表示間隔は0より大きく、他の待ち時間は0以上に設定してください。", "Invalid sequence or timing. Use a countdown of 1–9, positive briefing/countdown/timer intervals, and nonnegative other delays."},
 		{"MilestoneSpawnPolicy", "討伐敵の出現方式から開幕準備または視野外で分散出現を選んでください。", "Choose Opening Preparation or Distributed Offscreen as the Milestone Spawn Policy."},
 		{"MilestoneUpgradeMode", "討伐強化の受け取り方を即時三択か金平糖を拾得から選んでください。", "Choose Immediate Choices or Collect Pickup as the milestone upgrade mode."},
@@ -15216,7 +15686,7 @@ std::string ImGuiManager::LocalizeGameFlowIssue(const std::string& issue) const 
 		{"CapacityExceeded", "最初のWaveを全員待つには最大同時出現数が足りません。対象Spawnerの上限を最初のWaveの敵数以上にしてください。", "Initial preparation exceeds Max Alive. Increase the spawner limit to at least its first-wave count."},
 		{"InvalidPhase", "Phase IDが空・重複、またはWaveが未設定です。Phase IDを固有にし、各Phaseへ敵の出現設定を登録してください。", "A phase ID is empty/duplicated or a wave is missing. Use unique IDs and add a wave to each phase."},
 		{"MultipleDirectors", "同じSceneに有効なゲーム進行が複数あります。GameFlowDirectorは一つだけ有効にしてください。", "Multiple game flow directors are enabled. Enable only one in this scene."},
-		{"WaveReference", "WaveのSpawner参照または敵数が不正です。自動開始を無効にした有効なSpawnerとPrefabを指定し、敵数を1以上にしてください。同一Phase内でSpawnerを重複登録できません。", "Invalid wave spawner or count. Use an enabled spawner with Auto Start off, a valid prefab and a positive count; do not duplicate a spawner in a phase."},
+		{"WaveReference", "ウェーブのスポナー・地点・敵数を確認してください。自動開始を切り、有効な敵Prefabと1以上の敵数を指定します。同じフェーズでは同じスポナーの同じ地点を一度だけ選べます。", "Check the wave's spawner, point and count. Disable Auto Start, choose a valid enemy prefab and a positive count. Each spawner and point pair can occur once per phase."},
 		{"WaveMismatch", "最初のWaveの準備中に世代・敵数・参照が変わったか、処理が取り消されました。進行設定とEventを確認してプレイを開始し直してください。", "The wave generation, count or reference changed, or preparation was cancelled. Review the flow/events and restart Play."},
 		{"SpawnFailed", "敵の出現準備に失敗したためゲーム進行を停止しました。SpawnerのPrefab参照・出現設定・対応構成を確認してプレイを開始し直してください。", "Game flow stopped because enemy preparation failed. Check the prefab, appearance settings and supported components, then restart Play."},
 		{"InvalidReference", "文字・文字演出・結果の親の参照が未設定または重複しています。参照欄で同じSceneの対象を選び直してください。", "Text, motion or result-root references are missing or overlap. Assign valid targets in the reference fields."}
@@ -15454,6 +15924,18 @@ namespace {
 		};
 		ImGui::BeginDisabled(!editable);
 		ImGui::SeparatorText(text("行動", "Behavior"));
+		const auto previousReward = component.enemyKillRewardMode;
+		const auto rewardLabel = [&](const std::string& mode) {
+			if (mode == "GuaranteedUpgradeDrop") return text("強化を必ずドロップ", "Guaranteed upgrade drop");
+			if (mode == "MilestoneProgress") return text("通常進捗", "Milestone progress");
+			return text("選び直してください", "Choose a supported mode");
+		};
+		if (ImGui::BeginCombo(text("撃破報酬", "Kill reward"), rewardLabel(previousReward))) {
+			for (const char* mode : {"MilestoneProgress", "GuaranteedUpgradeDrop"})
+				if (ImGui::Selectable(rewardLabel(mode), previousReward == mode)) component.enemyKillRewardMode = mode;
+			ImGui::EndCombo();
+		}
+		const bool rewardChanged = previousReward != component.enemyKillRewardMode;
 		ImGui::SetNextItemWidth(-1.0f);
 		if (ImGui::BeginCombo("##EnemyMode", text(component.enemyMovementMode == "PositioningCharge" ? "位置取り＋体当たり" : "従来",
 			component.enemyMovementMode == "PositioningCharge" ? "Positioning + Charge" : "Legacy"))) {
@@ -15676,6 +16158,7 @@ namespace {
 					edit|=number("HPダメージ", "HP damage", hit->hitBoxDamage);
 					edit|=number("水平の吹き飛ばし", "Horizontal knockback", hit->hitBoxKnockback);
 					edit|=number("上向きの吹き飛ばし", "Upward knockback", hit->hitBoxVerticalKnockback);
+					edit|=DrawPlayerHitStun(language, hit->hitBoxPlayerHitStunSeconds);
 					ImGui::TextUnformatted(text("吹き飛ばす方向", "Knockback direction")); ImGui::SetNextItemWidth(-1);
 					const char* directionIds[]={"RadialFromAttacker","AttackFacingLocal","HitBoxLocal","World"};
 					const char* directionJa[]={"攻撃者から外向き","攻撃者の向き基準","判定の向き基準","ワールド方向"};
@@ -16038,7 +16521,7 @@ namespace {
 				"Custom interruption defaults OFF; enabling it starts with 3 hits. HP decreases normally while reactions and knockback are suppressed until success. All conditions retain achievements within one period; phase overrides reset the period. Idle reset never recounts the same attack execution.\nOn-hit effects edit the referenced HitBox; after-hit settings edit the existing HitReaction. The Player needs Health, HurtBox, HitReaction and a Dynamic Body. Frozen axes cannot move; zero hit duration produces no sustained horizontal knockback.\nLegacy HitBoxes without execution IDs count observed activations. Off/on transitions hidden within one frame are not counted again. Keep physics and competing transform animation outside the pose branch. Pause freezes clocks; death slow motion continues only existing charges."));
 			ImGui::PopTextWrapPos(); ImGui::EndPopup();
 		}
-		return targetEdited || referencedChanged || (issue.empty() ? changed : component.enemyTargetEntityId != beforeTargetId ||
+		return rewardChanged || targetEdited || referencedChanged || (issue.empty() ? changed : component.enemyTargetEntityId != beforeTargetId ||
 			component.enemyTargetEntityName != beforeTargetName || component.enemyHealthStatId != beforeHealthId);
 	}
 }
@@ -16214,6 +16697,38 @@ bool ImGuiManager::DrawGameFlowFields(SceneDocument& document, uint64_t entityId
 		ImGui::TreePop();
 	}
 	if (milestones) {
+		if (ImGui::TreeNode(text("路地の奇襲地点###AmbushSites", "Alley ambush sites###AmbushSites"))) {
+			ImGui::TextWrapped("%s", text("Hierarchyのゲーム進行を展開すると、地点を選んでSceneで入口と敵の足元を置けます。ここでは参照を個別に編集できます。",
+				"Expand Game Flow Director in Hierarchy to place a site's entrance and enemy feet in Scene. Edit the individual references here."));
+			auto& sites = component.gameFlowAmbushSites;
+			size_t remove = sites.size();
+			for (size_t i=0; i<sites.size(); ++i) {
+				ImGui::PushID(static_cast<int>(i));
+				auto& site = sites[i];
+				ImGui::Text("%s %zu", text("地点", "Site"), i+1);
+				changed |= DrawAmbushFields(document,site,false);
+				if (ImGui::SmallButton(text("地点をSceneで編集","Edit site in Scene")))
+					SelectAmbushSite(entityId,component.localId,i,AmbushOperation::Edit);
+				ImGui::SameLine();
+				const char* confirm=text("地点を削除###RemoveExistingSite","Remove site###RemoveExistingSite");
+				if (ImGui::SmallButton(text("地点を削除…","Remove site…"))) ImGui::OpenPopup(confirm);
+				if (ImGui::BeginPopupModal(confirm,nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+					ImGui::TextWrapped("%s",text("地点行を削除します。参照しているEntityは残ります。","Remove the site row? Its referenced entities will remain."));
+					if (ImGui::Button(text("削除","Remove"))) { remove=i; ImGui::CloseCurrentPopup(); }
+					ImGui::SameLine();
+					if (ImGui::Button(text("戻る","Back"))) ImGui::CloseCurrentPopup();
+					ImGui::EndPopup();
+				}
+				ImGui::Separator();
+				ImGui::PopID();
+			}
+			if (remove < sites.size()) {
+				if (sites[remove].coordinates) issuedSpawnPointIds_.insert(sites[remove].coordinates->pointId);
+				sites.erase(sites.begin()+remove); changed=true;
+			}
+			if (ImGui::Button(text("地点を追加", "Add site"))) SelectAmbushSite(entityId,component.localId,sites.size(),AmbushOperation::Add);
+			ImGui::TreePop();
+		}
 		integer(text("強化に必要な討伐数###KillsPerUpgrade", "Kills per Upgrade###KillsPerUpgrade"),
 			component.gameFlowKillsPerUpgrade, 1, (std::numeric_limits<int>::max)());
 		auto& upgradeMode = component.gameFlowMilestoneUpgradeMode;
@@ -16291,9 +16806,17 @@ bool ImGuiManager::DrawGameFlowFields(SceneDocument& document, uint64_t entityId
 				const auto* spawner = document.FindEntity(ids[i]);
 				const auto* settings = spawner ? FindEnabledComponent(*spawner, "EnemySpawner") : nullptr;
 				if (settings) {
-					assignedTotal += settings->enemySpawnerMilestoneTotalCount;
-					ImGui::Text(text("%s（初期数 %d、総討伐枠 %d）", "%s (initial count %d, total kill slots %d)"),
-						hierarchyLabel(*spawner).c_str(), settings->enemySpawnerInitialCount, settings->enemySpawnerMilestoneTotalCount);
+					int64_t initial = settings->enemySpawnerInitialCount, total = settings->enemySpawnerMilestoneTotalCount;
+					if (!settings->enemySpawnerSpawnPoints.empty()) {
+						initial = total = 0;
+						for (const auto& point : settings->enemySpawnerSpawnPoints) {
+							initial += point.initialCount;
+							total += point.milestoneTotalCount;
+						}
+					}
+					assignedTotal += total;
+					ImGui::Text(text("%s（初期数 %lld、総討伐枠 %lld）", "%s (initial count %lld, total kill slots %lld)"),
+						hierarchyLabel(*spawner).c_str(), static_cast<long long>(initial), static_cast<long long>(total));
 					ImGui::SameLine();
 					if (ImGui::SmallButton(text("Inspectorを開く###OpenMilestoneSpawner", "Open Inspector###OpenMilestoneSpawner")))
 						selectedEntityId_ = spawner->id;
@@ -16385,7 +16908,22 @@ bool ImGuiManager::DrawGameFlowFields(SceneDocument& document, uint64_t entityId
 					auto& wave = phase.waves[j];
 					ImGui::PushID(static_cast<int>(j));
 					ImGui::Separator();
+					const auto previousSpawner = wave.spawnerEntityId;
 					entityField(text("敵のSpawner###WaveSpawner", "Enemy Spawner###WaveSpawner"), wave.spawnerEntityId, "EnemySpawner", false);
+					if (previousSpawner != wave.spawnerEntityId) wave.spawnPointId = 0;
+					const auto* waveOwner = document.FindEntity(wave.spawnerEntityId);
+					const auto* spawner = waveOwner ? FindComponent(*waveOwner,"EnemySpawner") : nullptr;
+					const auto origin = text("従来のEntity原点", "Legacy entity origin");
+					const auto pointLabel = [&](uint64_t id) { return std::string(text("地点 #","Point #")) + std::to_string(id); };
+					if (ImGui::BeginCombo(text("ウェーブの出現地点","Wave spawn point"),
+						wave.spawnPointId ? pointLabel(wave.spawnPointId).c_str() : origin)) {
+						if (ImGui::Selectable(origin,!wave.spawnPointId) && wave.spawnPointId) {wave.spawnPointId=0; changed=true;}
+						if (spawner) for (const auto& point : spawner->enemySpawnerSpawnPoints)
+							if (ImGui::Selectable(pointLabel(point.pointId).c_str(),wave.spawnPointId==point.pointId) && wave.spawnPointId!=point.pointId) {
+								wave.spawnPointId=point.pointId; changed=true;
+							}
+						ImGui::EndCombo();
+					}
 					integer(text("敵の数###WaveCount", "Enemy Count###WaveCount"), wave.count, 1, (std::numeric_limits<int>::max)());
 					if (ImGui::SmallButton(text("この出現設定を削除###RemoveWave", "Remove Wave###RemoveWave"))) { removeWavePhase = static_cast<int>(i); removeWave = static_cast<int>(j); }
 					ImGui::PopID();
@@ -16438,6 +16976,7 @@ bool ImGuiManager::DrawGameFlowFields(SceneDocument& document, uint64_t entityId
 }
 
 std::string ImGuiManager::LocalizeSpawnIssue(const std::string& issue) const {
+	if (const char* message=SpawnCoordinateIssueText(editorLanguage_,issue)) return message;
 	struct Message { const char* code; const char* ja; const char* en; };
 	static const Message messages[] = {
 		{"InvalidSettings", "出現演出の値が不正です。最初の大きさを0〜100％、演出時間を0より大きい秒数にし、出現方法と拡大の変化を選び直してください。", "Invalid appearance settings. Set the initial size to 0–100%, duration to a positive number of seconds, and select a valid appearance and curve."},
@@ -18384,6 +18923,11 @@ bool ImGuiManager::ValidateWeaponRefreshCandidate(const SceneDocument& candidate
 		} else if (first.message.starts_with("Attack '") && first.message.ends_with(" has no resolvable Dedicated HitBox")) {
 			japanese += "\n攻撃の判定先を解決できません。変更一覧の攻撃設定で、配置先に存在するHitBoxを参照する値を選んでください。";
 			english += "\nThe attack's HitBox reference cannot be resolved. Choose attack settings that reference a HitBox present in the target.";
+		} else if (first.message.starts_with("AttackWeaponBreak:InvalidTime / ")) {
+			const auto detail = first.message.substr(std::string_view("AttackWeaponBreak:InvalidTime / ").size());
+			const PlayerCombatEditor::Issue issue{PlayerCombatEditor::IssueCode::InvalidWeaponBreakTime, detail};
+			japanese += "\n" + PlayerCombatEditor::DescribeIssue(issue, EditorLanguage::Japanese);
+			english += "\n" + PlayerCombatEditor::DescribeIssue(issue, EditorLanguage::English);
 		}
 		japanese += "\nエラー件数: " + std::to_string(issues.size());
 		english += "\nError count: " + std::to_string(issues.size());
@@ -20740,6 +21284,10 @@ void ImGuiManager::DrawInspectorWindow() {
 		&showInspector_,
 		ImGuiWindowFlags_AlwaysVerticalScrollbar
 	);
+	SyncNormalSpawn();
+	if (normalSpawn_.owner) { DrawNormalSpawnInspector(); ImGui::End(); return; }
+	SyncAmbushSelection();
+	if (ambushEdit_.director) { DrawAmbushInspector(); ImGui::End(); return; }
 	if(attackPreviewActive_ && !attackPreviewToken_.prefab && DrawAttackHitInspector(false)){ImGui::End();return;}
 	DrawSceneComponentPicker();
 
@@ -21228,6 +21776,30 @@ void ImGuiManager::DrawInspectorWindow() {
 			return;
 		}
 		const bool entityLocked = entity->locked;
+		if (editorSession_->IsEditing() && ambushInspectorLink_) {
+			const auto link=*ambushInspectorLink_;
+			const auto* director=document.FindEntity(link.director);
+			const auto* c=director?FindComponent(*director,"GameFlowDirector"):nullptr;
+			if (link.epoch!=editorSession_->GetEditSceneEpoch() || link.generation!=document.GetContentGeneration() ||
+				link.target!=entity->id || !c || c->localId!=link.component) ambushInspectorLink_.reset();
+			else {
+				const auto& rows=c->gameFlowAmbushSites;
+				const auto it=std::find_if(rows.begin(),rows.end(),[&](const auto& s){return link.point ?
+					s.coordinates && s.coordinates->pointId==link.point : !s.coordinates && s.entranceEntityId==link.entrance;});
+				if (it==rows.end()) ambushInspectorLink_.reset();
+				else if (ImGui::Button(SelectEditorText(editorLanguage_,"元の奇襲地点へ戻る","Return to ambush site"))) {
+					SelectAmbushSite(link.director,link.component,static_cast<size_t>(it-rows.begin()),AmbushOperation::Edit);
+					ambushInspectorLink_.reset();
+				}
+			}
+		}
+		if (editorSession_->IsEditing()) {
+			DrawCollisionPartLinks(document,*entity);
+			if (const auto* spawner=FindComponent(*entity,"EnemySpawner")) {
+				if (ImGui::CollapsingHeader(SelectEditorText(editorLanguage_,"出現地点###SpawnerRows","Spawn points###SpawnerRows"),
+					ImGuiTreeNodeFlags_DefaultOpen)) DrawNormalSpawnRows(*entity,*spawner);
+			}
+		}
 
 		char nameBuffer[128]{};
 		strncpy_s(nameBuffer, entity->name.c_str(), _TRUNCATE);
@@ -22518,6 +23090,7 @@ void ImGuiManager::DrawInspectorWindow() {
 					ImGui::Text("%s: %.3f", SelectEditorText(editorLanguage_, "後隙", "Recovery"), v.recovery);
 				}
 			} else if (component.type == "MeshRenderer") {
+				if (!FindComponent(*entity,"OBBCollider")) DrawMeshColliderEntry(document,*entity,false,nullptr);
 				const bool modelEditingDisabled =
 					!editorSession_->IsEditing() || entityLocked;
 				auto assignModel = [&](const std::string& modelPath) {
@@ -22643,107 +23216,7 @@ void ImGuiManager::DrawInspectorWindow() {
 					}
 					ImGui::EndDragDropTarget();
 				}
-				if (!component.modelPath.empty()) {
-					const bool progressive = sceneManager_ && sceneManager_->IsProgressiveEditScene();
-					if (!progressive) ModelManager::GetInstance()->LoadModel(component.modelPath);
-					Model* model = ModelManager::GetInstance()->FindModel(
-						component.modelPath
-					);
-					if (!model && progressive) ImGui::TextDisabled("%s", SelectEditorText(editorLanguage_,
-						"モデルが準備できるとマテリアルを編集できます。",
-						"Material settings appear when the model is ready."));
-					if (model) {
-						const std::vector<Model::MaterialSlot>& materialSlots =
-							model->GetMaterialSlots();
-						ImGui::SeparatorText(SelectEditorText(editorLanguage_, "マテリアル", "Materials"));
-						ImGui::TextDisabled(
-							"%zu meshes / %zu materials",
-							model->GetSubMeshes().size(),
-							materialSlots.size()
-						);
-						for (size_t materialIndex = 0;
-							materialIndex < materialSlots.size();
-							++materialIndex) {
-							const Model::MaterialSlot& materialSlot =
-								materialSlots[materialIndex];
-							const std::string materialLabel = materialSlot.name.empty()
-								? "Material " + std::to_string(materialIndex + 1)
-								: materialSlot.name;
-							ImGui::PushID(static_cast<int>(materialIndex));
-							if (ImGui::TreeNode(materialLabel.c_str())) {
-								auto overrideIt = std::find_if(
-									component.meshMaterialOverrides.begin(),
-									component.meshMaterialOverrides.end(),
-									[&](const SceneMeshMaterialOverride& override) {
-										return override.materialName == materialSlot.name;
-									}
-								);
-								bool overrideEnabled = overrideIt !=
-									component.meshMaterialOverrides.end() && overrideIt->enabled;
-								if (ImGui::Checkbox(LocalizedComponentWidgetLabel(editorLanguage_, "Override"), &overrideEnabled)) {
-									if (overrideIt == component.meshMaterialOverrides.end()) {
-										component.meshMaterialOverrides.push_back({
-											materialSlot.name,
-											true
-										});
-										overrideIt = std::prev(
-											component.meshMaterialOverrides.end()
-										);
-									} else {
-										overrideIt->enabled = overrideEnabled;
-									}
-									document.MarkDirty();
-								}
-
-								SceneMeshMaterialOverride* override = overrideIt ==
-									component.meshMaterialOverrides.end()
-									? nullptr
-									: &*overrideIt;
-								ImGui::BeginDisabled(!overrideEnabled);
-								bool materialChanged = false;
-								if (override) {
-									materialChanged |= ImGui::Checkbox(
-										LocalizedComponentWidgetLabel(editorLanguage_, "Override Color"),
-										&override->colorOverrideEnabled
-									);
-									ImGui::BeginDisabled(!override->colorOverrideEnabled);
-									materialChanged |= ImGui::ColorEdit4(
-										LocalizedComponentWidgetLabel(editorLanguage_, "Color"), &override->color.x
-									);
-									ImGui::EndDisabled();
-									const char* texturePath = override->texturePath.empty()
-										? "Using model texture"
-										: override->texturePath.c_str();
-									ImGui::TextWrapped("Texture: %s", texturePath);
-									if (ImGui::SmallButton(LocalizedComponentWidgetLabel(editorLanguage_, "Clear Texture"))) {
-										override->texturePath.clear();
-										materialChanged = true;
-									}
-									ImGui::Button(LocalizedComponentWidgetLabel(editorLanguage_, "Drop Texture Here"), ImVec2(-1.0f, 28.0f));
-									if (ImGui::BeginDragDropTarget()) {
-										if (const ImGuiPayload* payload =
-											ImGui::AcceptDragDropPayload("PROJECT_TEXTURE_PATH")) {
-											const char* droppedPath =
-												static_cast<const char*>(payload->Data);
-											if (droppedPath && droppedPath[0] != '\0') {
-											override->texturePath =
-													GetProjectResourcePath(droppedPath);
-												materialChanged = true;
-											}
-										}
-										ImGui::EndDragDropTarget();
-									}
-								}
-								ImGui::EndDisabled();
-								if (materialChanged) {
-									document.MarkDirty();
-								}
-								ImGui::TreePop();
-							}
-							ImGui::PopID();
-						}
-					}
-				}
+				DrawModelMaterialOverrides(document,component,false);
 				const char* currentCullMode = component.meshCullMode.empty()
 					? "Back"
 					: component.meshCullMode.c_str();
@@ -23975,6 +24448,41 @@ void ImGuiManager::DrawInspectorWindow() {
 				ImGui::TextWrapped("%s", zoomText(
 					"視線を遮る対象建物に残す最低の表示率です。0％で完全にフェードした建物は、その建物による輪郭も消えます。100％では通常表示になり、フェードに連動する輪郭は出ません。",
 					"Sets the minimum coverage of buildings blocking the view. At 0%, a fully faded building disappears along with its outline effect. At 100%, buildings stay at full coverage and fade-linked outlines are disabled."));
+				float fadeInset = component.thirdPersonBuildingFadeFocusInset;
+				const char* insetWarning = zoomText("透過判定の距離を適用できません###BuildingFadeInsetRejected",
+					"Cannot Apply Building Fade Distance###BuildingFadeInsetRejected");
+				if (ImGui::DragFloat(zoomText("透過判定を注視点の手前で止める距離###BuildingFadeFocusInset",
+					"Building Fade Distance before Focus###BuildingFadeFocusInset"),
+					&fadeInset, 0.1f, 0.0f, FLT_MAX, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+					if (std::isfinite(fadeInset) && fadeInset >= 0.0f) {
+						thirdPersonChanged |= fadeInset != component.thirdPersonBuildingFadeFocusInset;
+						component.thirdPersonBuildingFadeFocusInset = fadeInset;
+					} else {
+						ImGui::OpenPopup(insetWarning);
+					}
+				}
+				ImGui::SetItemTooltip("%s", zoomText("0は注視点まで。値を増やすと判定の終点がカメラ側に移ります（ワールド単位）。",
+					"At 0 the check reaches the focus. Increase to move its endpoint toward the camera (world units)."));
+				DrawParticleWarning(editorLanguage_, insetWarning, zoomText("0以上の有限の距離を入力してください。",
+					"Enter a finite distance of zero or greater."));
+				float fadeHalfWidth = component.thirdPersonBuildingFadeRayHalfWidth;
+				const char* widthWarning = zoomText("透過判定の横幅を適用できません###BuildingFadeWidthRejected",
+					"Cannot Apply Building Fade Width###BuildingFadeWidthRejected");
+				if (ImGui::DragFloat(zoomText("透過判定の横幅（片側）###BuildingFadeRayHalfWidth",
+					"Building Fade Width (Per Side)###BuildingFadeRayHalfWidth"),
+					&fadeHalfWidth, 0.1f, 0.0f, FLT_MAX, "%.2f")) {
+					if (std::isfinite(fadeHalfWidth) && fadeHalfWidth >= 0.0f) {
+						thirdPersonChanged |= fadeHalfWidth != component.thirdPersonBuildingFadeRayHalfWidth;
+						component.thirdPersonBuildingFadeRayHalfWidth = fadeHalfWidth;
+					} else {
+						ImGui::OpenPopup(widthWarning);
+					}
+				}
+				ImGui::SetItemTooltip("%s", zoomText(
+					"カメラから判定終点まで一定の片側幅です。0は中心線、1は左右に各1ワールド単位です。",
+					"Constant half-width from the camera to the check endpoint. Use 0 for the center line or 1 for one world unit on each side."));
+				DrawParticleWarning(editorLanguage_, widthWarning, zoomText("0以上の有限の幅を入力してください。",
+					"Enter a finite width of zero or greater."));
 				thirdPersonChanged |= ImGui::DragFloat(
 					SelectEditorText(editorLanguage_, "位置の追従時間###ThirdPersonPositionSmooth", "Position Smooth Time###ThirdPersonPositionSmooth"),
 					&component.thirdPersonPositionSmoothTime,
@@ -24486,6 +24994,7 @@ void ImGuiManager::DrawInspectorWindow() {
 				ImGui::EndDisabled();
 			} else if (component.type == "OBBCollider") {
 				ImGui::BeginDisabled(!editorSession_->IsEditing() || entityLocked);
+				DrawMeshColliderEntry(document,*entity,false,&component);
 				bool colliderChanged = false;
 				colliderChanged |= ImGui::Checkbox(
 					LocalizedComponentWidgetLabel(editorLanguage_, "Collider Active"),
@@ -25880,6 +26389,7 @@ void ImGuiManager::DrawInspectorWindow() {
 					&component.hitBoxVerticalKnockback,
 					0.1f, 0.0f, 100000.0f
 				);
+				hitBoxChanged |= DrawPlayerHitStun(editorLanguage_,component.hitBoxPlayerHitStunSeconds);
 				hitBoxChanged |= ImGui::DragFloat(
 					LocalizedComponentWidgetLabel(editorLanguage_, "Hit Stop Duration"),
 					&component.hitBoxHitStopDuration,
@@ -28662,21 +29172,14 @@ void ImGuiManager::RequestOpenPrefab(
 	if (prefabWorkspaceRestorePending_) prefabWorkspaceRestoreFailed_ = true;
 	prefabWorkspaceRestorePending_ = false;
 
-	const std::string resolvedPath = PathToUtf8(
-		EditableResourcePath::ResolveResource(
-			PathFromUtf8(filePath)
-		).lexically_normal()
-	);
+	const std::string resolvedPath = PathToUtf8(PrefabEditorReadPath(filePath));
 	// 戻り操作と無関係なOpenへ、古いPlayer選択を持ち越さない。
 	auto& combatReturn = playerCombatContexts_[1];
 	if (combatReturn.returnOpenPending && resolvedPath != PathToUtf8(
 		EditableResourcePath::ResolveResource(PathFromUtf8(combatReturn.returnSource.key)).lexically_normal()))
 		combatReturn.returnOpenPending = false;
 	if (prefabEditorSession_->IsOpen()) {
-		const std::filesystem::path currentPath =
-			EditableResourcePath::ResolveResource(
-				PathFromUtf8(prefabEditorSession_->GetFilePath())
-			).lexically_normal();
+		const std::filesystem::path currentPath = PrefabEditorReadPath(prefabEditorSession_->GetFilePath());
 		const std::filesystem::path targetPath = PathFromUtf8(resolvedPath);
 		std::error_code equivalentError;
 		const bool samePrefab = std::filesystem::equivalent(
@@ -28725,11 +29228,7 @@ bool ImGuiManager::OpenPrefab(
 		return false;
 	}
 
-	const std::string resolvedPath = PathToUtf8(
-		EditableResourcePath::ResolveResource(
-			PathFromUtf8(filePath)
-		).lexically_normal()
-	);
+	const std::string resolvedPath = PathToUtf8(PrefabEditorReadPath(filePath));
 	if (!prefabEditorSession_->Open(resolvedPath)) {
 		playerCombatContexts_[1].returnOpenPending = false;
 		prefabNavigationStatus_ = AttackGeometryIssueText(editorLanguage_,prefabEditorSession_->GetLastError());
@@ -29442,6 +29941,8 @@ void ImGuiManager::DrawPrefabDiagnostics() {
 		const bool softLockIssue = issue.message.starts_with(softLockIssuePrefix);
 		constexpr std::string_view cameraShakeIssuePrefix = "AttackCameraShake:Invalid / ";
 		const bool cameraShakeIssue = issue.message.starts_with(cameraShakeIssuePrefix);
+		constexpr std::string_view weaponBreakIssuePrefix = "AttackWeaponBreak:InvalidTime / ";
+		const bool weaponBreakIssue = issue.message.starts_with(weaponBreakIssuePrefix);
 		std::string attackAudioIssue;
 		for (const auto* code : {"AttackAudio:SwingTime / ", "AttackAudio:SwingClip / ", "AttackAudio:HitClip / "}) {
 			const std::string_view prefix = code;
@@ -29478,12 +29979,15 @@ void ImGuiManager::DrawPrefabDiagnostics() {
 				? ImVec4(0.95f, 0.35f, 0.3f, 1.0f)
 				: ImVec4(0.95f, 0.65f, 0.25f, 1.0f),
 			"[%s] %s",
+			weaponBreakIssue ? SelectEditorText(editorLanguage_, "エラー", "Error") :
 			(issue.message.starts_with("Particle:") || !attackAudioIssue.empty() || cameraShakeIssue) ? SelectEditorText(editorLanguage_, "警告", "Warning") :
 			(softLockIssue || bodyFacingIssue || weaponIssue || locomotionIssue || !holdIssue.empty() || issue.message == "PlayerBehavior:InvalidGuardSettings" || issue.message == "ThirdPersonCamera:ZoomRange" || issue.message.starts_with("MovementBounds:") || issue.message.starts_with("UpgradeSelection:") || issue.message.starts_with("EnemyPositioning:") || issue.message.starts_with("EnemyCharge:") || issue.message.starts_with("RunUpgrade:") || issue.message.starts_with("GameFlowEvent:") || issue.message.starts_with("StatText:") || issue.message.starts_with("SpawnPreparation:") || issue.message.starts_with("FlowPreparation:") || issue.message.starts_with("SceneRestart:") || issue.message.starts_with("MenuRuntime:") || issue.message.starts_with("EventKeys:")) ? (isError ? SelectEditorText(editorLanguage_, "エラー", "Error") : SelectEditorText(editorLanguage_, "警告", "Warning")) : (isError ? "Error" : "Warning"),
 			issue.message.starts_with("Particle:") ? ParticleIssueText(editorLanguage_, issue.message) :
 			!attackAudioIssue.empty() ? attackAudioIssue.c_str() :
 			cameraShakeIssue ? PlayerCombatEditor::DescribeIssue({PlayerCombatEditor::IssueCode::InvalidCameraShake,
 				issue.message.substr(cameraShakeIssuePrefix.size())}, editorLanguage_).c_str() :
+			weaponBreakIssue ? PlayerCombatEditor::DescribeIssue({PlayerCombatEditor::IssueCode::InvalidWeaponBreakTime,
+				issue.message.substr(weaponBreakIssuePrefix.size())}, editorLanguage_).c_str() :
 			weaponIssue ? WeaponAuthoringIssue(editorLanguage_, issue.message) :
 			locomotionIssue ? AnimatorLocomotionIssue(editorLanguage_, issue.message) :
 			!holdIssue.empty() ? holdIssue.c_str() :
@@ -29501,6 +30005,1433 @@ void ImGuiManager::DrawPrefabDiagnostics() {
 		ImGui::PopID();
 	}
 	ImGui::PopID();
+}
+
+void ImGuiManager::DrawModelMaterialOverrides(SceneDocument& document, SceneComponent& component, bool prefab) {
+	if (!component.modelPath.empty()) {
+		const bool progressive = !prefab && sceneManager_ && sceneManager_->IsProgressiveEditScene();
+		auto* models = ModelManager::GetInstance();
+		Model* model = models->FindModel(component.modelPath);
+		if (!model && !progressive) {
+			models->LoadModel(component.modelPath);
+			model = models->FindModel(component.modelPath);
+		}
+		if (!model && progressive) ImGui::TextDisabled("%s", SelectEditorText(editorLanguage_,
+			"モデルが準備できるとマテリアルを編集できます。",
+			"Material settings appear when the model is ready."));
+		if (!model && !progressive) ImGui::TextWrapped("%s", SelectEditorText(editorLanguage_,
+			"マテリアルを読み込めません。モデルの参照先を確認してください。",
+			"Material settings could not be loaded. Check the assigned model."));
+		if (model) {
+			const std::vector<Model::MaterialSlot>& materialSlots =
+				model->GetMaterialSlots();
+			ImGui::SeparatorText(SelectEditorText(editorLanguage_, "マテリアル", "Materials"));
+			ImGui::TextDisabled(
+				SelectEditorText(editorLanguage_, "メッシュ %zu / マテリアル %zu", "%zu meshes / %zu materials"),
+				model->GetSubMeshes().size(),
+				materialSlots.size()
+			);
+			for (size_t materialIndex = 0;
+				materialIndex < materialSlots.size();
+				++materialIndex) {
+				const Model::MaterialSlot& materialSlot =
+					materialSlots[materialIndex];
+				const std::string materialLabel = materialSlot.name.empty()
+					? "Material " + std::to_string(materialIndex + 1)
+					: materialSlot.name;
+				ImGui::PushID(static_cast<int>(materialIndex));
+				if (ImGui::TreeNode(materialLabel.c_str())) {
+					auto overrideIt = std::find_if(
+						component.meshMaterialOverrides.begin(),
+						component.meshMaterialOverrides.end(),
+						[&](const SceneMeshMaterialOverride& override) {
+							return override.materialName == materialSlot.name;
+						}
+					);
+					bool overrideEnabled = overrideIt !=
+						component.meshMaterialOverrides.end() && overrideIt->enabled;
+					if (ImGui::Checkbox(LocalizedComponentWidgetLabel(editorLanguage_, "Override"), &overrideEnabled)) {
+						if (overrideIt == component.meshMaterialOverrides.end()) {
+							component.meshMaterialOverrides.push_back({
+								materialSlot.name,
+								true
+							});
+							overrideIt = std::prev(
+								component.meshMaterialOverrides.end()
+							);
+						} else {
+							overrideIt->enabled = overrideEnabled;
+						}
+						document.MarkDirty();
+					}
+
+					SceneMeshMaterialOverride* override = overrideIt ==
+						component.meshMaterialOverrides.end()
+						? nullptr
+						: &*overrideIt;
+					ImGui::BeginDisabled(!overrideEnabled);
+					bool materialChanged = false;
+					if (override) {
+						materialChanged |= ImGui::Checkbox(
+							LocalizedComponentWidgetLabel(editorLanguage_, "Override Color"),
+							&override->colorOverrideEnabled
+						);
+						ImGui::BeginDisabled(!override->colorOverrideEnabled);
+						materialChanged |= ImGui::ColorEdit4(
+							LocalizedComponentWidgetLabel(editorLanguage_, "Color"), &override->color.x
+						);
+						ImGui::EndDisabled();
+						const char* texturePath = override->texturePath.empty()
+							? SelectEditorText(editorLanguage_, "モデルのテクスチャ", "Model texture")
+							: override->texturePath.c_str();
+						ImGui::TextWrapped("%s: %s", SelectEditorText(editorLanguage_, "テクスチャ", "Texture"), texturePath);
+						if (ImGui::SmallButton(SelectEditorText(editorLanguage_, "白テクスチャを使う", "Use white texture"))) {
+							override->texturePath = "resources/human/white.png";
+							materialChanged = true;
+						}
+						if (ImGui::SmallButton(LocalizedComponentWidgetLabel(editorLanguage_, "Clear Texture"))) {
+							override->texturePath.clear();
+							materialChanged = true;
+						}
+						ImGui::Button(LocalizedComponentWidgetLabel(editorLanguage_, "Drop Texture Here"), ImVec2(-1.0f, 28.0f));
+						if (ImGui::BeginDragDropTarget()) {
+							if (const ImGuiPayload* payload =
+								ImGui::AcceptDragDropPayload("PROJECT_TEXTURE_PATH")) {
+								const char* droppedPath =
+									static_cast<const char*>(payload->Data);
+								if (droppedPath && droppedPath[0] != '\0') {
+								override->texturePath =
+										GetProjectResourcePath(droppedPath);
+									materialChanged = true;
+								}
+							}
+							ImGui::EndDragDropTarget();
+						}
+					}
+					ImGui::EndDisabled();
+					if (materialChanged) {
+						document.MarkDirty();
+					}
+					ImGui::TreePop();
+				}
+				ImGui::PopID();
+			}
+		}
+	}
+}
+
+namespace {
+const SceneComponent* AmbushDirector(const SceneDocument& doc, uint64_t id, uint64_t localId) {
+	const auto* owner = doc.FindEntity(id);
+	const auto* c = owner ? FindEnabledComponent(*owner, "GameFlowDirector") : nullptr;
+	return c && c->localId == localId && c->gameFlowProgressionMode == "KillMilestones" ? c : nullptr;
+}
+
+void SpawnRowOrder(EditorLanguage language,size_t index,size_t count,int& offset) {
+	if (count<2 || index>=count) return;
+	const auto text=[language](const char* ja,const char* en){return SelectEditorText(language,ja,en);};
+	const size_t to=static_cast<size_t>(static_cast<int64_t>(index)+offset);
+	ImGui::Text(text("一覧の順番 %zu / %zu","List position %zu / %zu"),to+1,count);
+	ImGui::BeginDisabled(to==0);
+	if (ImGui::SmallButton(text("上へ","Move up"))) --offset;
+	ImGui::EndDisabled(); ImGui::SameLine();
+	ImGui::BeginDisabled(to+1>=count);
+	if (ImGui::SmallButton(text("下へ","Move down"))) ++offset;
+	ImGui::EndDisabled();
+}
+
+// IDを変えずに値と順番を同じ履歴へ確定させる。
+template<class Row>
+size_t MoveSpawnRow(std::vector<Row>& rows,size_t from,int offset) {
+	const auto to=static_cast<size_t>(static_cast<int64_t>(from)+offset);
+	if (to>=rows.size() || from==to) return from;
+	if (to<from) std::rotate(rows.begin()+to,rows.begin()+from,rows.begin()+from+1);
+	else std::rotate(rows.begin()+from,rows.begin()+from+1,rows.begin()+to+1);
+	return to;
+}
+
+bool SameCoordinates(const SceneAmbushSiteCoordinates& a, const SceneAmbushSiteCoordinates& b) {
+	return a.pointId==b.pointId && a.entrancePosition.x==b.entrancePosition.x && a.entrancePosition.y==b.entrancePosition.y &&
+		a.entrancePosition.z==b.entrancePosition.z && a.spawnPosition.x==b.spawnPosition.x && a.spawnPosition.y==b.spawnPosition.y &&
+		a.spawnPosition.z==b.spawnPosition.z && a.entranceWidth==b.entranceWidth && a.entranceHeight==b.entranceHeight &&
+		a.entranceYawDegrees==b.entranceYawDegrees && a.spawnYawDegrees==b.spawnYawDegrees;
+}
+
+bool SameSite(const SceneAmbushSite& a, const SceneAmbushSite& b) {
+	return a.coordinates.has_value()==b.coordinates.has_value() &&
+		(!a.coordinates || SameCoordinates(*a.coordinates,*b.coordinates)) && a.entranceEntityId == b.entranceEntityId && a.spawnMarkerEntityId == b.spawnMarkerEntityId &&
+		a.supportFloorEntityId == b.supportFloorEntityId && a.entryDepth == b.entryDepth && a.enemyPrefabPath == b.enemyPrefabPath;
+}
+
+bool AmbushPose(const SceneDocument& doc, uint64_t id, QuaternionTransform& pose) {
+	const auto* e = doc.FindEntity(id);
+	return e && !e->folder && IsEntityActiveInHierarchy(doc, *e) &&
+		DecomposeAffineMatrix(ResolveSceneWorldMatrix(doc, *e), pose.scale, pose.rotate, pose.translate);
+}
+
+bool ReadAmbushCoordinates(const SceneDocument& doc,const SceneAmbushSite& site,SceneAmbushSiteCoordinates& output) {
+	if (site.coordinates) {output=*site.coordinates; return true;}
+	QuaternionTransform gate,feet;
+	if (!AmbushPose(doc,site.entranceEntityId,gate) || !AmbushPose(doc,site.spawnMarkerEntityId,feet)) return false;
+	const auto yaw=[](const Quaternion& q,float& degrees) {
+		const auto m=MakeRotateMatrix(q);
+		if (!SpatialFinite(m) || !(std::hypot(m.m[2][0],m.m[2][2])>.00001f)) return false;
+		degrees=std::atan2(m.m[2][0],m.m[2][2])*(180.f/3.14159265f);
+		return std::isfinite(degrees);
+	};
+	output.entrancePosition=gate.translate; output.spawnPosition=feet.translate;
+	output.entranceWidth=std::abs(gate.scale.x); output.entranceHeight=std::abs(gate.scale.y);
+	return SpatialFinite(gate.translate) && SpatialFinite(feet.translate) && SpatialFinite(gate.scale) &&
+		output.entranceWidth>0 && output.entranceHeight>0 && yaw(gate.rotate,output.entranceYawDegrees) && yaw(feet.rotate,output.spawnYawDegrees);
+}
+
+bool AmbushEditableBranch(const SceneDocument& doc, const SceneEntity& entity) {
+	const SceneEntity* node = &entity;
+	for (size_t depth = 0; node && depth <= doc.GetEntities().size(); ++depth) {
+		if (node->locked || node->runtimeOnly || !node->prefabLinks.empty() || node->prefabInstanceRootId ||
+			!node->prefabAssetId.empty() || !node->prefabSourcePath.empty()) return false;
+		if (!node->parentId) return true;
+		node = doc.FindEntity(node->parentId);
+	}
+	return false;
+}
+
+// Playの静的Rayはbodyを持つbinding（Static指定を含む）とPlayerを除外している。
+const SceneComponent* AmbushSolid(const SceneDocument& doc, const SceneEntity& e) {
+	const auto* c = FindEnabledComponent(e, "OBBCollider");
+	return c && c->colliderActive && !c->colliderIsTrigger && !FindEnabledComponent(e, "PhysicsBody") &&
+		!HasComponent(e, "PlayerBehavior") && IsEntityActiveInHierarchy(doc,e) ? c : nullptr;
+}
+bool AmbushShape(const SceneDocument& doc, const SceneEntity& e, const SceneComponent& c, ColliderSweepShape& out) {
+	const auto world = ResolveSceneWorldMatrix(doc,e);
+	if (!SpatialFinite(world) || !SpatialFinite(c.colliderOffset)) return false;
+	if (c.colliderShape == "Sphere") {
+		SphereCollider sphere;
+		sphere.SetWorldMatrix(&world);
+		sphere.SetOffset(c.colliderOffset);
+		sphere.SetRadius((std::max)(c.colliderSphereRadius,.001f));
+		return CaptureColliderSweepShape(sphere,out);
+	}
+	if (c.colliderShape != "Box" || !SpatialFinite(c.colliderSizeMultiplier)) return false;
+	OBBCollider box;
+	box.SetWorldMatrix(&world);
+	box.SetOffset(c.colliderOffset);
+	box.SetLocalAxisRotation(c.hitGeometryBoxRotation);
+	const auto& half = c.colliderSizeMultiplier;
+	box.SetHalfSize({(std::max)(std::abs(half.x),.001f),(std::max)(std::abs(half.y),.001f),(std::max)(std::abs(half.z),.001f)});
+	return CaptureColliderSweepShape(box,out);
+}
+struct AmbushHit {
+	uint64_t id = 0;
+	float distance = FLT_MAX;
+	Vector3 point{}, normal{};
+	bool floor = false, tied = false, incomplete = false;
+	size_t floorCount = 0;
+};
+
+AmbushHit AmbushRay(const SceneDocument& doc, Vector3 origin, Vector3 direction, float limit) {
+	AmbushHit nearest;
+	for (const auto& e : doc.GetEntities()) {
+		const auto* c = AmbushSolid(doc,e);
+		if (!c) continue;
+		ColliderSweepShape shape;
+		if (!AmbushShape(doc,e,*c,shape)) { nearest.incomplete = true; continue; }
+		float distance{};
+		Vector3 normal{};
+		if (shape.type == Collider::Type::Sphere) {
+			if (!IntersectRaySphere(origin,direction,shape.center,shape.radius,distance)) continue;
+		} else {
+			const auto local = [&](Vector3 p) -> Vector3 {
+				return {Math::Dot(p,shape.axis[0]),Math::Dot(p,shape.axis[1]),Math::Dot(p,shape.axis[2])};
+			};
+			const auto p = local(Math::Subtract(origin,shape.center)), d = local(direction);
+			const auto half = shape.halfSize;
+			if (!IntersectRayAabb(p,d,Math::Multiply(half,-1),half,distance)) continue;
+			const auto hit = Math::Add(p,Math::Multiply(d,distance));
+			const float coords[] = {hit.x,hit.y,hit.z}, halves[] = {half.x,half.y,half.z};
+			size_t side = 0;
+			for (size_t axis = 1; axis < 3; ++axis)
+				if (std::abs(std::abs(coords[axis])-halves[axis]) < std::abs(std::abs(coords[side])-halves[side])) side = axis;
+			normal = Math::Multiply(shape.axis[side],coords[side]>=0 ? 1.f : -1.f);
+		}
+		if (!std::isfinite(distance) || distance > limit) continue;
+		const bool floor = shape.type == Collider::Type::OBB && normal.y >= .65f;
+		if (floor) ++nearest.floorCount;
+		if (nearest.id && std::abs(nearest.distance-distance) <= .00001f) { nearest.tied = true; continue; }
+		if (distance >= nearest.distance) continue;
+		nearest.id = e.id;
+		nearest.distance = distance;
+		nearest.point = Math::Add(origin,Math::Multiply(direction,distance));
+		nearest.normal = normal;
+		nearest.floor = floor;
+		nearest.tied = false;
+	}
+	return nearest;
+}
+bool AmbushSupported(const SceneDocument& doc, uint64_t floor, Vector3 foot) {
+	const auto hit = AmbushRay(doc,Math::Add(foot,{0,.05f,0}),{0,-1,0},.10f);
+	return floor && !hit.incomplete && !hit.tied && hit.floor && hit.id == floor;
+}
+// 数値やギズモから置いた点にも同じ床判定を使う。上下に別の階がある列は自動確定しない。
+uint64_t UniqueSpawnFloor(const SceneDocument& doc,Vector3 position) {
+	if (!SpatialFinite(position)) return 0;
+	float top=position.y;
+	for (const auto& entity : doc.GetEntities()) {
+		const auto* c=AmbushSolid(doc,entity);
+		ColliderSweepShape shape;
+		if (!c) continue;
+		if (!AmbushShape(doc,entity,*c,shape)) return 0;
+		const float extent=shape.type==Collider::Type::Sphere ? shape.radius :
+			std::abs(shape.axis[0].y)*shape.halfSize.x+std::abs(shape.axis[1].y)*shape.halfSize.y+std::abs(shape.axis[2].y)*shape.halfSize.z;
+		top=(std::max)(top,shape.center.y+extent);
+	}
+	const auto column=AmbushRay(doc,{position.x,top+1.f,position.z},{0,-1,0},FLT_MAX);
+	if (column.incomplete || column.tied || !column.floor || column.floorCount!=1) return 0;
+	return AmbushSupported(doc,column.id,position)?column.id:0;
+}
+
+bool AmbushExternalUse(const SceneCatalog* catalog, const std::string& scene, uint64_t id) {
+	if (!catalog || scene.empty()) return true;
+	for (const auto& item : catalog->GetScenes()) {
+		if (item.id == scene) continue;
+		const auto read = StringUtility::ToPath(item.filePath);
+		const auto save = EditableResourcePath::ResolveForSave(read);
+		const std::array paths{read,save};
+		for (size_t i = 0; i < paths.size(); ++i) {
+			if (i && (save.empty() || save == read)) continue;
+			try {
+				std::ifstream input(paths[i], std::ios::binary);
+				const auto root = nlohmann::json::parse(input);
+				for (const auto& entity : root.at("entities")) {
+					if (!entity.contains("components")) continue;
+					for (const auto& c : entity.at("components")) {
+						if (c.value("type", std::string{}) != "EntityReference" || !c.contains("target")) continue;
+						const auto& t = c.at("target");
+						if (t.value("sceneId",std::string{}) == scene && t.at("entityId").get<uint64_t>() == id) return true;
+					}
+				}
+				if (const auto ref = root.find("visualReference"); ref != root.end() && ref->value("sourceSceneId",std::string{}) == scene) {
+					if (ref->at("surfaceEntityId").get<uint64_t>() == id) return true;
+					for (const auto& rootId : ref->at("rootEntityIds")) if (rootId.get<uint64_t>() == id) return true;
+				}
+			} catch (const nlohmann::json::exception&) { return true; }
+		}
+	}
+	return false;
+}
+} // namespace
+
+uint64_t ImGuiManager::NextSpawnPointId() {
+	// Undoによって消えた候補や別の行を、古いWaveの参照先として再利用しない。
+	const auto& doc = editorSession_->GetEditDocument();
+	for (const auto& entity : doc.GetEntities()) for (const auto& c : entity.components) {
+		for (const auto& point : c.enemySpawnerSpawnPoints) issuedSpawnPointIds_.insert(point.pointId);
+		for (const auto& site : c.gameFlowAmbushSites) if (site.coordinates) issuedSpawnPointIds_.insert(site.coordinates->pointId);
+		for (const auto& phase : c.gameFlowPhases) for (const auto& wave : phase.waves) issuedSpawnPointIds_.insert(wave.spawnPointId);
+	}
+	uint64_t id = 1;
+	while (issuedSpawnPointIds_.contains(id)) ++id;
+	issuedSpawnPointIds_.insert(id);
+	return id;
+}
+
+void ImGuiManager::DrawSpawnOwnerMenu(bool ambush, bool create) {
+	const auto text = [this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	const char* label = ambush ? text("奇襲地点","Ambush sites") : text("通常スポナー","Normal spawners");
+	if (!ImGui::BeginMenu(label)) return;
+	auto& doc = editorSession_->GetEditDocument();
+	bool any = false;
+	for (const auto& entity : doc.GetEntities()) {
+		const auto* c = FindComponent(entity,ambush?"GameFlowDirector":"EnemySpawner");
+		if (!c || entity.folder || entity.runtimeOnly || (ambush && (!c->enabled || c->gameFlowProgressionMode!="KillMilestones"))) continue;
+		any = true;
+		ImGui::PushID(std::to_string(entity.id).c_str());
+		const auto owner = entity.name+" (#"+std::to_string(entity.id)+")";
+		if (ImGui::BeginMenu(owner.c_str())) {
+			if (!ambush) DrawNormalSpawnRows(entity,*c);
+			else {
+				if (!create) for (size_t i=0;i<c->gameFlowAmbushSites.size();++i) {
+					const auto& site=c->gameFlowAmbushSites[i];
+					const auto name=std::string(text("奇襲地点 ","Ambush site "))+std::to_string(i+1)+
+						(site.coordinates?text("（座標）"," (coordinates)"):text("（旧参照）"," (legacy references)"));
+					if (ImGui::MenuItem(name.c_str())) SelectAmbushSite(entity.id,c->localId,i,AmbushOperation::Edit);
+				}
+				if (ImGui::MenuItem(text("奇襲地点を追加","Add ambush site")))
+					SelectAmbushSite(entity.id,c->localId,c->gameFlowAmbushSites.size(),AmbushOperation::Add);
+			}
+			ImGui::EndMenu();
+		}
+		ImGui::PopID();
+	}
+	if (!any && ambush) ImGui::TextDisabled("%s",text("討伐方式のゲーム進行を用意してください。","Set up a Kill Milestones director first."));
+	if (!any && !ambush && ImGui::MenuItem(text("通常スポナーを新規作成","Create a normal spawner"))) {
+		const auto id=doc.CreateEntity("EnemySpawner").id;
+		doc.AddComponent(id,"EnemySpawner");
+		RevealAuthoringComponent(id,false,"EnemySpawner");
+		hierarchyRevealRequested_=true;
+	}
+	ImGui::EndMenu();
+}
+
+void ImGuiManager::DrawNormalSpawnRows(const SceneEntity& owner, const SceneComponent& component) {
+	const auto text = [this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	if (component.enemySpawnerSpawnPoints.empty())
+		ImGui::TextDisabled("%s",text("従来の単独スポナー（Entity原点）","Legacy single spawner (entity origin)"));
+	for (const auto& p : component.enemySpawnerSpawnPoints) {
+		const auto label=std::string(text("出現中心 #","Spawn center #"))+std::to_string(p.pointId);
+		if (ImGui::Selectable(label.c_str(),normalSpawn_.owner==owner.id && normalSpawn_.sourcePointId==p.pointId))
+			OpenNormalSpawn(owner.id,p.pointId);
+	}
+	const char* add=component.enemySpawnerSpawnPoints.empty()?text("座標行として使う…","Use coordinate rows…"):text("出現地点を追加…","Add spawn point…");
+	if (ImGui::SmallButton(add)) {
+		OpenNormalSpawn(owner.id,0);
+		if (ImGui::GetCurrentWindow()->Flags & ImGuiWindowFlags_Popup) ImGui::CloseCurrentPopup();
+	}
+}
+
+void ImGuiManager::OpenNormalSpawn(uint64_t ownerId,uint64_t pointId,bool duplicate) {
+	if (!editorSession_ || !editorSession_->IsEditing()) return;
+	const auto text = [this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	auto& doc=editorSession_->GetEditDocument();
+	const auto resolved=ResolveEnemySpawnPoint(doc,{ownerId,pointId});
+	if (!resolved || attackPreviewActive_ || IsSceneSpatialPreviewCurrent() || prefabHitBoxSetupMode_ ||
+		rotationModeDraft_.active || spatialDraft_.kind!=SpatialDraftKind::None) {
+		ambushWarning_=text("出現地点を開けません。スポナーを有効にし、ほかの姿勢・空間編集を終了して選び直してください。",
+			"Cannot open the point. Enable its spawner, finish the current pose or spatial edit and select it again.");
+		return;
+	}
+	const auto& owner=*doc.FindEntity(ownerId);
+	const auto* c=FindComponent(owner,"EnemySpawner");
+	NormalSpawnEdit next;
+	next.owner=ownerId; next.component=c->localId;
+	next.epoch=editorSession_->GetEditSceneEpoch(); next.generation=doc.GetContentGeneration(); next.revision=doc.GetRevision();
+	next.newRow=!pointId || duplicate;
+	next.sourcePointId=pointId;
+	next.point=resolved->settings;
+	if (pointId) issuedSpawnPointIds_.insert(pointId);
+	if (next.newRow) next.point.pointId=NextSpawnPointId();
+	if (!pointId) {
+		const auto world=resolved->distributedOrigin;
+		next.chooseOrigin=owner.parentId && Math::Length(Math::Subtract(world,next.point.position))>.00001f;
+	}
+	normalSpawn_=std::move(next);
+	spawnGizmoOperation_=0;
+	ambushEdit_={};
+	selectedEntityId_=hierarchySelectionAnchorId_=0;
+	selectedEntityIds_.clear(); selectedProjectFile_.clear();
+	showInspector_=revealInspectorRequested_=true;
+}
+
+void ImGuiManager::SyncNormalSpawn() {
+	if (!normalSpawn_.owner) return;
+	const auto& e=normalSpawn_;
+	if (!editorSession_ || !editorSession_->IsEditing() || editorSession_->GetEditSceneEpoch()!=e.epoch ||
+		selectedEntityId_ || !selectedProjectFile_.empty() || attackPreviewActive_ || IsSceneSpatialPreviewCurrent() ||
+		rotationModeDraft_.active || prefabHitBoxSetupMode_) {normalSpawn_={}; return;}
+	const auto& doc=editorSession_->GetEditDocument();
+	if (doc.GetContentGeneration()==e.generation && doc.GetRevision()==e.revision &&
+		!(ImGui::IsKeyPressed(ImGuiKey_Escape,false) && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup))) return;
+	const auto id=e.owner;
+	normalSpawn_={};
+	if (doc.FindEntity(id)) RevealAuthoringComponent(id,false,"EnemySpawner");
+}
+
+bool ImGuiManager::HasSpawnDraftEdits() const {
+	const auto& a=ambushEdit_;
+	if (a.director) return a.operation!=AmbushOperation::Edit || a.rowOffset!=0 || a.entrance || a.spawn || !SameSite(a.original,a.values);
+	const auto& e=normalSpawn_;
+	if (!e.owner || !editorSession_) return false;
+	if (e.newRow || e.rowOffset) return true;
+	const auto resolved=ResolveEnemySpawnPoint(editorSession_->GetEditDocument(),{e.owner,e.sourcePointId});
+	if (!resolved) return true;
+	const auto& p=e.point;
+	const auto& q=resolved->settings;
+	return p.position.x!=q.position.x || p.position.y!=q.position.y || p.position.z!=q.position.z || p.prefabPath!=q.prefabPath ||
+		p.initialCount!=q.initialCount || p.milestoneTotalCount!=q.milestoneTotalCount || p.maxAlive!=q.maxAlive ||
+		p.interval!=q.interval || p.radius!=q.radius || p.autoStart!=q.autoStart || p.spawnAppearance!=q.spawnAppearance ||
+		p.spawnStartScale!=q.spawnStartScale || p.spawnDuration!=q.spawnDuration || p.spawnCurve!=q.spawnCurve;
+}
+
+bool ImGuiManager::DiscardPendingSpawnDraft() {
+	if (!HasSpawnDraftEdits()) return false;
+	if (ambushEdit_.director) RestoreAmbushSelection();
+	else {
+		const auto e=normalSpawn_;
+		normalSpawn_={};
+		if (!e.newRow) OpenNormalSpawn(e.owner,e.sourcePointId);
+		else RevealAuthoringComponent(e.owner,false,"EnemySpawner");
+	}
+	ambushWaitRelease_=ImGui::IsMouseDown(ImGuiMouseButton_Left);
+	return true;
+}
+
+void ImGuiManager::ApplyNormalSpawn(bool remove) {
+	auto& doc=editorSession_->GetEditDocument();
+	const auto e=normalSpawn_;
+	const auto text = [this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	auto* owner=doc.FindEntity(e.owner);
+	auto* c=owner?FindComponent(*owner,"EnemySpawner"):nullptr;
+	if (!c || c->localId!=e.component || !AmbushEditableBranch(doc,*owner) || !c->enabled ||
+		editorSession_->GetEditSceneEpoch()!=e.epoch || doc.GetRevision()!=e.revision || doc.GetContentGeneration()!=e.generation) {
+		ambushWarning_=text("操作できません。現在のSceneで編集可能なスポナーを選び直してください。",
+			"Cannot change the point. Select an editable spawner again in the current scene."); return;
+	}
+	auto& rows=c->enemySpawnerSpawnPoints;
+	auto current=std::find_if(rows.begin(),rows.end(),[&](const auto& p){return p.pointId==e.point.pointId;});
+	if ((current==rows.end())!=e.newRow || (remove && e.newRow)) return;
+	if (!remove && !HasSpawnDraftEdits()) return;
+	if (remove) {
+		for (const auto& entity : doc.GetEntities()) for (const auto& flow : entity.components)
+			for (const auto& phase : flow.gameFlowPhases) for (const auto& wave : phase.waves)
+				if (wave.spawnerEntityId==e.owner && wave.spawnPointId==e.point.pointId) {
+					ambushWarning_=text("削除できません。ゲーム進行のウェーブで別の出現地点を選んでください。",
+						"Cannot remove a point used by a wave. Choose another point in Game Flow first."); return;
+				}
+	} else {
+		const auto& p=e.point;
+		if (e.chooseOrigin || !SpatialFinite(p.position) || p.prefabPath.empty() || p.initialCount<0 || p.milestoneTotalCount<0 ||
+			p.maxAlive<0 || p.initialCount>p.maxAlive || !std::isfinite(p.interval) || p.interval<0 ||
+			!std::isfinite(p.radius) || p.radius<0 || !std::isfinite(p.spawnStartScale) || !std::isfinite(p.spawnDuration) ||
+			p.spawnStartScale<0 || p.spawnStartScale>1 || (p.spawnAppearance=="ScaleUp" && p.spawnDuration<=0) ||
+			(p.spawnAppearance!="Instant" && p.spawnAppearance!="ScaleUp") || (p.spawnCurve!="Linear" && p.spawnCurve!="EaseOutCubic")) {
+			ambushWarning_=text("適用できません。基準位置、敵Prefab、有限の座標、人数・半径・間隔・出現演出の入力を確認してください。",
+				"Cannot apply. Check the origin, enemy prefab, finite coordinates, counts, radius, interval and appearance."); return;
+		}
+	}
+	editorSession_->EndEditFrame(true);
+	editorSession_->BeginEditFrame();
+	if (remove) rows.erase(current);
+	else if (e.newRow) rows.push_back(e.point);
+	else {
+		*current=e.point;
+		MoveSpawnRow(rows,static_cast<size_t>(current-rows.begin()),e.rowOffset);
+	}
+	doc.MarkDirty();
+	editorSession_->EndEditFrame(true);
+	editorSession_->RequestSceneReload();
+	if (remove) {normalSpawn_={}; RevealAuthoringComponent(e.owner,false,"EnemySpawner");}
+	else OpenNormalSpawn(e.owner,e.point.pointId);
+}
+
+void ImGuiManager::DrawNormalSpawnInspector() {
+	auto& e=normalSpawn_;
+	auto& doc=editorSession_->GetEditDocument();
+	const auto* owner=doc.FindEntity(e.owner);
+	if (!owner) return;
+	const auto text=[this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	auto& p=e.point;
+	ImGui::SeparatorText(text("通常の出現地点","Normal spawn point"));
+	ImGui::Text("%s / #%llu",owner->name.c_str(),static_cast<unsigned long long>(p.pointId));
+	ImGui::TextWrapped("%s",text("出現中心はワールド座標です。親を動かしても移動しません。Sceneで丸い印を選んで矢印をドラッグし、「適用」で保存候補に反映します。",
+		"The center is in world coordinates and stays in place when the parent moves. Select a circle in Scene, drag an arrow and choose Apply."));
+	if (ImGui::SmallButton(text("Sceneで選択点に注目 (F)","Frame selected point in Scene (F)"))) FocusSceneCameraOnSelection();
+	const bool writable=AmbushEditableBranch(doc,*owner);
+	ImGui::BeginDisabled(!writable);
+	if (e.chooseOrigin) {
+		const auto local=owner->transform.translate, world=TransformCoord(Vector3{},ResolveSceneWorldMatrix(doc,*owner));
+		ImGui::TextWrapped("%s",text("親の変換により従来の原点が2種類あります。使う座標を選んでください。",
+			"The parent gives the two legacy spawn modes different origins. Choose the origin to copy."));
+		if (ImGui::Button(text("自動・ウェーブ原点を使う","Use auto / wave origin"))) {p.position=local; e.chooseOrigin=false;}
+		ImGui::SameLine(); ImGui::Text("(%.3f, %.3f, %.3f)",local.x,local.y,local.z);
+		if (ImGui::Button(text("分散出現の原点を使う","Use distributed origin"))) {p.position=world; e.chooseOrigin=false;}
+		ImGui::SameLine(); ImGui::Text("(%.3f, %.3f, %.3f)",world.x,world.y,world.z);
+	}
+	ImGui::DragFloat3(text("出現中心 XYZ","Spawn center XYZ"),&p.position.x,.05f);
+	ImGui::DragFloat(text("中心からの出現半径","Spawn radius"),&p.radius,.05f,0.f,FLT_MAX);
+	if (ImGui::Button(text("床をクリックして中心を置く","Place center on a floor"))) e.pickFloor=true;
+	if (e.pickFloor) {
+		ImGui::TextWrapped("%s",text("使う階の床を選び、Sceneで見えている床の上面をクリックします。配置後もYを調整できます。",
+			"Choose a floor level and click its visible top in Scene. You can still adjust Y."));
+		const auto* chosen=doc.FindEntity(e.floor);
+		if (ImGui::BeginCombo(text("配置する階の床","Placement floor"),chosen?chosen->name.c_str():text("一意なら自動","Automatic if unique"))) {
+			if (ImGui::Selectable(text("一意なら自動","Automatic if unique"),!e.floor)) e.floor=0;
+			for (const auto& entity : doc.GetEntities()) {
+				const auto* c=AmbushSolid(doc,entity);
+				if (c && c->colliderShape=="Box" && ImGui::Selectable((entity.name+" (#"+std::to_string(entity.id)+")").c_str(),e.floor==entity.id)) e.floor=entity.id;
+			}
+			ImGui::EndCombo();
+		}
+	}
+	if (ImGui::BeginCombo(text("敵Prefab","Enemy prefab"),p.prefabPath.empty()?text("未指定","Not set"):p.prefabPath.c_str())) {
+		if (ImGui::IsWindowAppearing()) RefreshEnemyPrefabChoices();
+		for (const auto& path : ambushPrefabChoices_) if (ImGui::Selectable(path.c_str(),p.prefabPath==path)) p.prefabPath=path;
+		ImGui::EndCombo();
+	}
+	ImGui::InputInt(text("初期数","Initial count"),&p.initialCount);
+	ImGui::InputInt(text("総討伐枠","Total kill slots"),&p.milestoneTotalCount);
+	ImGui::InputInt(text("同時に出せる数","Max alive"),&p.maxAlive);
+	ImGui::DragFloat(text("出現間隔（秒）","Spawn interval (s)"),&p.interval,.05f,0,FLT_MAX);
+	ImGui::Checkbox(text("自動開始","Auto start"),&p.autoStart);
+	bool scaleUp=p.spawnAppearance=="ScaleUp";
+	if (ImGui::Checkbox(text("小さい状態から拡大","Scale up on spawn"),&scaleUp)) p.spawnAppearance=scaleUp?"ScaleUp":"Instant";
+	if (scaleUp) {
+		ImGui::DragFloat(text("開始時の大きさ（比率）","Initial scale (ratio)"),&p.spawnStartScale,.01f,0,1);
+		ImGui::DragFloat(text("拡大する時間（秒）","Scale duration (s)"),&p.spawnDuration,.01f,0,FLT_MAX);
+		bool ease=p.spawnCurve=="EaseOutCubic";
+		if (ImGui::Checkbox(text("拡大の終わりでゆっくり","Ease out at full size"),&ease)) p.spawnCurve=ease?"EaseOutCubic":"Linear";
+	}
+	if (ImGui::TreeNode(text("ほかのスポナーと設定・参照を比べる","Compare spawners and references"))) {
+		ImGui::TextWrapped("%s",text("取り込みは今の新規候補に設定をコピーします。元スポナーの削除、ウェーブの割当、討伐枠の調整は別の操作です。",
+			"Copying fills this new draft. Removing the source, reassigning waves and balancing total kill slots are separate edits."));
+		for (const auto& source : doc.GetEntities()) {
+			const auto* component=FindEnabledComponent(source,"EnemySpawner");
+			if (!component) continue;
+			const auto label=source.name+" (#"+std::to_string(source.id)+")";
+			if (!ImGui::TreeNode(label.c_str())) continue;
+			const auto compare=[&](uint64_t id) {
+				const auto resolved=ResolveEnemySpawnPoint(doc,{source.id,id});
+				if (!resolved) return;
+				const auto& q=resolved->settings;
+				ImGui::PushID(std::to_string(id).c_str());
+				ImGui::Text("%s #%llu  %s",id?text("地点","Point"):text("旧原点","Legacy origin"),static_cast<unsigned long long>(id),q.prefabPath.c_str());
+				ImGui::Text("XYZ (%.3f, %.3f, %.3f)",q.position.x,q.position.y,q.position.z);
+				ImGui::Text(text("初期 %d / 総枠 %d / 同時 %d / 間隔 %.2f秒 / 半径 %.2f","Initial %d / total %d / max alive %d / interval %.2fs / radius %.2f"),
+					q.initialCount,q.milestoneTotalCount,q.maxAlive,q.interval,q.radius);
+				const auto w=resolved->distributedOrigin;
+				const bool different=Math::Length(Math::Subtract(w,q.position))>.00001f;
+				if (different) ImGui::Text(text("分散出現の原点 (%.3f, %.3f, %.3f)","Distributed origin (%.3f, %.3f, %.3f)"),w.x,w.y,w.z);
+				if (e.newRow) {
+					const auto copy=[&](Vector3 position) {const auto keep=p.pointId; p=q; p.pointId=keep; p.position=position; e.chooseOrigin=false;};
+					if (ImGui::SmallButton(different?text("自動・ウェーブ原点でコピー","Copy auto / wave origin"):text("新規候補にコピー","Copy to new draft"))) copy(q.position);
+					if (different && ImGui::SmallButton(text("分散原点でコピー","Copy distributed origin"))) copy(w);
+				}
+				ImGui::PopID();
+			};
+			compare(0);
+			for (const auto& row : component->enemySpawnerSpawnPoints) compare(row.pointId);
+			for (const auto& entity : doc.GetEntities()) for (const auto& flow : entity.components) {
+				if (flow.type!="GameFlowDirector") continue;
+				const auto& opening=flow.gameFlowOpeningSpawnerEntityIds;
+				if (std::find(opening.begin(),opening.end(),source.id)!=opening.end())
+					ImGui::Text(text("討伐方式で使用: %s","Used in kill milestones: %s"),entity.name.c_str());
+				for (const auto& phase : flow.gameFlowPhases) for (const auto& wave : phase.waves) if (wave.spawnerEntityId==source.id)
+					ImGui::Text(text("ウェーブ: %s / %s / 地点 #%llu / %d体","Wave: %s / %s / point #%llu / count %d"),
+						entity.name.c_str(),phase.id.c_str(),static_cast<unsigned long long>(wave.spawnPointId),wave.count);
+			}
+			ImGui::TreePop();
+		}
+		ImGui::TreePop();
+	}
+	if (!e.newRow) {
+		const auto& rows=FindComponent(*owner,"EnemySpawner")->enemySpawnerSpawnPoints;
+		const auto row=std::find_if(rows.begin(),rows.end(),[&](const auto& item){return item.pointId==e.sourcePointId;});
+		SpawnRowOrder(editorLanguage_,static_cast<size_t>(row-rows.begin()),rows.size(),e.rowOffset);
+	}
+	if (ImGui::Button(text("適用","Apply"))) ApplyNormalSpawn(false);
+	if (!e.newRow && e.owner) {
+		ImGui::SameLine();
+		if (ImGui::Button(text("地点を複製","Duplicate point"))) OpenNormalSpawn(e.owner,e.point.pointId,true);
+		const char* title=text("出現地点の削除###NormalSpawnRemove","Remove spawn point###NormalSpawnRemove");
+		if (ImGui::Button(text("地点を削除…","Remove point…"))) ImGui::OpenPopup(title);
+		if (ImGui::BeginPopupModal(title,nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+			ImGui::TextWrapped("%s",text("この行を削除します。最後の行を削除すると従来の単独スポナー設定が有効になります。",
+				"Remove this row? Removing the last row reactivates the legacy single spawner settings."));
+			if (ImGui::Button(text("削除","Remove"))) {ApplyNormalSpawn(true); ImGui::CloseCurrentPopup();}
+			ImGui::SameLine();
+			if (ImGui::Button(text("戻る","Back"))) ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+		}
+	}
+	ImGui::EndDisabled();
+	if (ImGui::Button(text("候補を閉じてスポナーへ戻る","Close draft and return to spawner"))) {
+		normalSpawn_={}; RevealAuthoringComponent(owner->id,false,"EnemySpawner"); hierarchyRevealRequested_=true;
+	}
+}
+
+void ImGuiManager::SelectAmbushSite(uint64_t owner, uint64_t localId, size_t index, AmbushOperation operation) {
+	if (!editorSession_ || !editorSession_->IsEditing()) return;
+	auto& doc = editorSession_->GetEditDocument();
+	const auto* c = AmbushDirector(doc,owner,localId);
+	if (!c || (operation != AmbushOperation::Add && index >= c->gameFlowAmbushSites.size())) return;
+	if (attackPreviewActive_ || spatialDraft_.kind != SpatialDraftKind::None || IsSceneSpatialPreviewCurrent() ||
+		rotationModeDraft_.active || prefabHitBoxSetupMode_) {
+		ambushWarning_ = SelectEditorText(editorLanguage_,"地点を開けません。攻撃・姿勢・空間キーの編集を終了してください。",
+			"Cannot open this site. Finish attack, pose or spatial key editing first.");
+		return;
+	}
+	AmbushEdit next{};
+	next.director = owner;
+	next.component = localId;
+	next.index = index;
+	next.epoch = editorSession_->GetEditSceneEpoch();
+	next.generation = doc.GetContentGeneration();
+	next.revision = doc.GetRevision();
+	next.operation = operation;
+	if (operation != AmbushOperation::Add) next.original=next.values=c->gameFlowAmbushSites[index];
+	if (next.original.coordinates) issuedSpawnPointIds_.insert(next.original.coordinates->pointId);
+	if (operation==AmbushOperation::Add) {
+		next.values.coordinates.emplace().pointId=NextSpawnPointId();
+	} else if (operation==AmbushOperation::Duplicate) {
+		SceneAmbushSiteCoordinates coordinates;
+		if (!ReadAmbushCoordinates(doc,next.original,coordinates)) {
+			ambushWarning_=SelectEditorText(editorLanguage_,"複製できません。元の入口と足元の参照や向きを修正してください。",
+				"Cannot duplicate. Repair the source entrance and feet references or facing."); return;
+		}
+		coordinates.pointId=NextSpawnPointId();
+		next.values.coordinates=coordinates;
+		next.values.entranceEntityId=next.values.spawnMarkerEntityId=0;
+	}
+	spawnEntranceSelected_=true;
+	spawnGizmoOperation_=0;
+	normalSpawn_={};
+	ambushEdit_ = std::move(next);
+	selectedEntityId_ = hierarchySelectionAnchorId_ = 0;
+	selectedEntityIds_.clear();
+	selectedProjectFile_.clear();
+	showInspector_ = revealInspectorRequested_ = true;
+}
+
+void ImGuiManager::RestoreAmbushSelection() {
+	if (!ambushEdit_.director) return;
+	const auto previous = ambushEdit_;
+	ambushEdit_ = {};
+	if (!editorSession_ || !editorSession_->IsEditing() || editorSession_->GetEditSceneEpoch() != previous.epoch) return;
+	auto& doc = editorSession_->GetEditDocument();
+	const auto* c = AmbushDirector(doc,previous.director,previous.component);
+	if (c && previous.operation == AmbushOperation::Edit && (previous.original.coordinates ||
+		(previous.original.entranceEntityId && doc.FindEntity(previous.original.entranceEntityId)))) {
+		const auto& sites = c->gameFlowAmbushSites;
+		const auto matches = [&](const auto& s){
+			if (previous.original.coordinates) return s.coordinates && s.coordinates->pointId==previous.original.coordinates->pointId;
+			return !s.coordinates && s.entranceEntityId==previous.original.entranceEntityId;
+		};
+		if (std::count_if(sites.begin(),sites.end(),matches) == 1) {
+			SelectAmbushSite(previous.director,previous.component,
+				static_cast<size_t>(std::find_if(sites.begin(),sites.end(),matches)-sites.begin()),AmbushOperation::Edit);
+			return;
+		}
+	}
+	if (doc.FindEntity(previous.director)) RevealAuthoringComponent(previous.director,false,"GameFlowDirector");
+}
+
+void ImGuiManager::SyncAmbushSelection() {
+	if (!editorSession_ || !editorSession_->IsEditing()) ambushInspectorLink_.reset();
+	if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) ambushWaitRelease_ = false;
+	if (!ambushEdit_.director) return;
+	if (!editorSession_ || !editorSession_->IsEditing() || editorSession_->GetEditSceneEpoch() != ambushEdit_.epoch ||
+		selectedEntityId_ || !selectedProjectFile_.empty()) { ambushEdit_ = {}; return; }
+	if (attackPreviewActive_ || IsSceneSpatialPreviewCurrent() || prefabHitBoxSetupMode_ || rotationModeDraft_.active) {
+		ambushEdit_ = {};
+		return;
+	}
+	const auto& doc = editorSession_->GetEditDocument();
+	if (doc.GetContentGeneration() != ambushEdit_.generation || doc.GetRevision() != ambushEdit_.revision) {
+		RestoreAmbushSelection();
+		return;
+	}
+	if (ImGui::IsKeyPressed(ImGuiKey_Escape,false) && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+		RestoreAmbushSelection();
+		ambushWaitRelease_ = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+	}
+}
+
+void ImGuiManager::PickAmbushPoint(float x, float y, float width, float height) {
+	auto& edit = ambushEdit_;
+	if (!edit.director || edit.pick == AmbushPick::None || !editorSession_->IsEditing() ||
+		ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive() || ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+		ImGui::IsMouseDown(ImGuiMouseButton_Middle) || ImGui::GetIO().KeyAlt || ImGui::GetDragDropPayload() ||
+		ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup)) return;
+	const auto& doc = editorSession_->GetEditDocument();
+	Vector3 nearPoint, farPoint;
+	if (!SceneMouseRay(x,y,width,height,nearPoint,farPoint)) return;
+	const auto ray = Math::Subtract(farPoint,nearPoint);
+	const auto hit = AmbushRay(doc,nearPoint,Math::Normalize(ray),Math::Length(ray));
+	const auto text = [this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	if (hit.incomplete || hit.tied || !hit.floor || !AmbushSupported(doc,hit.id,hit.point)) {
+		ambushWarning_ = text("配置できません。使用可能な静的Boxの上面を見せ、重なりを避けてクリックしてください。詳細で支持床も指定できます。",
+			"Cannot place here. Expose the top of a static box and click away from overlapping surfaces. You can assign the floor in Details.");
+		return;
+	}
+	if (edit.pick != AmbushPick::Floor) {
+		if (!edit.values.supportFloorEntityId && hit.floorCount > 1) {
+			ambushWarning_ = text("上下に複数の床があります。「奇襲が発動する床を選ぶ」または詳細から階を指定してから点を置いてください。",
+				"Several floors overlap. Pick the trigger floor in Scene or Details before placing this point.");
+			return;
+		}
+		if (edit.values.supportFloorEntityId && edit.values.supportFloorEntityId != hit.id) {
+			ambushWarning_ = text("手前に別の判定があります。指定した床が見える位置にカメラを移してください。",
+				"A different collider is in front. Move the camera until the selected floor is visible.");
+			return;
+		}
+		const bool gate=edit.pick==AmbushPick::Entrance;
+		spawnEntranceSelected_=gate;
+		if (edit.values.coordinates) (gate?edit.values.coordinates->entrancePosition:edit.values.coordinates->spawnPosition)=hit.point;
+		else (gate?edit.entrance:edit.spawn)=hit.point;
+	}
+	edit.values.supportFloorEntityId = hit.id;
+	edit.pick = AmbushPick::None;
+}
+
+bool ImGuiManager::DrawAmbushFields(SceneDocument& doc, SceneAmbushSite& site, bool draft) {
+	const auto text = [this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	bool changed = false;
+	const auto labelFor = [&](const SceneEntity& entity) {
+		// 参照を修復する画面なので、不完全な親や循環があっても候補を列挙できるようにする。
+		std::vector<const SceneEntity*> chain;
+		for (const auto* e=&entity; e && chain.size()<=doc.GetEntities().size(); e=doc.FindEntity(e->parentId)) {
+			if (std::find(chain.begin(),chain.end(),e)!=chain.end()) break;
+			chain.push_back(e);
+			if (!e->parentId) break;
+		}
+		std::string label;
+		for (auto it=chain.rbegin();it!=chain.rend();++it) {
+			if (!label.empty()) label+=" / ";
+			label+=(*it)->name;
+		}
+		return label+" (#"+std::to_string(entity.id)+")";
+	};
+	const auto reference = [&](const char* label,uint64_t& id,bool floor) {
+		const auto* current = doc.FindEntity(id);
+		const auto preview = current ? labelFor(*current) :
+			std::string(id ? text("無効な参照","Invalid reference") : text("未指定","Not set"));
+		ImGui::PushID(label);
+		if (ImGui::BeginCombo(label,preview.c_str())) {
+			if (ImGui::IsWindowAppearing()) gameFlowReferenceSearch_.clear();
+			InputTextString(text("検索","Search"),gameFlowReferenceSearch_);
+			if (ImGui::Selectable(text("未指定にする","Clear reference"),!id)) {id=0; changed=true;}
+			for (const auto& e : doc.GetEntities()) {
+				if (floor) {
+					const auto* solid=AmbushSolid(doc,e);
+					if (!solid || solid->colliderShape!="Box") continue;
+				}
+				const auto name = labelFor(e);
+				if (!gameFlowReferenceSearch_.empty() && !ImStristr(name.c_str(),nullptr,gameFlowReferenceSearch_.c_str(),nullptr)) continue;
+				ImGui::PushID(std::to_string(e.id).c_str());
+				if (ImGui::Selectable(name.c_str(),id==e.id)) {id=e.id; changed=true;}
+				ImGui::PopID();
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::BeginDisabled(!current);
+		if (ImGui::SmallButton(text("Inspectorを開く","Open Inspector"))) {
+			if (draft && ambushEdit_.operation==AmbushOperation::Edit) {
+				const auto& a=ambushEdit_;
+				ambushInspectorLink_=AmbushInspectorLink{a.epoch,a.generation,a.director,a.component,id,
+					a.original.coordinates?a.original.coordinates->pointId:0,a.original.entranceEntityId};
+			}
+			selectedEntityId_=id;
+			selectedEntityIds_={id};
+			hierarchySelectionAnchorId_=id;
+			hierarchyRevealRequested_=true;
+		}
+		ImGui::EndDisabled();
+		ImGui::PopID();
+	};
+	if (!site.coordinates) reference(text("入口のEntity（旧参照）","Entrance entity (legacy)"),site.entranceEntityId,false);
+	reference(text("奇襲が発動する床","Floor that triggers the ambush"),site.supportFloorEntityId,true);
+	if (!site.coordinates) reference(text("敵の足元のEntity（旧参照）","Enemy feet entity (legacy)"),site.spawnMarkerEntityId,false);
+	float depth=site.entryDepth;
+	if (ImGui::InputFloat(text("入口から内側の距離","Entry depth"),&depth,0,0,"%.3f",ImGuiInputTextFlags_EnterReturnsTrue)) {
+		if (std::isfinite(depth) && depth>0) {site.entryDepth=depth; changed=true;}
+		else ambushWarning_=text("距離を変更できません。0より大きい有限値を入力してください。",
+			"Cannot change entry depth. Enter a finite value greater than zero.");
+	}
+	if (ImGui::BeginCombo(text("敵Prefab","Enemy prefab"),site.enemyPrefabPath.empty()?text("未指定","Not set"):site.enemyPrefabPath.c_str())) {
+		if (ImGui::IsWindowAppearing()) RefreshEnemyPrefabChoices();
+		for (const auto& path : ambushPrefabChoices_) {
+			if (!ImGui::Selectable(path.c_str(),path==site.enemyPrefabPath)) continue;
+			bool guaranteed=false;
+			if (SceneValidator::IsAmbushEnemyPrefab(path,guaranteed)) {site.enemyPrefabPath=path; changed=true;}
+			else ambushWarning_=text("このPrefabは使用できません。ルートに有効な敵行動を持つ敵Prefabを選んでください。",
+				"Cannot use this prefab. Select an enemy prefab with valid enabled root Enemy Behavior.");
+		}
+		ImGui::EndCombo();
+	}
+	if (draft && selectedEntityId_) ImGui::TextDisabled("%s",text("個別Inspectorへ移ります。","Opening the entity inspector."));
+	return changed;
+}
+
+bool ImGuiManager::ConvertAmbushToCoordinates() {
+	auto& e=ambushEdit_;
+	auto& doc=editorSession_->GetEditDocument();
+	SceneAmbushSiteCoordinates p;
+	if (!ReadAmbushCoordinates(doc,e.values,p)) {
+		ambushWarning_=SelectEditorText(editorLanguage_,"座標に変換できません。入口と足元の参照、水平の向き、正の幅・高さを確認してください。",
+			"Cannot convert. Check both marker references, horizontal facing and positive entrance size."); return false;
+	}
+	p.pointId=NextSpawnPointId();
+	if (e.entrance) p.entrancePosition=*e.entrance;
+	if (e.spawn) p.spawnPosition=*e.spawn;
+	e.values.coordinates=p;
+	e.values.entranceEntityId=e.values.spawnMarkerEntityId=0;
+	e.entrance.reset(); e.spawn.reset();
+	return true;
+}
+
+void ImGuiManager::DrawAmbushInspector() {
+	auto& edit=ambushEdit_;
+	auto& doc=editorSession_->GetEditDocument();
+	const auto text=[this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	ImGui::SeparatorText(text("奇襲地点","Ambush site"));
+	const auto* owner=doc.FindEntity(edit.director);
+	if (!owner) return;
+	ImGui::Text("%s / %s %zu",owner->name.c_str(),text("地点","Site"),edit.index+1);
+	if (ImGui::SmallButton(text("Sceneで選択点に注目 (F)","Frame selected point in Scene (F)"))) FocusSceneCameraOnSelection();
+	const bool writable=AmbushEditableBranch(doc,*owner);
+	ImGui::BeginDisabled(!writable);
+	const auto pick=[&](const char* label, AmbushPick mode) {
+		if (ImGui::Button(label)) {
+			if (attackPreviewActive_ || IsSceneSpatialPreviewCurrent() || rotationModeDraft_.active || prefabHitBoxSetupMode_ ||
+				spatialDraft_.kind != SpatialDraftKind::None || gameInputOwned_) {
+				ambushWarning_=text("Sceneを操作できません。他のプレビューや姿勢編集を終了してください。",
+					"Scene placement is unavailable. Close the active preview or pose editor.");
+			} else edit.pick=mode;
+		}
+	};
+	pick(text("奇襲が発動する床を選ぶ","Pick the floor that triggers the ambush"),AmbushPick::Floor);
+	pick(text("入口を置く／移動","Place or move entrance"),AmbushPick::Entrance);
+	pick(text("敵の足元を置く／移動","Place or move enemy feet"),AmbushPick::Spawn);
+	if (edit.pick!=AmbushPick::None) {
+		const char* role=edit.pick==AmbushPick::Floor?text("支持床","Floor"):edit.pick==AmbushPick::Entrance?text("入口","Entrance"):text("足元","Enemy feet");
+		ImGui::TextWrapped(text("%sを配置する床の上面をSceneでクリックしてください。Escで取消。","Click a floor top in Scene for %s. Esc cancels."),role);
+	}
+	if (edit.operation==AmbushOperation::Duplicate)
+		ImGui::TextWrapped("%s",text("複製先の入口を別の位置に置いてください。","Place the copied entrance at a different position."));
+	if (ImGui::CollapsingHeader(text("詳細###AmbushSiteFields","Details###AmbushSiteFields"),ImGuiTreeNodeFlags_DefaultOpen)) {
+		const auto oldEntrance=edit.values.entranceEntityId, oldSpawn=edit.values.spawnMarkerEntityId;
+		DrawAmbushFields(doc,edit.values,true);
+		if (oldEntrance!=edit.values.entranceEntityId) edit.entrance.reset();
+		if (oldSpawn!=edit.values.spawnMarkerEntityId) edit.spawn.reset();
+		if (!edit.values.coordinates && ImGui::Button(text("旧参照を座標へ変換…","Convert legacy markers to coordinates…")))
+			ConvertAmbushToCoordinates();
+		if (edit.values.coordinates && (edit.values.entranceEntityId || edit.values.spawnMarkerEntityId)) {
+			ImGui::TextWrapped("%s",text("座標と旧参照が混在しています。この地点で使う方式を選んでから適用してください。",
+				"This site contains both coordinates and legacy references. Choose which to use before applying."));
+			if (ImGui::Button(text("座標を使い旧参照を外す","Use coordinates and detach old references")))
+				edit.values.entranceEntityId=edit.values.spawnMarkerEntityId=0;
+			if (ImGui::Button(text("旧参照を使う","Use legacy references"))) edit.values.coordinates.reset();
+		}
+		if (edit.values.coordinates) {
+			auto& p=*edit.values.coordinates;
+			const auto* director=AmbushDirector(doc,edit.director,edit.component);
+			if (director && (!p.pointId || std::count_if(director->gameFlowAmbushSites.begin(),director->gameFlowAmbushSites.end(),
+				[&](const auto& s){return s.coordinates && s.coordinates->pointId==p.pointId;})>1)) {
+				if (ImGui::Button(text("この地点に未使用IDを付ける","Assign an unused ID to this site"))) p.pointId=NextSpawnPointId();
+			}
+			ImGui::TextWrapped("%s",text("入口と足元はワールド座標です。親を動かしても移動しません。丸い印か下のボタンで動かす点を選びます。",
+				"The entrance and feet stay at their world coordinates when the parent moves. Select a circle or choose the point below."));
+			if (ImGui::RadioButton(text("入口を選択","Select entrance"),spawnEntranceSelected_)) spawnEntranceSelected_=true;
+			ImGui::SameLine();
+			if (ImGui::RadioButton(text("足元を選択","Select feet"),!spawnEntranceSelected_)) spawnEntranceSelected_=false;
+			if (ImGui::DragFloat3(text("入口の中心 XYZ","Entrance center XYZ"),&p.entrancePosition.x,.05f)) spawnEntranceSelected_=true;
+			ImGui::DragFloat(text("入口から中へ進む向き（度）","Inward facing (degrees)"),&p.entranceYawDegrees,1.f);
+			ImGui::DragFloat(text("入口の全幅","Entrance width"),&p.entranceWidth,.05f,.001f,FLT_MAX);
+			ImGui::DragFloat(text("入口の全高","Entrance height"),&p.entranceHeight,.05f,.001f,FLT_MAX);
+			if (ImGui::DragFloat3(text("敵の足元 XYZ","Enemy feet XYZ"),&p.spawnPosition.x,.05f)) spawnEntranceSelected_=false;
+			ImGui::DragFloat(text("敵が出現時に向く方向（度）","Enemy facing at spawn (degrees)"),&p.spawnYawDegrees,1.f);
+		} else {
+			ImGui::TextWrapped("%s",text("旧形式はEntityのTransformを使います。座標へ変換して適用すると、この地点だけを直接編集できます。元のEntityは残ります。",
+				"Legacy sites use entity transforms. Convert and apply to edit just this site's coordinates. The original entities remain."));
+		}
+	}
+	if (edit.operation==AmbushOperation::Edit) {
+		const auto* c=AmbushDirector(doc,edit.director,edit.component);
+		if (c) SpawnRowOrder(editorLanguage_,edit.index,c->gameFlowAmbushSites.size(),edit.rowOffset);
+	}
+	if (ImGui::Button(text("適用","Apply"))) ApplyAmbushSite(false);
+	ImGui::SameLine();
+	if (ImGui::Button(text("取消","Cancel"))) RestoreAmbushSelection();
+	if (edit.director && edit.operation==AmbushOperation::Edit) {
+		if (ImGui::Button(text("地点を複製","Duplicate site"))) SelectAmbushSite(edit.director,edit.component,edit.index,AmbushOperation::Duplicate);
+		ImGui::SameLine();
+		const char* title=text("地点を削除###AmbushDelete","Remove site###AmbushDelete");
+		if (ImGui::Button(text("地点を削除…","Remove site…"))) ImGui::OpenPopup(title);
+		if (ImGui::BeginPopupModal(title,nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+			ImGui::TextWrapped("%s",text("地点行を削除します。入口・支持床・敵の足元のEntityは残ります。",
+				"Remove this site row? The entrance, support floor and spawn entities will remain."));
+			if (ImGui::Button(text("削除","Remove"))) { ApplyAmbushSite(true); ImGui::CloseCurrentPopup(); }
+			ImGui::SameLine();
+			if (ImGui::Button(text("戻る","Back"))) ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+		}
+	}
+	ImGui::EndDisabled();
+	if (edit.director && ImGui::Button(text("候補を閉じてゲーム進行へ戻る","Close draft and return to Game Flow"))) {
+		const auto director=edit.director;
+		ambushEdit_={}; RevealAuthoringComponent(director,false,"GameFlowDirector"); hierarchyRevealRequested_=true;
+	}
+}
+
+void ImGuiManager::ApplyAmbushSite(bool remove) {
+	if (!editorSession_ || !editorSession_->IsEditing()) return;
+	const auto edit=ambushEdit_;
+	auto& doc=editorSession_->GetEditDocument();
+	const auto text=[this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	const auto* owner=doc.FindEntity(edit.director);
+	const auto* c=AmbushDirector(doc,edit.director,edit.component);
+	const bool add=edit.operation==AmbushOperation::Add, copy=edit.operation==AmbushOperation::Duplicate;
+	if (!c || !owner || !AmbushEditableBranch(doc,*owner) || editorSession_->GetEditSceneEpoch()!=edit.epoch ||
+		doc.GetContentGeneration()!=edit.generation || doc.GetRevision()!=edit.revision ||
+		(!add && (edit.index>=c->gameFlowAmbushSites.size() || !SameSite(c->gameFlowAmbushSites[edit.index],edit.original)))) {
+		ambushWarning_=text("適用できません。地点または文書が変更・ロックされました。Hierarchyで地点を選び直してください。",
+			"Cannot apply. The site or document changed or is locked. Select the site again in Hierarchy.");
+		return;
+	}
+	// 全参照と床を検証した候補を一度だけ履歴へ渡す。失敗した旧参照の編集は正本に残さない。
+	SceneDocument candidate=doc;
+	const auto rows=[&]() -> std::vector<SceneAmbushSite>& {
+		auto* e=candidate.FindEntity(edit.director);
+		auto component=std::find_if(e->components.begin(),e->components.end(),[&](const auto& v){return v.type=="GameFlowDirector" && v.localId==edit.component;});
+		return component->gameFlowAmbushSites;
+	};
+	size_t index=edit.index;
+	if (remove) {
+		if (edit.operation!=AmbushOperation::Edit) return;
+		rows().erase(rows().begin()+index);
+	} else {
+		auto result=edit.values;
+		bool guaranteed=false;
+		if (result.coordinates && !result.supportFloorEntityId) {
+			const auto gate=UniqueSpawnFloor(doc,result.coordinates->entrancePosition);
+			if (gate && gate==UniqueSpawnFloor(doc,result.coordinates->spawnPosition)) result.supportFloorEntityId=gate;
+		}
+		const auto* floor=doc.FindEntity(result.supportFloorEntityId);
+		const auto* solid=floor?AmbushSolid(doc,*floor):nullptr;
+		if (!solid || solid->colliderShape!="Box" || !std::isfinite(result.entryDepth) || result.entryDepth<=0 ||
+			!SceneValidator::IsAmbushEnemyPrefab(result.enemyPrefabPath,guaranteed)) {
+			ambushWarning_=text("適用できません。奇襲が発動する床、有効な敵Prefab、正の内側距離を指定してください。階が重なる場合は「奇襲が発動する床」を選んでください。",
+				"Cannot apply. Choose the trigger floor, a valid enemy prefab and positive entry depth. Select the floor explicitly when levels overlap."); return;
+		}
+		if (result.coordinates) {
+			const auto& p=*result.coordinates;
+			if (!p.pointId || result.entranceEntityId || result.spawnMarkerEntityId || !SpatialFinite(p.entrancePosition) ||
+				!SpatialFinite(p.spawnPosition) || !std::isfinite(p.entranceYawDegrees) || !std::isfinite(p.spawnYawDegrees) ||
+				!std::isfinite(p.entranceWidth) || !std::isfinite(p.entranceHeight) || p.entranceWidth<=0 || p.entranceHeight<=0 ||
+				!AmbushSupported(doc,result.supportFloorEntityId,p.entrancePosition) || !AmbushSupported(doc,result.supportFloorEntityId,p.spawnPosition)) {
+				ambushWarning_=text("座標を適用できません。指定した床の上に入口と足元を置き、向きと正の幅・高さを確認してください。",
+					"Cannot apply coordinates. Place entrance and feet on the selected floor and check facing and positive width and height."); return;
+			}
+			if (copy) {
+				SceneAmbushSiteCoordinates source;
+				if (!ReadAmbushCoordinates(doc,edit.original,source) || Math::Length(Math::Subtract(source.entrancePosition,p.entrancePosition))<.00001f) {
+					ambushWarning_=text("複製先の入口を元と異なる位置に置いてください。","Move the copied entrance away from the original."); return;
+				}
+			}
+			for (size_t n=0;n<rows().size();++n) if ((add || copy || n!=index) && rows()[n].coordinates && rows()[n].coordinates->pointId==p.pointId) {
+				ambushWarning_=text("地点IDが重複しています。地点を選び直して追加してください。","Duplicate point ID. Select the site again and add a new point."); return;
+			}
+		} else {
+			if (add || copy) {
+				ambushWarning_=text("新しい地点には入口と足元の座標を設定してください。","Set entrance and feet coordinates for the new site."); return;
+			}
+			// 旧形式は参照先を保持する。共有元を移動できない場合はこの行だけを座標へ変換できる。
+			const auto setLegacyPoint=[&](bool gate) {
+				const auto id=gate?result.entranceEntityId:result.spawnMarkerEntityId;
+				const auto& point=gate?edit.entrance:edit.spawn;
+				QuaternionTransform pose;
+				if (!id || !AmbushPose(doc,id,pose) || (!gate && !AmbushSupported(doc,result.supportFloorEntityId,point.value_or(pose.translate)))) return false;
+				if (!point) return true;
+				const auto* entity=doc.FindEntity(id);
+				if (!AmbushSupported(doc,result.supportFloorEntityId,*point) || !AmbushEditableBranch(doc,*entity) ||
+					!entity->components.empty() || std::any_of(doc.GetEntities().begin(),doc.GetEntities().end(),[&](const auto& x){return x.parentId==id;})) return false;
+				auto& self=rows()[index];
+				(gate?self.entranceEntityId:self.spawnMarkerEntityId)=0;
+				std::unordered_set<uint64_t> ids;
+				std::unordered_set<std::string> names;
+				candidate.CollectColliderAuthoringReferences(ids,names); self=edit.original;
+				if (ids.contains(id) || names.contains(entity->name) || AmbushExternalUse(sceneCatalog_,editorSession_->GetEditSceneId(),id)) return false;
+				auto local=*point;
+				if (const auto* parent=doc.FindEntity(entity->parentId)) {
+					const auto world=ResolveSceneWorldMatrix(doc,*parent);
+					const float det=Determinant(world);
+					if (!std::isfinite(det) || std::abs(det)<.0000001f) return false;
+					local=TransformCoord(*point,Inverse(world));
+					if (!SpatialFinite(local) || Math::Length(Math::Subtract(TransformCoord(local,world),*point))>.001f) return false;
+				}
+				candidate.FindEntity(id)->transform.translate=local;
+				return true;
+			};
+			const bool sharedEntrance=std::any_of(rows().begin(),rows().end(),[&](const auto& s){
+				return &s!=&rows()[index] && !s.coordinates && s.entranceEntityId==result.entranceEntityId;});
+			if (sharedEntrance || result.entranceEntityId==result.spawnMarkerEntityId ||
+				result.supportFloorEntityId==result.entranceEntityId || result.supportFloorEntityId==result.spawnMarkerEntityId ||
+				!setLegacyPoint(true) || !setLegacyPoint(false)) {
+				ambushWarning_=text("旧参照の点を適用できません。入口・床・足元を確認してください。共有点を動かすには「旧参照を座標へ変換」を選んでください。",
+					"Cannot apply the legacy markers. Check the entrance, floor and feet. Convert to coordinates to move a shared point independently."); return;
+			}
+		}
+		if (!add && !copy && !edit.rowOffset && !edit.entrance && !edit.spawn && SameSite(result,edit.original)) return;
+		if (add || copy) {index=rows().size(); rows().push_back(std::move(result));}
+		else {
+			rows()[index]=std::move(result);
+			index=MoveSpawnRow(rows(),index,edit.rowOffset);
+		}
+	}
+	candidate.MarkDirty();
+	editorSession_->EndEditFrame(true);
+	editorSession_->BeginEditFrame();
+	doc=std::move(candidate);
+	editorSession_->EndEditFrame(true);
+	editorSession_->RequestSceneReload();
+	if (remove) {ambushEdit_={}; RevealAuthoringComponent(edit.director,false,"GameFlowDirector");}
+	else SelectAmbushSite(edit.director,edit.component,index,AmbushOperation::Edit);
+}
+
+void ImGuiManager::DrawSpawnPointScene(float x,float y,float width,float height,bool hovered) {
+	if (!editorSession_ || !editorSession_->IsEditing() || width<=1 || height<=1) return;
+	const bool overview=!normalSpawn_.owner && !ambushEdit_.director;
+	if (overview && (!selectedEntityId_ || selectedEntityIds_.size()>1 || !selectedProjectFile_.empty() || attackPreviewActive_ ||
+		IsSceneSpatialPreviewCurrent() || rotationModeDraft_.active || prefabHitBoxSetupMode_ || spatialDraft_.kind!=SpatialDraftKind::None)) return;
+	const auto* common=Object3dCommon::GetInstance();
+	const auto* camera=common?common->GetDefaultCamera():nullptr;
+	if (!camera) return;
+	const auto& doc=editorSession_->GetEditDocument();
+	const auto* owner=doc.FindEntity(overview?selectedEntityId_:(normalSpawn_.owner?normalSpawn_.owner:ambushEdit_.director));
+	if (!owner) return;
+	const auto* overviewSpawner=overview?FindComponent(*owner,"EnemySpawner"):nullptr;
+	const auto* overviewDirector=overview?FindEnabledComponent(*owner,"GameFlowDirector"):nullptr;
+	if (overview && !overviewSpawner && (!overviewDirector || overviewDirector->gameFlowProgressionMode!="KillMilestones")) return;
+	const bool normal=normalSpawn_.owner!=0 || overviewSpawner;
+	const bool editable=AmbushEditableBranch(doc,*owner);
+	const auto text=[this](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	const auto vp=Multiply(camera->GetViewMatrix(),camera->GetProjectionMatrix());
+	const auto project=[&](Vector3 p,ImVec2& pixel) {
+		const float w=p.x*vp.m[0][3]+p.y*vp.m[1][3]+p.z*vp.m[2][3]+vp.m[3][3];
+		if (!std::isfinite(w) || w<=0) return false;
+		const auto n=TransformCoord(p,vp);
+		if (!SpatialFinite(n) || n.z<0 || n.z>1) return false;
+		pixel={x+(1+n.x)*width*.5f,y+(1-n.y)*height*.5f}; return true;
+	};
+	auto* draw=ImGui::GetWindowDrawList();
+	draw->PushClipRect({x,y},{x+width,y+height},true);
+	const auto mouse=ImGui::GetMousePos();
+	const bool toolbar=mouse.x<=x+420.f && mouse.y<=y+40.f;
+	const bool input=hovered && !toolbar && !gameInputOwned_ && !ImGui::GetIO().KeyAlt && !ImGui::GetIO().WantTextInput &&
+		!ImGui::IsMouseDown(ImGuiMouseButton_Right) && !ImGui::IsMouseDown(ImGuiMouseButton_Middle) && !ImGui::GetDragDropPayload() &&
+		!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
+	struct Target {uint64_t id=0; size_t index=0; bool gate=false, current=false;};
+	std::optional<Target> nearest;
+	float best=13.f*13.f;
+	const auto mark=[&](Vector3 p,Target target,const std::string& label) {
+		ImVec2 q; if (!project(p,q)) return;
+		const bool selected=target.current && (normal || target.gate==spawnEntranceSelected_);
+		const auto color=selected?IM_COL32(255,225,90,255):IM_COL32(100,195,245,225);
+		draw->AddCircle(q,selected?9.f:6.f,color,16,2);
+		if (normal || !target.current) draw->AddText({q.x+10,q.y},color,label.c_str());
+		const float dx=mouse.x-q.x,dy=mouse.y-q.y,d=dx*dx+dy*dy;
+		if (input && d<best) {best=d; nearest=target;}
+	};
+	if (normal) {
+		const auto* c=FindComponent(*owner,"EnemySpawner");
+		if (!c) {draw->PopClipRect();return;}
+		const auto& p=normalSpawn_.point;
+		for (const auto& other : c->enemySpawnerSpawnPoints) if (overview || other.pointId!=p.pointId)
+			mark(other.position,{other.pointId,0,false,false},"#"+std::to_string(other.pointId));
+		if (overview && c->enemySpawnerSpawnPoints.empty()) {
+			const auto legacy=ResolveEnemySpawnPoint(doc,{owner->id,0});
+			if (legacy) mark(legacy->settings.position,{0,0,false,false},text("旧原点","Legacy origin"));
+		}
+		if (!overview) {
+			mark(p.position,{p.pointId,0,false,true},std::string(text("中心 #","Center #"))+std::to_string(p.pointId));
+			// 円は既存のXZ面内の散布を示す。原点の高さやPrefabの回転を補正しない。
+			const auto ring=[&](int n) {
+				const float angle=n*(2.f*3.14159265f/48.f);
+				return Math::Add(p.position,{p.radius*std::cos(angle),0,p.radius*std::sin(angle)});
+			};
+			for (int i=0;i<48;++i) {
+				ImVec2 a,b;
+				if (project(ring(i),a) && project(ring(i+1),b)) draw->AddLine(a,b,IM_COL32(90,205,255,180),1.5f);
+			}
+		}
+	} else {
+		const auto* c=overview?overviewDirector:AmbushDirector(doc,owner->id,ambushEdit_.component);
+		if (!c) {draw->PopClipRect();return;}
+		const auto siteMarks=[&](const SceneAmbushSite& site,size_t index,bool current) {
+			SceneAmbushSiteCoordinates p;
+			if (!ReadAmbushCoordinates(doc,site,p)) return;
+			const auto suffix=" "+std::to_string(index+1);
+			mark(current?ambushEdit_.entrance.value_or(p.entrancePosition):p.entrancePosition,{0,index,true,current},text("入口","Entrance")+suffix);
+			mark(current?ambushEdit_.spawn.value_or(p.spawnPosition):p.spawnPosition,{0,index,false,current},text("足元","Feet")+suffix);
+		};
+		for (size_t i=0;i<c->gameFlowAmbushSites.size();++i)
+			if (overview || ambushEdit_.operation!=AmbushOperation::Edit || i!=ambushEdit_.index) siteMarks(c->gameFlowAmbushSites[i],i,false);
+		if (!overview) siteMarks(ambushEdit_.values,ambushEdit_.index,true);
+	}
+	draw->PopClipRect();
+	if (overview) {
+		// 所有元を選んだ直後も印から行へ入れる。元のEntityギズモやカメラ操作を優先する。
+		if (nearest && input && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGuizmo::IsOver() && !ImGuizmo::IsUsing()) {
+			const auto target=*nearest;
+			if (normal) OpenNormalSpawn(owner->id,target.id);
+			else {SelectAmbushSite(owner->id,overviewDirector->localId,target.index,AmbushOperation::Edit); spawnEntranceSelected_=target.gate;}
+			spawnSceneClickHandled_=true;
+		}
+		return;
+	}
+	const bool placing=normal?normalSpawn_.pickFloor:ambushEdit_.pick!=AmbushPick::None;
+	auto* coord=ambushEdit_.values.coordinates?&*ambushEdit_.values.coordinates:nullptr;
+	// ビューポートのXYZとInspectorは同じ下書きを参照する。パネル上のクリックを床選択へ流さない。
+	if ((normal || coord) && width>=170.f && height>=95.f) {
+		const float panelHeight=ImGui::GetFrameHeightWithSpacing()+2*ImGui::GetStyle().WindowPadding.y+2;
+		const float panelWidth=(std::min)(width-16.f,370.f);
+		const ImVec2 topLeft{x+8.f,y+height-panelHeight-8.f};
+		const ImVec2 bottomRight{topLeft.x+panelWidth,topLeft.y+panelHeight};
+		const auto cursor=ImGui::GetCursorScreenPos();
+		ImGui::SetCursorScreenPos(topLeft);
+		ImGui::PushStyleColor(ImGuiCol_ChildBg,ImGui::GetStyleColorVec4(ImGuiCol_WindowBg));
+		bool panelActive=false;
+		if (ImGui::BeginChild("###SpawnWorldPosition",{panelWidth,panelHeight},ImGuiChildFlags_Borders,ImGuiWindowFlags_NoScrollbar)) {
+			ImGui::BeginDisabled(!editable);
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextUnformatted(normal?text("出現中心 XYZ","Center XYZ"):spawnEntranceSelected_?text("入口 XYZ","Entrance XYZ"):text("足元 XYZ","Feet XYZ"));
+			ImGui::SameLine(); ImGui::SetNextItemWidth(-1);
+			auto& position=normal?normalSpawn_.point.position:spawnEntranceSelected_?coord->entrancePosition:coord->spawnPosition;
+			ImGui::DragFloat3("###SpawnWorldXYZ",&position.x,.05f,0.f,0.f,"%.3f");
+			panelActive=ImGui::IsItemActive();
+			ImGui::EndDisabled();
+		}
+		ImGui::EndChild(); ImGui::PopStyleColor();
+		ImGui::SetCursorScreenPos(cursor);
+		if (panelActive || (!ImGuizmo::IsUsing() && ImGui::IsMouseHoveringRect(topLeft,bottomRight))) {
+			spawnSceneClickHandled_=true;return;
+		}
+	}
+	const float dragThreshold=ImGui::GetIO().MouseDragThreshold;
+	if (hovered && !toolbar && editable && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+		ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Right]<dragThreshold*dragThreshold && !ImGuizmo::IsUsing() &&
+		!ImGui::GetIO().KeyAlt && !gameInputOwned_) ImGui::OpenPopup("SceneSpawnPointActions");
+	if (ImGui::BeginPopup("SceneSpawnPointActions")) {
+		if (normal) {
+			if (ImGui::MenuItem(text("床をクリックして出現中心を置く","Click a floor to place the spawn center"))) normalSpawn_.pickFloor=true;
+		} else {
+			if (ImGui::MenuItem(text("奇襲が発動する床を選ぶ","Pick the trigger floor"))) ambushEdit_.pick=AmbushPick::Floor;
+			if (ImGui::MenuItem(text("床をクリックして入口を置く","Place the entrance on a floor"))) ambushEdit_.pick=AmbushPick::Entrance;
+			if (ImGui::MenuItem(text("床をクリックして足元を置く","Place the feet on a floor"))) ambushEdit_.pick=AmbushPick::Spawn;
+			if (coord) {
+				if (ImGui::MenuItem(text("入口を選択","Select entrance"))) spawnEntranceSelected_=true;
+				if (ImGui::MenuItem(text("足元を選択","Select feet"))) spawnEntranceSelected_=false;
+				if (ImGui::MenuItem(text("位置を動かす (W)","Move (W)"))) spawnGizmoOperation_=0;
+				if (ImGui::MenuItem(text("向きを回す (E)","Turn (E)"))) spawnGizmoOperation_=1;
+				if (spawnEntranceSelected_ && ImGui::MenuItem(text("入口の幅・高さ (R)","Entrance size (R)"))) spawnGizmoOperation_=2;
+			}
+		}
+		ImGui::EndPopup(); spawnSceneClickHandled_=true; return;
+	}
+	if (!placing && editable && (normal || coord) && !gameInputOwned_ && !ImGui::GetIO().WantTextInput &&
+		!ImGui::GetIO().KeyAlt && !ImGui::IsMouseDown(ImGuiMouseButton_Right) && !ImGui::IsMouseDown(ImGuiMouseButton_Middle) &&
+		!ImGui::GetDragDropPayload() && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup)) {
+		if (hovered && ImGui::IsWindowFocused() && !ImGuizmo::IsUsing()) {
+			if (ImGui::IsKeyPressed(ImGuiKey_W,false)) spawnGizmoOperation_=0;
+			if (coord && ImGui::IsKeyPressed(ImGuiKey_E,false)) spawnGizmoOperation_=1;
+			if (coord && spawnEntranceSelected_ && ImGui::IsKeyPressed(ImGuiKey_R,false)) spawnGizmoOperation_=2;
+		}
+		auto& position=normal?normalSpawn_.point.position:(spawnEntranceSelected_?coord->entrancePosition:coord->spawnPosition);
+		float yaw=coord?(spawnEntranceSelected_?coord->entranceYawDegrees:coord->spawnYawDegrees):0.f;
+		Vector3 scale{1,1,1};
+		if (coord && spawnEntranceSelected_) scale={coord->entranceWidth,coord->entranceHeight,1};
+		if (normal || (!spawnEntranceSelected_ && spawnGizmoOperation_==2)) spawnGizmoOperation_=0;
+		if (SpatialFinite(position) && std::isfinite(yaw) && SpatialFinite(scale) && scale.x>0 && scale.y>0) {
+			auto matrix=MakeAffineMatrix(scale,Vector3{0,yaw*(3.14159265f/180.f),0},position);
+			const auto op=spawnGizmoOperation_==0?ImGuizmo::TRANSLATE:spawnGizmoOperation_==1?ImGuizmo::ROTATE_Y:
+				static_cast<ImGuizmo::OPERATION>(ImGuizmo::SCALE_X | ImGuizmo::SCALE_Y);
+			ImGuizmo::SetOrthographic(false); ImGuizmo::SetDrawlist(draw); ImGuizmo::SetRect(x,y,width,height);
+			if (ImGuizmo::Manipulate(&camera->GetViewMatrix().m[0][0],&camera->GetProjectionMatrix().m[0][0],op,
+				spawnGizmoOperation_==2?ImGuizmo::LOCAL:ImGuizmo::WORLD,&matrix.m[0][0])) {
+				if (spawnGizmoOperation_==0) position={matrix.m[3][0],matrix.m[3][1],matrix.m[3][2]};
+				else {
+					QuaternionTransform pose;
+					if (DecomposeAffineMatrix(matrix,pose.scale,pose.rotate,pose.translate)) {
+						if (spawnGizmoOperation_==1) {
+							const auto basis=MakeRotateMatrix(pose.rotate);
+							(spawnEntranceSelected_?coord->entranceYawDegrees:coord->spawnYawDegrees)=std::atan2(basis.m[2][0],basis.m[2][2])*(180.f/3.14159265f);
+						} else {coord->entranceWidth=std::abs(pose.scale.x); coord->entranceHeight=std::abs(pose.scale.y);}
+					}
+				}
+			}
+			if (ImGuizmo::IsUsing() || ImGuizmo::IsOver()) {spawnSceneClickHandled_=true;return;}
+		}
+	}
+	if (!input || !ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ambushWaitRelease_) return;
+	if (normal && normalSpawn_.pickFloor && editable) {
+		spawnSceneClickHandled_=true;
+		Vector3 start,end;
+		if (!SceneMouseRay(x,y,width,height,start,end)) return;
+		const auto ray=Math::Subtract(end,start);
+		const auto hit=AmbushRay(doc,start,Math::Normalize(ray),Math::Length(ray));
+		if (hit.incomplete || hit.tied || !hit.floor || (normalSpawn_.floor?normalSpawn_.floor!=hit.id:hit.floorCount!=1)) {
+			ambushWarning_=text("中心を置けません。使う階を選んで床の上面を見える位置からクリックするか、XYZを入力してください。",
+				"Cannot place the center. Select the floor level and click its visible top, or enter XYZ."); return;
+		}
+		normalSpawn_.point.position=hit.point; normalSpawn_.pickFloor=false; return;
+	}
+	if (!placing && nearest) {
+		spawnSceneClickHandled_=true;
+		const auto target=*nearest;
+		if (normal && !target.current) OpenNormalSpawn(owner->id,target.id);
+		if (!normal) {
+			if (!target.current) SelectAmbushSite(owner->id,ambushEdit_.component,target.index,AmbushOperation::Edit);
+			spawnEntranceSelected_=target.gate;
+		}
+	}
+}
+
+void ImGuiManager::DrawAmbushOverlay(float x,float y,float width,float height) {
+	const auto& edit=ambushEdit_;
+	if (!edit.director || !editorSession_->IsEditing() || width<=1 || height<=1) return;
+	const auto* common=Object3dCommon::GetInstance();
+	const auto* camera=common?common->GetDefaultCamera():nullptr;
+	if (!camera) return;
+	const auto& doc=editorSession_->GetEditDocument();
+	const auto vp=Multiply(camera->GetViewMatrix(),camera->GetProjectionMatrix());
+	const auto project=[&](Vector3 p, ImVec2& screen) {
+		const float w=p.x*vp.m[0][3]+p.y*vp.m[1][3]+p.z*vp.m[2][3]+vp.m[3][3];
+		if (!std::isfinite(w) || w<=0) return false;
+		auto n=TransformCoord(p,vp);
+		if (!SpatialFinite(n) || n.z<0 || n.z>1) return false;
+		screen={x+(n.x+1)*width*.5f,y+(1-n.y)*height*.5f};
+		return true;
+	};
+	auto* draw=ImGui::GetWindowDrawList();
+	draw->PushClipRect({x,y},{x+width,y+height},true);
+	const auto line=[&](Vector3 a,Vector3 b,ImU32 color) {
+		ImVec2 start,end;
+		if (project(a,start) && project(b,end)) draw->AddLine(start,end,color,2);
+	};
+	const auto outline=[&](const std::array<Vector3,8>& corners,ImU32 color) {
+		for (int n=0;n<8;++n) for (int bit : {1,2,4})
+			if (!(n&bit)) line(corners[n],corners[n|bit],color);
+	};
+	if (const auto* e=doc.FindEntity(edit.values.supportFloorEntityId)) {
+		const auto* c=AmbushSolid(doc,*e);
+		ColliderSweepShape shape;
+		if (c && c->colliderShape=="Box" && AmbushShape(doc,*e,*c,shape)) {
+			std::array<Vector3,8> corners{};
+			const float half[]={shape.halfSize.x,shape.halfSize.y,shape.halfSize.z};
+			for (int n=0;n<8;++n) {
+				auto p=shape.center;
+				for (int a=0;a<3;++a) p=Math::Add(p,Math::Multiply(shape.axis[a],n&(1<<a)?half[a]:-half[a]));
+				corners[n]=p;
+			}
+			outline(corners,IM_COL32(70,200,150,180));
+		}
+	}
+	for (bool gate : {true,false}) {
+		const auto id=gate?edit.values.entranceEntityId:edit.values.spawnMarkerEntityId;
+		const auto& point=gate?edit.entrance:edit.spawn;
+		QuaternionTransform pose;
+		if (edit.values.coordinates) {
+			const auto& coordinates=*edit.values.coordinates;
+			pose.translate=gate?coordinates.entrancePosition:coordinates.spawnPosition;
+			pose.scale={coordinates.entranceWidth,coordinates.entranceHeight,1};
+			const auto yaw=gate?coordinates.entranceYawDegrees:coordinates.spawnYawDegrees;
+			pose.rotate=MakeQuaternionFromEuler({0,yaw*(3.14159265f/180.f),0});
+		} else if (!AmbushPose(doc,id,pose) && !point) continue;
+		const auto p=point.value_or(pose.translate);
+		const auto basis=MakeRotateMatrix(pose.rotate);
+		const Vector3 forward=Math::Normalize(Vector3{basis.m[2][0],0,basis.m[2][2]});
+		const Vector3 right{forward.z,0,-forward.x};
+		const auto color=gate?IM_COL32(255,190,55,245):IM_COL32(105,190,255,250);
+		if (gate) {
+			std::array<Vector3,8> corners{};
+			for (int n=0;n<8;++n) {
+				auto q=Math::Add(p,Math::Multiply(right,(n&1?.5f:-.5f)*std::abs(pose.scale.x)));
+				q.y+=(n&2?.5f:-.5f)*std::abs(pose.scale.y);
+				corners[n]=Math::Add(q,Math::Multiply(forward,n&4?edit.values.entryDepth:0));
+			}
+			outline(corners,color);
+		}
+		const auto tip=Math::Add(p,Math::Multiply(forward,gate?edit.values.entryDepth:1.f));
+		line(p,tip,color);
+		for (float side : {-.16f,.16f}) line(tip,Math::Add(Math::Subtract(tip,Math::Multiply(forward,.32f)),Math::Multiply(right,side)),color);
+		ImVec2 pixel;
+		if (project(p,pixel)) {
+			draw->AddCircle(pixel,6,color,12,2);
+			draw->AddText({pixel.x+9,pixel.y},color,SelectEditorText(editorLanguage_,gate?"入口":"敵の足元",gate?"Entrance":"Enemy feet"));
+		}
+	}
+	draw->PopClipRect();
+}
+
+void ImGuiManager::RefreshEnemyPrefabChoices() {
+	ambushPrefabChoices_.clear();
+	for (const auto& asset : GetCachedPrefabAssetPaths()) ambushPrefabChoices_.push_back(GetProjectResourcePath(asset));
+	// exe横に未同梱の新しい複製も、制作元に保存した直後から候補に含める。
+	const auto source = EditableResourcePath::ResolveForSave("resources");
+	if (!source.empty() && source != GetProjectResourceRoot()) {
+		std::error_code ec;
+		std::filesystem::recursive_directory_iterator it(source/"prefabs", std::filesystem::directory_options::skip_permission_denied,ec), end;
+		for (; !ec && it!=end; it.increment(ec)) {
+			if (IsPrefabAssetPath(it->path()) && it->is_regular_file(ec))
+				ambushPrefabChoices_.push_back(PathToUtf8(std::filesystem::path("resources")/it->path().lexically_relative(source)));
+		}
+	}
+	for (auto& path:ambushPrefabChoices_) std::replace(path.begin(),path.end(),'\\','/');
+	std::sort(ambushPrefabChoices_.begin(),ambushPrefabChoices_.end());
+	ambushPrefabChoices_.erase(std::unique(ambushPrefabChoices_.begin(),ambushPrefabChoices_.end()),ambushPrefabChoices_.end());
+}
+
+bool ImGuiManager::DrawEnemyPrefabAuthoring(std::string& openRequest) {
+	auto& doc = prefabEditorSession_->GetDocument();
+	const auto& entities = doc.GetEntities();
+	const auto root = std::find_if(entities.begin(),entities.end(),[](const auto& e){return !e.parentId;});
+	if (root==entities.end() || weaponRoundTrip_.active) return false;
+	const auto* behavior=FindComponent(*root,"EnemyBehavior");
+	if (!behavior) return false;
+	const auto text=[&](const char* ja,const char* en){return SelectEditorText(editorLanguage_,ja,en);};
+	ImGui::BeginDisabled(!editorSession_ || !editorSession_->IsEditing());
+	const char* saveError=text("敵Prefabを保存できません###EnemySaveError","Cannot save enemy prefab###EnemySaveError");
+	if (ImGui::Button(text("敵Prefabを保存","Save enemy prefab")) && CanSaveAnimationRotationMode(true)) {
+		if (prefabEditorSession_->Save()) {
+			// Variant保存は文書を差し替える。古いroot・behaviorを以降のUIで参照しない。
+			InvalidateProjectCache();
+			ImGui::EndDisabled();
+			return true;
+		}
+		ImGui::OpenPopup(saveError);
+	}
+	DrawParticleWarning(editorLanguage_,saveError,text("保存先とPrefabのルート構成を確認してください。","Check the save destination and the prefab root."));
+	if (!ImGui::CollapsingHeader(text("敵の制作###EnemyAuthoring", "Enemy authoring###EnemyAuthoring"),ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::EndDisabled();
+		return true;
+	}
+	const char* dialog=text("独立した敵Prefabを保存###EnemyCopy", "Save independent enemy prefab###EnemyCopy");
+	if (ImGui::Button(text("複製して別名保存…", "Save an independent copy…"))) {
+		auto file = PathToUtf8(PathFromUtf8(prefabEditorSession_->GetFilePath()).filename());
+		if (file.ends_with(".prefab.json")) file.resize(file.size()-std::string_view(".prefab.json").size());
+		enemyCopyName_ = file+" Copy";
+		ImGui::OpenPopup(dialog);
+	}
+	if (ImGui::BeginPopupModal(dialog,nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+		ImGui::TextWrapped("%s",text("編集中の内容を同じフォルダーに新しい資産IDで保存し、複製先を開きます。", "Save the current edits under a new asset ID in the same folder and open the copy."));
+		InputTextString(text("新しいファイル名", "New file name"),enemyCopyName_);
+		const char* error=text("複製できません###EnemyCopyError","Cannot create copy###EnemyCopyError");
+		if (ImGui::Button(text("新規保存して開く","Save new file and open"))) {
+			std::string name=enemyCopyName_;
+			if (name.ends_with(".prefab.json")) name.resize(name.size()-std::string_view(".prefab.json").size());
+			const bool valid=!name.empty() && name.back()!='.' && name.back()!=' ' &&
+				name.find_first_of("<>:\"/\\|?*")==std::string::npos &&
+				std::none_of(name.begin(),name.end(),[](unsigned char c){return c<32;});
+			const auto current=PathFromUtf8(prefabEditorSession_->GetFilePath());
+			const auto file=valid ? current.parent_path()/PathFromUtf8(name+".prefab.json") : std::filesystem::path{};
+			const auto target=EditableResourcePath::ResolveForSave(file);
+			std::error_code ec;
+			if (target.empty() || std::filesystem::exists(file,ec) || ec ||
+				!doc.SaveIndependentPrefabCopy(PathToUtf8(target))) ImGui::OpenPopup(error);
+			else {
+				InvalidateProjectCache();
+				openRequest=PathToUtf8(target);
+				ImGui::CloseCurrentPopup();
+			}
+		}
+		ImGui::SameLine();
+		if (ImGui::Button(text("キャンセル","Cancel"))) ImGui::CloseCurrentPopup();
+		DrawParticleWarning(editorLanguage_,error,text("同名のPrefabや使用できないファイル名、保存先を確認し、未使用の名前で保存してください。",
+			"Check for an existing file, invalid file name or unwritable destination. Use an unused name."));
+		ImGui::EndPopup();
+	}
+	if (ImGui::Button(text("移動・体当たり・撃破報酬","Movement, charge and kill reward"))) RevealAuthoringComponent(root->id,true,"EnemyBehavior");
+	const auto* hit=behavior->enemyAttackHitBoxEntityId ? doc.FindEntity(behavior->enemyAttackHitBoxEntityId) : doc.FindEntityByName(behavior->enemyAttackHitBoxEntityName);
+	if (hit && doc.IsDescendantOf(hit->id,root->id) && FindComponent(*hit,"HitBox")) {
+		ImGui::SameLine();
+		if (ImGui::Button(text("命中・吹き飛ばし・硬直","Hit, knockback and stun"))) RevealAuthoringComponent(hit->id,true,"HitBox");
+	}
+	for (const auto& e : entities) {
+		if (!FindComponent(e,"MeshRenderer") || (e.id!=root->id && !doc.IsDescendantOf(e.id,root->id))) continue;
+		const auto label=std::string(text("見た目・色 / ","Appearance and color / "))+e.name+"###EnemyVisual"+std::to_string(e.id);
+		if (ImGui::SmallButton(label.c_str())) RevealAuthoringComponent(e.id,true,"MeshRenderer");
+	}
+	ImGui::EndDisabled();
+	return true;
 }
 
 void ImGuiManager::DrawPrefabWindow() {
@@ -29724,7 +31655,7 @@ void ImGuiManager::DrawPrefabWindow() {
 		ImGui::SameLine();
 		ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1.0f), "%s", SelectEditorText(editorLanguage_,"未保存","Unsaved"));
 	}
-	DrawWeaponPrefabControls();
+	if (!DrawEnemyPrefabAuthoring(variantOpenRequest)) DrawWeaponPrefabControls();
 	ImGui::SameLine();
 	ImGui::BeginDisabled(!prefabEditorSession_->CanUndo());
 	if (ImGui::Button("Undo")) {
@@ -31058,13 +32989,16 @@ void ImGuiManager::HandleEditShortcuts() {
 	if (saveRequested) {
 		if (CanSaveSceneSpatialDraft()) SaveSceneDocument();
 	}
+	if ((undoRequested || redoRequested) && DiscardPendingSpawnDraft()) return;
 	if (undoRequested) {
 		CancelSceneSpatialDraft(true);
 		editorSession_->Undo();
+		RestoreAmbushSelection();
 	}
 	if (redoRequested) {
 		CancelSceneSpatialDraft(true);
 		editorSession_->Redo();
+		RestoreAmbushSelection();
 	}
 }
 
@@ -33131,6 +35065,11 @@ void ImGuiManager::DrawPrefabHierarchy() {
 			prefabSelectedEntityId_ = entityId;
 			RevealPrefabInspector();
 		}
+		if (entity->folder && ImGui::BeginPopupContextItem("PrefabMeshColliderFolder")) {
+			if (ImGui::MenuItem(SelectEditorText(editorLanguage_,"メッシュからColliderを作成","Generate Colliders from Mesh")))
+				OpenMeshColliderPlan(document,entityId,true,true);
+			ImGui::EndPopup();
+		}
 		if (ImGui::IsItemHovered() &&
 			ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
 			if (!entity->prefabLinks.empty()) {
@@ -33827,6 +35766,10 @@ void ImGuiManager::DrawPrefabInspector() {
 				}
 			changed |= DrawMenuTextFields(component);
 		} else if (component.type == "MeshRenderer") {
+			if (!FindComponent(*entity,"OBBCollider")) DrawMeshColliderEntry(document,*entity,true,nullptr);
+			ImGui::BeginDisabled(!menuEditingAllowed || entity->locked);
+			DrawModelMaterialOverrides(document,component,true);
+			ImGui::EndDisabled();
 			const char* currentModel = component.modelPath.empty()
 				? "None"
 				: component.modelPath.c_str();
@@ -33925,6 +35868,7 @@ void ImGuiManager::DrawPrefabInspector() {
 		} else if (component.type == "StatSet") {
 			changed |= DrawStatSetFields(editorLanguage_, component, nullptr, nullptr, entity->id, true);
 		} else if (component.type == "OBBCollider") {
+			DrawMeshColliderEntry(document,*entity,true,&component);
 			if (ImGui::BeginCombo(LocalizedComponentWidgetLabel(editorLanguage_, "Shape"), component.colliderShape.c_str())) {
 				for (const char* shape : { "Box", "Sphere" }) {
 					if (ImGui::Selectable(
@@ -33967,6 +35911,9 @@ void ImGuiManager::DrawPrefabInspector() {
 				LocalizedComponentWidgetLabel(editorLanguage_, "Vertical Knockback"), &component.hitBoxVerticalKnockback,
 				0.1f, 0.0f, 100000.0f
 			);
+			ImGui::BeginDisabled(!menuEditingAllowed);
+			changed |= DrawPlayerHitStun(editorLanguage_,component.hitBoxPlayerHitStunSeconds);
+			ImGui::EndDisabled();
 			changed |= ImGui::DragFloat(
 				LocalizedComponentWidgetLabel(editorLanguage_, "Hit Stop Duration"), &component.hitBoxHitStopDuration, 0.001f, 0.0f, 1.0f
 			);
@@ -36601,6 +38548,76 @@ void ImGuiManager::DrawAttackTimeline() {
 			const float cue = launch ? sword.launchTime : attack.hitWindows[sword.impactWindowIndex].startTime;
 			if (valid(cue)) draw->AddLine({x(cue), row.y}, {x(cue), row.y + 10.0f}, IM_COL32(255,185,70,255), 2.0f);
 			ScrubAttackTimelineRow(row.x, width, duration);
+		}
+	}
+	if (attackPreviewInPlayerEditor_) {
+		using namespace PlayerCombatEditor;
+		const auto* owner = source.FindEntity(attackPreviewSubject_.entityId);
+		auto& draft = attackMovementDraft_;
+		const bool pending = (draft.fields & WeaponBreakTiming) != 0;
+		auto mode = pending ? draft.attack.weaponBreakMode : attack.weaponBreakMode;
+		float breakTime = pending ? draft.attack.weaponBreakTime : attack.weaponBreakTime;
+		const bool editable = owner && !owner->locked && !owner->folder && attackInput_ == AttackInput::None &&
+			!attackHitDirty_ && !attackPoseDraft_.dirty && !ImGuizmo::IsUsing();
+		const SceneWeaponBreakMode modes[] = {SceneWeaponBreakMode::OnHit, SceneWeaponBreakMode::AfterLastHitWindow,
+			SceneWeaponBreakMode::Timeline};
+		const char* labels[] = {text("命中した瞬間", "On Hit"),
+			text("最後の判定が終わったら", "After Last Hit Window"), text("タイムラインで指定", "Set in Timeline")};
+		int option = static_cast<int>(mode);
+		ImGui::BeginDisabled(!editable);
+		bool changed = ImGui::Combo(text("武器の破壊###WeaponBreakTiming", "Weapon Break###WeaponBreakTiming"),
+			&option, labels, IM_ARRAYSIZE(labels));
+		if (changed) {
+			mode = modes[option];
+			breakTime = mode == SceneWeaponBreakMode::Timeline &&
+				SceneAttackDefinition::IsValidWeaponBreakTime(attackPreviewTime_, duration) ? attackPreviewTime_ : 0.0f;
+		}
+		ImGui::EndDisabled();
+		if (mode == SceneWeaponBreakMode::Timeline) {
+			const auto row = ImGui::GetCursorScreenPos();
+			const float width = (std::max)(1.0f, ImGui::GetContentRegionAvail().x);
+			ImGui::InvisibleButton("##WeaponBreakTimeline", {width, 12.0f});
+			auto* draw = ImGui::GetWindowDrawList();
+			draw->AddRectFilled(row, {row.x + width, row.y + 10.0f}, IM_COL32(55,55,55,255));
+			const auto timeX = [&](float seconds) {
+				return row.x + (width - 1.0f) * (duration > 0.0f ? std::clamp(seconds / duration, 0.0f, 1.0f) : 0.0f);
+			};
+			if (SceneAttackDefinition::IsValidWeaponBreakTime(breakTime, duration)) {
+				const float x = timeX(breakTime);
+				draw->AddTriangleFilled({x - 5.0f, row.y}, {x + 5.0f, row.y}, {x, row.y + 10.0f}, IM_COL32(255,160,80,255));
+			}
+			ScrubAttackTimelineRow(row.x, width, duration);
+			const float playhead = timeX(attackPreviewTime_);
+			draw->AddLine({playhead, row.y}, {playhead, row.y + 10.0f}, IM_COL32_WHITE);
+			ImGui::BeginDisabled(!editable || attackPreviewPlaying_ || attackInput_ != AttackInput::None);
+			if (ImGui::InputFloat(text("破壊時刻（秒）###WeaponBreakTime", "Break Time (s)###WeaponBreakTime"),
+				&breakTime, 0.0f, 0.0f, "%.3f", ImGuiInputTextFlags_EnterReturnsTrue)) changed = true;
+			if (ImGui::Button(text("停止位置を破壊時刻に設定", "Set Break Time to Playhead"))) {
+				breakTime = attackPreviewTime_;
+				changed = true;
+			}
+			ImGui::EndDisabled();
+		}
+		if (changed && mode == SceneWeaponBreakMode::Timeline && !SceneAttackDefinition::IsValidWeaponBreakTime(breakTime, duration)) {
+			WarnAttackHitBox("破壊時刻は0秒から攻撃終了までの有限値にしてください。",
+				"Enter a finite break time between zero and the end of the attack.");
+		} else if (changed) {
+			// 選択中の技の下書きへ積み、攻撃の適用・取消と武器保存の対象を揃える。
+			if (!draft.fields) draft.attack = ResolveAttack(source, attackPreviewSubject_.entityId, attackPreviewSubject_.attackName).values;
+			draft.operation = Operation::EditAttack;
+			draft.subject = attackPreviewSubject_;
+			draft.token = attackPreviewToken_;
+			draft.fields |= WeaponBreakTiming;
+			draft.preserveHitWindowBounds = true;
+			draft.attack.weaponBreakMode = mode;
+			draft.attack.weaponBreakTime = breakTime;
+			InvalidateAttackAuthoringSample();
+		}
+		if (draft.fields & WeaponBreakTiming) {
+			ImGui::BeginDisabled(!editable || attackInput_ != AttackInput::None);
+			if (ImGui::Button(text("攻撃の変更を適用###ApplyWeaponBreak", "Apply Attack Changes###ApplyWeaponBreak")))
+				attackAuthoringApply_ = true;
+			ImGui::EndDisabled();
 		}
 	}
 	if (attackPreviewInPlayerEditor_ && ImGui::TreeNodeEx("##AttackAudio", ImGuiTreeNodeFlags_DefaultOpen, "%s",

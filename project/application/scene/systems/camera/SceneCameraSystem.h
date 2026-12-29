@@ -88,9 +88,10 @@ public:
 	// 分散出現の視錐台サンプルを、同じ主カメラ源の連続更新に限定する。
 	const SceneEntity* ActiveCameraEntity(const SceneDocument& document) const { return ResolveActiveCameraEntity(document); }
 	uint64_t ActiveCameraPathEntityId() const { return activeCameraPathEntityId_; }
-	// 通常のプレイヤー追従時だけ、描画用注視点と同じ有効カメラの被覆率下限（0〜1）を返す。
+	// 注視点と建物設定は同じ追従カメラから取得する。手前距離と視線の左右片幅は建物判定用のワールド単位。
 	bool TryGetPlayerFollowFocus(const SceneDocument& document, Vector3& focus, float& minimumBuildingCoverage,
-		const Camera* presentationCamera = nullptr) const;
+		const Camera* presentationCamera = nullptr, float* buildingFadeFocusInset = nullptr,
+		float* buildingFadeRayHalfWidth = nullptr) const;
 	// 後段一回だけ、実行側が確定した敵中心を使用。targetId=0で入力側の注視点へ戻す。
 	void UpdateCombatFocusPresentation(const SceneDocument&, const Camera& inputCamera,
 		const std::vector<SceneRuntimeObjectBinding>& bindings, uint64_t targetId, const Vector3& targetFocus, float deltaTime);

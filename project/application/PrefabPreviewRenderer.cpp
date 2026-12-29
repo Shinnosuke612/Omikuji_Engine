@@ -494,14 +494,7 @@ void PrefabPreviewRenderer::SyncModels(const SceneDocument& document, const Play
 
 		requiredIds.insert(entity.id);
 		auto found = models_.find(entity.id);
-		if (
-			found != models_.end() &&
-			found->second.modelPath != meshRenderer->modelPath
-		) {
-			models_.erase(found);
-			found = models_.end();
-		}
-		if (found == models_.end()) {
+		if (found == models_.end() || found->second.modelPath != meshRenderer->modelPath) {
 			ModelManager* modelManager = ModelManager::GetInstance();
 			modelManager->LoadModel(meshRenderer->modelPath);
 			Model* model = modelManager->FindModel(meshRenderer->modelPath);
@@ -511,14 +504,13 @@ void PrefabPreviewRenderer::SyncModels(const SceneDocument& document, const Play
 
 			ModelRuntime runtime{};
 			runtime.object = std::make_unique<Object3d>();
-			runtime.object->Initialize(Object3dCommon::GetInstance());
-			runtime.object->SetModel(model);
+			if (!runtime.object->Initialize(Object3dCommon::GetInstance()) || !runtime.object->SetModel(model)) continue;
 			runtime.object->SetCamera(camera_);
 			// Previewは通常SceneのLight Bindingへ依存させない。
 			runtime.object->SetEnableLighting(false);
 			runtime.object->SetEnvironmentCoefficient(0.0f);
 			runtime.modelPath = meshRenderer->modelPath;
-			found = models_.emplace(entity.id, std::move(runtime)).first;
+			found = models_.insert_or_assign(entity.id, std::move(runtime)).first;
 		}
 
 		Object3d& object = *found->second.object;
@@ -600,9 +592,10 @@ void PrefabPreviewRenderer::SyncAnimationGhostModels(const PrefabAnimationGhost:
             required[key] = true;
             auto& runtime = animationGhostModels_[key];
             if (!runtime.object || runtime.modelPath != mesh.modelPath) {
-                runtime.object = std::make_unique<Object3d>();
-                runtime.object->Initialize(Object3dCommon::GetInstance());
-                runtime.object->SetModel(model); runtime.modelPath = mesh.modelPath;
+                auto candidate = std::make_unique<Object3d>();
+                if (!candidate->Initialize(Object3dCommon::GetInstance()) || !candidate->SetModel(model)) continue;
+                runtime.object = std::move(candidate);
+                runtime.modelPath = mesh.modelPath;
                 runtime.object->SetEnableLighting(false); runtime.object->SetEnvironmentCoefficient(0);
             }
             auto& object = *runtime.object;
@@ -663,14 +656,7 @@ void PrefabPreviewRenderer::SyncGhostModels(const SceneDocument* document) {
 
 		requiredIds.insert(entity.id);
 		auto found = ghostModels_.find(entity.id);
-		if (
-			found != ghostModels_.end() &&
-			found->second.modelPath != meshRenderer->modelPath
-		) {
-			ghostModels_.erase(found);
-			found = ghostModels_.end();
-		}
-		if (found == ghostModels_.end()) {
+		if (found == ghostModels_.end() || found->second.modelPath != meshRenderer->modelPath) {
 			ModelManager* modelManager = ModelManager::GetInstance();
 			modelManager->LoadModel(meshRenderer->modelPath);
 			Model* model = modelManager->FindModel(meshRenderer->modelPath);
@@ -680,14 +666,13 @@ void PrefabPreviewRenderer::SyncGhostModels(const SceneDocument* document) {
 
 			ModelRuntime runtime{};
 			runtime.object = std::make_unique<Object3d>();
-			runtime.object->Initialize(Object3dCommon::GetInstance());
-			runtime.object->SetModel(model);
+			if (!runtime.object->Initialize(Object3dCommon::GetInstance()) || !runtime.object->SetModel(model)) continue;
 			runtime.object->SetCamera(camera_);
 			// GhostはBase Poseと区別するため、Scene側のLight Bindingを使わず色を固定する。
 			runtime.object->SetEnableLighting(false);
 			runtime.object->SetEnvironmentCoefficient(0.0f);
 			runtime.modelPath = meshRenderer->modelPath;
-			found = ghostModels_.emplace(entity.id, std::move(runtime)).first;
+			found = ghostModels_.insert_or_assign(entity.id, std::move(runtime)).first;
 		}
 
 		Object3d& object = *found->second.object;

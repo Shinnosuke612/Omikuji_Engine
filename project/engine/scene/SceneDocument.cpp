@@ -35,6 +35,38 @@
 
 #include "../../externals/nlohmann/json.hpp"
 
+std::optional<SceneResolvedEnemySpawnPoint> ResolveEnemySpawnPoint(const SceneDocument& document, SceneSpawnPointKey key) {
+	const auto* owner = document.FindEntity(key.spawnerEntityId);
+	if (!owner || owner->folder) return std::nullopt;
+	const auto* spawner = SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner");
+	if (!spawner) return std::nullopt;
+	if (key.pointId != 0) {
+		const SceneEnemySpawnPoint* match = nullptr;
+		for (const auto& point : spawner->enemySpawnerSpawnPoints) {
+			if (point.pointId != key.pointId) continue;
+			if (match) return std::nullopt;
+			match = &point;
+		}
+		if (!match) return std::nullopt;
+		return SceneResolvedEnemySpawnPoint{*match, match->position};
+	}
+	SceneEnemySpawnPoint point;
+	point.position = owner->transform.translate;
+	point.prefabPath = spawner->enemySpawnerPrefabPath;
+	point.initialCount = spawner->enemySpawnerInitialCount;
+	point.milestoneTotalCount = spawner->enemySpawnerMilestoneTotalCount;
+	point.maxAlive = spawner->enemySpawnerMaxAlive;
+	point.interval = spawner->enemySpawnerInterval;
+	point.radius = spawner->enemySpawnerRadius;
+	point.autoStart = spawner->enemySpawnerAutoStart;
+	point.spawnAppearance = spawner->enemySpawnerSpawnAppearance;
+	point.spawnStartScale = spawner->enemySpawnerSpawnStartScale;
+	point.spawnDuration = spawner->enemySpawnerSpawnDuration;
+	point.spawnCurve = spawner->enemySpawnerSpawnCurve;
+	const auto world = SceneTransformResolver::ResolveSceneWorldMatrix(document, *owner);
+	return SceneResolvedEnemySpawnPoint{std::move(point), {world.m[3][0], world.m[3][1], world.m[3][2]}};
+}
+
 bool SceneSpearComboSettings::IsValid() const {
 	const auto nonnegative = [](float value) { return std::isfinite(value) && value >= 0.0f; };
 	if (!nonnegative(throwReleaseSeconds) || !nonnegative(suctionMaxHeightDifference)) return false;
@@ -255,6 +287,10 @@ bool SceneParticleRule::AcceptsRaymarchVolume() const {
 bool SceneAttackCameraShakeSettings::IsValid(float attackDuration) const {
 	return std::isfinite(attackDuration) && std::isfinite(time) && time >= 0.0f && time <= attackDuration &&
 		std::isfinite(strength) && strength > 0.0f && std::isfinite(duration) && duration > 0.0f;
+}
+
+bool SceneAttackDefinition::IsValidWeaponBreakTime(float time, float attackDuration) {
+	return std::isfinite(time) && std::isfinite(attackDuration) && time >= 0.0f && time <= attackDuration;
 }
 
 bool SceneAttackDefinition::IsValidSoftLock(float distance, float maxAngleDegrees) {
@@ -635,6 +671,59 @@ namespace {
 
 	json VectorToJson(const Vector3& value) {
 		return json::array({ value.x, value.y, value.z });
+	}
+
+	// 手入力・Prefab差分からの読込でも、不正な座標を原点に置き換えない。
+	float ReadSpawnScalar(const json& value, const char* issue) {
+		if (!value.is_number()) throw json::type_error::create(302, issue, &value);
+		const double parsed = value.get<double>();
+		if (!std::isfinite(parsed) || std::abs(parsed) > (std::numeric_limits<float>::max)())
+			throw json::type_error::create(302, issue, &value);
+		return static_cast<float>(parsed);
+	}
+
+	Vector3 ReadSpawnPosition(const json& value, const char* issue) {
+		if (!value.is_array() || value.size() != 3) throw json::type_error::create(302, issue, &value);
+		return {ReadSpawnScalar(value[0], issue), ReadSpawnScalar(value[1], issue), ReadSpawnScalar(value[2], issue)};
+	}
+
+	uint64_t ReadSpawnPointId(const json& value, const char* issue) {
+		if (!value.is_number_unsigned() && !(value.is_number_integer() && value.get<int64_t>() >= 0))
+			throw json::type_error::create(302, issue, &value);
+		return value.get<uint64_t>();
+	}
+
+	SceneEnemySpawnPoint ReadEnemySpawnPoint(const json& row) {
+		constexpr const char* issue = "SpawnPreparation:PointSettings";
+		if (!row.is_object() || !row.contains("pointId") || !row.contains("position"))
+			throw json::type_error::create(302, issue, &row);
+		SceneEnemySpawnPoint point;
+		point.pointId = ReadSpawnPointId(row.at("pointId"), issue);
+		point.position = ReadSpawnPosition(row.at("position"), issue);
+		const auto readCount = [&](const char* key, int& output) {
+			const auto value = row.find(key);
+			if (value == row.end()) return;
+			if (!value->is_number_integer() || value->get<double>() < (std::numeric_limits<int>::min)() ||
+				value->get<double>() > (std::numeric_limits<int>::max)())
+				throw json::type_error::create(302, issue, &*value);
+			output = value->get<int>();
+		};
+		readCount("initialCount", point.initialCount);
+		readCount("milestoneTotalCount", point.milestoneTotalCount);
+		readCount("maxAlive", point.maxAlive);
+		if (point.milestoneTotalCount < 0 || (row.contains("autoStart") && !row.at("autoStart").is_boolean()))
+			throw json::type_error::create(302, issue, &row);
+		for (const char* key : {"prefabPath", "spawnAppearance", "spawnCurve"})
+			if (row.contains(key) && !row.at(key).is_string()) throw json::type_error::create(302, issue, &row);
+		point.prefabPath = row.value("prefabPath", point.prefabPath);
+		point.autoStart = row.value("autoStart", point.autoStart);
+		point.spawnAppearance = row.value("spawnAppearance", point.spawnAppearance);
+		point.spawnCurve = row.value("spawnCurve", point.spawnCurve);
+		if (row.contains("interval")) point.interval = ReadSpawnScalar(row.at("interval"), issue);
+		if (row.contains("radius")) point.radius = ReadSpawnScalar(row.at("radius"), issue);
+		if (row.contains("spawnStartScale")) point.spawnStartScale = ReadSpawnScalar(row.at("spawnStartScale"), issue);
+		if (row.contains("spawnDuration")) point.spawnDuration = ReadSpawnScalar(row.at("spawnDuration"), issue);
+		return point;
 	}
 
 	json VectorToJson(const Vector2& value) {
@@ -1908,6 +1997,14 @@ namespace {
 				const auto& shake = *attack.cameraShake;
 				result.back()["cameraShake"] = {{"time", shake.time}, {"strength", shake.strength}, {"duration", shake.duration}};
 			}
+			if (attack.weaponBreakMode == SceneWeaponBreakMode::OnHit && attack.weaponBreakModeExplicit) {
+				result.back()["weaponBreakMode"] = "OnHit";
+			} else if (attack.weaponBreakMode == SceneWeaponBreakMode::AfterLastHitWindow) {
+				result.back()["weaponBreakMode"] = "AfterLastHitWindow";
+			} else if (attack.weaponBreakMode == SceneWeaponBreakMode::Timeline) {
+				result.back()["weaponBreakMode"] = "Timeline";
+				result.back()["weaponBreakTime"] = attack.weaponBreakTime;
+			}
 		}
 		return result;
 	}
@@ -2093,6 +2190,7 @@ namespace {
 				json waves = json::array();
 				for (const SceneGameFlowWave& wave : phase.waves) {
 					waves.push_back({ { "spawnerEntityId", wave.spawnerEntityId }, { "count", wave.count } });
+					if (wave.spawnPointId) waves.back()["spawnPointId"] = wave.spawnPointId;
 				}
 				json pool = json::array();
 				for (const auto& entry : phase.upgradePool) pool.push_back({{"id", entry.id}, {"weight", entry.weight}});
@@ -2109,6 +2207,21 @@ namespace {
 				for (const auto& entry : component.gameFlowMilestoneUpgradePool)
 					pool.push_back({{"id", entry.id}, {"weight", entry.weight}});
 				result["milestoneUpgradePool"] = std::move(pool);
+			}
+			for (const auto& site : component.gameFlowAmbushSites) {
+				json row = {{"supportFloorEntityId", site.supportFloorEntityId}, {"entryDepth", site.entryDepth},
+					{"enemyPrefabPath", site.enemyPrefabPath}};
+				if (site.coordinates) {
+					const auto& c = *site.coordinates;
+					row["coordinates"] = {{"pointId", c.pointId}, {"entrancePosition", VectorToJson(c.entrancePosition)},
+						{"entranceYawDegrees", c.entranceYawDegrees}, {"entranceWidth", c.entranceWidth},
+						{"entranceHeight", c.entranceHeight}, {"spawnPosition", VectorToJson(c.spawnPosition)},
+						{"spawnYawDegrees", c.spawnYawDegrees}};
+				} else {
+					row["entranceEntityId"] = site.entranceEntityId;
+					row["spawnMarkerEntityId"] = site.spawnMarkerEntityId;
+				}
+				result["ambushSites"].push_back(std::move(row));
 			}
 			if (component.gameFlowMilestoneSpawnPolicy != "OpeningPreparation" ||
 				component.gameFlowMilestoneSpawnMinDistance != 18.0f || component.gameFlowMilestoneSpawnMaxDistance != 58.0f ||
@@ -2189,6 +2302,8 @@ namespace {
 			result["occlusionMargin"] = component.thirdPersonOcclusionMargin;
 			result["occlusionMask"] = component.thirdPersonOcclusionMask;
 			result["buildingFadeMinimumCoverage"] = component.thirdPersonBuildingFadeMinimumCoverage;
+			result["buildingFadeFocusInset"] = component.thirdPersonBuildingFadeFocusInset;
+			result["buildingFadeRayHalfWidth"] = component.thirdPersonBuildingFadeRayHalfWidth;
 			if (component.thirdPersonCombatFocusWeight > 0.0f)
 				result["combatFocusWeight"] = component.thirdPersonCombatFocusWeight;
 			result["occlusionPullInSmoothTime"] =
@@ -2268,6 +2383,7 @@ namespace {
 				VectorToJson(component.colliderSizeMultiplier);
 			result["debugColor"] = VectorToJson(component.colliderDebugColor);
 			result["shape"] = component.colliderShape;
+			if (component.meshApproxGenerated) result["meshApproxGenerated"] = true;
 			result["sphereRadius"] = component.colliderSphereRadius;
 			result["debugVisible"] = component.colliderDebugVisible;
 			result["debugDrawMode"] = component.colliderDebugDrawMode;
@@ -2681,6 +2797,7 @@ namespace {
 			result["poiseDamage"] = component.hitBoxPoiseDamage;
 			result["knockback"] = component.hitBoxKnockback;
 			result["verticalKnockback"] = component.hitBoxVerticalKnockback;
+			if (component.hitBoxPlayerHitStunSeconds != 0) result["playerHitStunSeconds"] = component.hitBoxPlayerHitStunSeconds;
 			result["knockbackDirectionMode"] = component.hitBoxKnockbackDirectionMode;
 			result["knockbackLocalDirection"] = VectorToJson(component.hitBoxKnockbackLocalDirection);
 			result["hitPolicy"] = component.hitBoxHitPolicy;
@@ -2780,6 +2897,7 @@ namespace {
 			result["loseRange"] = component.enemyLoseRange;
 			result["attackRange"] = component.enemyAttackRange;
 			result["moveSpeed"] = component.enemyMoveSpeed;
+			if (component.enemyKillRewardMode != "MilestoneProgress") result["killRewardMode"] = component.enemyKillRewardMode;
 			result["turnSpeed"] = component.enemyTurnSpeed;
 			result["attackCooldown"] = component.enemyAttackCooldown;
 			result["attackWindup"] = component.enemyAttackWindup;
@@ -2793,6 +2911,13 @@ namespace {
 			result["attackHitBoxEntityName"] =
 				component.enemyAttackHitBoxEntityName;
 		} else if (component.type == "EnemySpawner") {
+			for (const auto& point : component.enemySpawnerSpawnPoints) {
+				result["spawnPoints"].push_back({{"pointId", point.pointId}, {"position", VectorToJson(point.position)},
+					{"prefabPath", point.prefabPath}, {"initialCount", point.initialCount}, {"milestoneTotalCount", point.milestoneTotalCount},
+					{"maxAlive", point.maxAlive}, {"interval", point.interval}, {"radius", point.radius}, {"autoStart", point.autoStart},
+					{"spawnAppearance", point.spawnAppearance}, {"spawnStartScale", point.spawnStartScale},
+					{"spawnDuration", point.spawnDuration}, {"spawnCurve", point.spawnCurve}});
+			}
 			result["prefabPath"] = component.enemySpawnerPrefabPath;
 			result["initialCount"] = component.enemySpawnerInitialCount;
 			if (component.enemySpawnerMilestoneTotalCount != 0)
@@ -3187,6 +3312,24 @@ namespace {
 		for (const json& value : source) {
 			if (!value.is_object()) { continue; }
 			SceneAttackDefinition attack{};
+			attack.weaponBreakModeExplicit = value.contains("weaponBreakMode");
+			const auto breakMode = value.value("weaponBreakMode", std::string("OnHit"));
+			if (breakMode == "OnHit") {
+				attack.weaponBreakMode = SceneWeaponBreakMode::OnHit;
+			} else if (breakMode == "AfterLastHitWindow") {
+				attack.weaponBreakMode = SceneWeaponBreakMode::AfterLastHitWindow;
+			} else if (breakMode == "Timeline") {
+				attack.weaponBreakMode = SceneWeaponBreakMode::Timeline;
+				const auto time = value.find("weaponBreakTime");
+				if (time == value.end() || !time->is_number())
+					throw json::type_error::create(302, "AttackSet:WeaponBreakTime", &value);
+				const double seconds = time->get<double>();
+				if (!std::isfinite(seconds) || std::abs(seconds) > (std::numeric_limits<float>::max)())
+					throw json::type_error::create(302, "AttackSet:WeaponBreakTime", &*time);
+				attack.weaponBreakTime = static_cast<float>(seconds);
+			} else {
+				throw json::type_error::create(302, "AttackSet:WeaponBreakMode", &value);
+			}
 			attack.name = value.value("name", attack.name);
 			attack.animation = value.value("animation", attack.animation);
 			attack.bodyAnimation = value.value("bodyAnimation", std::string{});
@@ -3433,6 +3576,11 @@ namespace {
 		component.gameFlowUpgradeSelectionPanelEntityId = RemapEntityId(component.gameFlowUpgradeSelectionPanelEntityId, idMap, preserveUnmappedIds);
 		for (auto& spawnerId : component.gameFlowOpeningSpawnerEntityIds)
 			spawnerId = RemapEntityId(spawnerId, idMap, preserveUnmappedIds);
+		// 行のpointIdは所有元内の名前。Entity参照だけを変換し、ワールド座標と地点IDはそのまま保つ。
+		for (auto& site : component.gameFlowAmbushSites) {
+			for (auto* id : {&site.entranceEntityId, &site.supportFloorEntityId, &site.spawnMarkerEntityId})
+				*id = RemapEntityId(*id, idMap, preserveUnmappedIds);
+		}
 		component.upgradePlayerEntityId = RemapEntityId(component.upgradePlayerEntityId, idMap, preserveUnmappedIds);
 		component.upgradeConfirmItemEntityId = RemapEntityId(component.upgradeConfirmItemEntityId, idMap, preserveUnmappedIds);
 		component.upgradeDetailsItemEntityId = RemapEntityId(component.upgradeDetailsItemEntityId, idMap, preserveUnmappedIds);
@@ -3940,6 +4088,44 @@ namespace {
 						if (!prefab->is_string()) throw json::type_error::create(302, "FlowPreparation:MilestonePickupPrefab", &*prefab);
 						component.gameFlowMilestoneUpgradePrefabPath = prefab->get<std::string>();
 					}
+					if (const auto sites = value.find("ambushSites"); sites != value.end()) {
+						if (!sites->is_array()) throw json::type_error::create(302, "FlowPreparation:AmbushSites", &*sites);
+						for (const auto& row : *sites) {
+							if (!row.is_object()) throw json::type_error::create(302, "FlowPreparation:AmbushSites", &row);
+							for (const char* key : {"entranceEntityId","supportFloorEntityId","spawnMarkerEntityId"}) {
+								const auto id=row.find(key);
+								if (id!=row.end() && !id->is_number_unsigned())
+									throw json::type_error::create(302, "FlowPreparation:AmbushMarkers", &*id);
+							}
+							if (row.contains("entryDepth") && !row.at("entryDepth").is_number())
+								throw json::type_error::create(302, "FlowPreparation:AmbushDepth", &row);
+							if (row.contains("enemyPrefabPath") && !row.at("enemyPrefabPath").is_string())
+								throw json::type_error::create(302, "FlowPreparation:AmbushEnemy", &row);
+							SceneAmbushSite site;
+							site.entranceEntityId = row.value("entranceEntityId", uint64_t{});
+							site.supportFloorEntityId = row.value("supportFloorEntityId", uint64_t{});
+							site.spawnMarkerEntityId = row.value("spawnMarkerEntityId", uint64_t{});
+							if (const auto coordinates = row.find("coordinates"); coordinates != row.end()) {
+								constexpr const char* issue = "FlowPreparation:AmbushCoordinates";
+								const auto& c = *coordinates;
+								if (!c.is_object() || !c.contains("pointId") || !c.contains("entrancePosition") ||
+									!c.contains("entranceYawDegrees") || !c.contains("entranceWidth") || !c.contains("entranceHeight") ||
+									!c.contains("spawnPosition") || !c.contains("spawnYawDegrees") || site.entranceEntityId || site.spawnMarkerEntityId)
+									throw json::type_error::create(302, issue, &c);
+								auto& output = site.coordinates.emplace();
+								output.pointId = ReadSpawnPointId(c.at("pointId"), issue);
+								output.entrancePosition = ReadSpawnPosition(c.at("entrancePosition"), issue);
+								output.entranceYawDegrees = ReadSpawnScalar(c.at("entranceYawDegrees"), issue);
+								output.entranceWidth = ReadSpawnScalar(c.at("entranceWidth"), issue);
+								output.entranceHeight = ReadSpawnScalar(c.at("entranceHeight"), issue);
+								output.spawnPosition = ReadSpawnPosition(c.at("spawnPosition"), issue);
+								output.spawnYawDegrees = ReadSpawnScalar(c.at("spawnYawDegrees"), issue);
+							}
+							site.entryDepth = row.value("entryDepth", site.entryDepth);
+							site.enemyPrefabPath = row.value("enemyPrefabPath", std::string{});
+							component.gameFlowAmbushSites.push_back(std::move(site));
+						}
+					}
 					if (const auto policy = value.find("milestoneSpawnPolicy"); policy != value.end()) {
 						if (!policy->is_string()) throw json::type_error::create(302, "FlowPreparation:MilestoneSpawnPolicy", &*policy);
 						component.gameFlowMilestoneSpawnPolicy = policy->get<std::string>();
@@ -4006,6 +4192,8 @@ namespace {
 								for (const json& sourceWave : *waves) {
 									if (!sourceWave.is_object()) continue;
 									phase.waves.push_back({ sourceWave.value("spawnerEntityId", uint64_t{}), sourceWave.value("count", 1) });
+									if (const auto point = sourceWave.find("spawnPointId"); point != sourceWave.end())
+										phase.waves.back().spawnPointId = ReadSpawnPointId(*point, "FlowPreparation:WaveReference");
 								}
 							}
 							component.gameFlowPhases.push_back(std::move(phase));
@@ -4252,6 +4440,20 @@ namespace {
 							static_cast<float>(std::clamp(number, 0.0, 1.0));
 					}
 				}
+				if (const auto inset = value.find("buildingFadeFocusInset");
+					inset != value.end() && inset->is_number()) {
+					const double distance = inset->get<double>();
+					if (std::isfinite(distance) && distance >= 0.0 && distance <= kFloatMax) {
+						component.thirdPersonBuildingFadeFocusInset = static_cast<float>(distance);
+					}
+				}
+				if (const auto halfWidth = value.find("buildingFadeRayHalfWidth");
+					halfWidth != value.end() && halfWidth->is_number()) {
+					const double width = halfWidth->get<double>();
+					if (std::isfinite(width) && width >= 0.0 && width <= kFloatMax) {
+						component.thirdPersonBuildingFadeRayHalfWidth = static_cast<float>(width);
+					}
+				}
 				component.thirdPersonOcclusionPullInSmoothTime = (std::max)(
 					value.value(
 						"occlusionPullInSmoothTime",
@@ -4424,6 +4626,8 @@ namespace {
 					component.physicsFreezePositionZ
 				);
 				if (component.type == "OBBCollider") {
+					const auto generated = value.find("meshApproxGenerated");
+					component.meshApproxGenerated = generated != value.end() && generated->is_boolean() && generated->get<bool>();
 					if (value.contains("offset")) {
 						component.colliderOffset = JsonToVector(
 							value.at("offset"),
@@ -5488,6 +5692,10 @@ namespace {
 					component.hitBoxKnockback = value.value(
 						"knockback", component.hitBoxKnockback
 					);
+					if (auto stun = value.find("playerHitStunSeconds"); stun != value.end()) {
+						if (!stun->is_number()) throw json::type_error::create(302, "EnemyCharge:PlayerHitStun", &*stun);
+						component.hitBoxPlayerHitStunSeconds = stun->get<float>();
+					}
 					component.hitBoxVerticalKnockback = (std::max)(
 						value.value("verticalKnockback", component.hitBoxVerticalKnockback),
 						0.0f
@@ -5788,6 +5996,10 @@ namespace {
 					component.enemyAttackRange = value.value(
 						"attackRange", component.enemyAttackRange
 					);
+					if (auto reward = value.find("killRewardMode"); reward != value.end()) {
+						if (!reward->is_string()) throw json::type_error::create(302, "EnemyCharge:KillReward", &*reward);
+						component.enemyKillRewardMode = reward->get<std::string>();
+					}
 					component.enemyMoveSpeed = value.value(
 						"moveSpeed", component.enemyMoveSpeed
 					);
@@ -5852,6 +6064,10 @@ namespace {
 					);
 				}
 				if (component.type == "EnemySpawner") {
+					if (const auto points = value.find("spawnPoints"); points != value.end()) {
+						if (!points->is_array()) throw json::type_error::create(302, "SpawnPreparation:PointSettings", &*points);
+						for (const auto& row : *points) component.enemySpawnerSpawnPoints.push_back(ReadEnemySpawnPoint(row));
+					}
 					component.enemySpawnerPrefabPath = value.value(
 						"prefabPath", component.enemySpawnerPrefabPath
 					);
@@ -6889,6 +7105,25 @@ void SceneDocument::SetResolvedVisualBackground(std::shared_ptr<const SceneDocum
 	visualSurfaceFrame_ = resolvedVisualBackground_ ? surfaceFrame : QuaternionTransform{};
 }
 
+void SceneDocument::CollectColliderAuthoringReferences(std::unordered_set<uint64_t>& ids, std::unordered_set<std::string>& names) const {
+	const auto scan = [&](auto&& self, const json& value, std::string_view key) -> void {
+		if (value.is_object()) {
+			for (auto it = value.begin(); it != value.end(); ++it) self(self, it.value(), it.key());
+		} else if (value.is_array()) {
+			for (const auto& item : value) self(self, item, key);
+		} else if (value.is_string()) {
+			const auto& name = value.get_ref<const std::string&>();
+			if (!name.empty()) names.insert(name);
+		} else if (value.is_number_unsigned() && key != "localId" && key != "pointId" && key != "spawnPointId" &&
+			(key.ends_with("Id") || key.ends_with("Ids") || key == "id")) {
+			ids.insert(value.get<uint64_t>());
+		}
+	};
+	for (const auto& entity : GetEntities())
+		for (const auto& component : entity.components) scan(scan, ComponentToJson(component), {});
+	if (visualReference_) ids.insert(visualReference_->shotRootId);
+}
+
 void SceneDocument::Clear(const std::string& sceneName) {
 	contentGeneration_.Renew();
 	sceneName_ = sceneName;
@@ -6930,6 +7165,22 @@ bool SceneDocument::Load(const std::string& filePath) {
 }
 
 bool SceneDocument::Save(const std::string& filePath) {
+	return SaveInternal(filePath, false);
+}
+
+bool SceneDocument::SaveIndependentPrefabCopy(const std::string& filePath) const {
+	if (assetId_.empty() || !IsPrefabDocumentPath(filePath) ||
+		std::count_if(entities_.begin(), entities_.end(), [](const auto& entity) { return !entity.parentId; }) != 1)
+		return false;
+	SceneDocument copy = *this;
+	copy.assetId_ = PrefabAssetRegistry::CreateAssetId();
+	copy.variantBaseAssetId_.clear();
+	copy.variantBasePath_.clear();
+	copy.variantBaseSnapshot_.reset();
+	return copy.SaveInternal(filePath, true);
+}
+
+bool SceneDocument::SaveInternal(const std::string& filePath, bool createOnly) {
 	lastSaveError_.clear();
 	const bool isPrefabDocument = IsPrefabDocumentPath(filePath);
 	if (isPrefabDocument && assetId_.empty()) {
@@ -7246,6 +7497,7 @@ bool SceneDocument::Save(const std::string& filePath) {
 		return false;
 	}
 	std::filesystem::path temporary = target;
+	if (createOnly) temporary += StringUtility::ToPath("." + assetId_);
 	temporary += L".tmp";
 	std::filesystem::path backup = target;
 	backup += L".bak";
@@ -7285,7 +7537,7 @@ bool SceneDocument::Save(const std::string& filePath) {
 		rebasedVariant.MarkClean();
 	}
 
-	if (std::filesystem::exists(target, error) && !error) {
+	if (!createOnly && std::filesystem::exists(target, error) && !error) {
 		std::filesystem::copy_file(
 			target,
 			backup,
@@ -7301,7 +7553,7 @@ bool SceneDocument::Save(const std::string& filePath) {
 	if (!MoveFileExW(
 		temporary.c_str(),
 		target.c_str(),
-		MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+		(createOnly ? 0 : MOVEFILE_REPLACE_EXISTING) | MOVEFILE_WRITE_THROUGH
 	)) {
 		std::filesystem::remove(temporary, error);
 		return false;
@@ -8874,7 +9126,24 @@ namespace {
 			(target.is_object() || (!review && target.is_null()) || (before.is_null() && target.is_null()))) {
 			if (after.contains("externalWeaponReference")) return false;
 			if (target.is_null()) target = json::object();
+			const auto isBreakField = [](std::string_view key) { return key == "weaponBreakMode" || key == "weaponBreakTime"; };
+			const auto breakSetting = [](const json& item) {
+				return json::array({item.value("weaponBreakMode", json()), item.value("weaponBreakTime", json())});
+			};
+			if (before.is_object() && (before.contains("weaponBreakMode") || after.contains("weaponBreakMode"))) {
+				// 同じ競合選択で方式と秒を解決し、Timelineだけが時刻なしで残る組み合わせを避ける。
+				auto setting = breakSetting(target);
+				if (!MergeWeaponValue(breakSetting(before), breakSetting(after), setting, {}, path + "/weaponBreakMode", review, equalIntents))
+					return false;
+				if (setting != breakSetting(target)) {
+					for (const auto& [index, key] : {std::pair{0, "weaponBreakMode"}, std::pair{1, "weaponBreakTime"}}) {
+						if (setting[index].is_null()) target.erase(key);
+						else target[key] = setting[index];
+					}
+				}
+			}
 			if (before.is_object()) for (auto i = before.begin(); i != before.end(); ++i) {
+				if (isBreakField(i.key())) continue;
 				if (after.contains(i.key()) || !target.contains(i.key())) continue;
 				if (review && target.at(i.key()) != i.value()) {
 					const auto choice = review->Decide(path + "/" + i.key(), i.value(), target.at(i.key()), nullptr);
@@ -8884,6 +9153,7 @@ namespace {
 				target.erase(i.key());
 			}
 			for (auto i = after.begin(); i != after.end(); ++i) {
+				if (before.is_object() && isBreakField(i.key())) continue;
 				const auto old = before.is_object() ? before.find(i.key()) : before.end();
 				const auto itemPath = path + "/" + i.key();
 				if (old != before.end() && *old == i.value() && (!review || !review->ContainsIntent(itemPath))) continue;

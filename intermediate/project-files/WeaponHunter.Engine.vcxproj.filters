@@ -84,6 +84,8 @@
     <ClInclude Include="$(CGProjectSourceRoot)engine\base\FullscreenCopy.h"><Filter>Engine</Filter></ClInclude>
     <ClCompile Include="$(CGProjectSourceRoot)engine\base\ImGuiManager.cpp"><Filter>Engine</Filter></ClCompile>
     <ClInclude Include="$(CGProjectSourceRoot)engine\base\ImGuiManager.h"><Filter>Engine</Filter></ClInclude>
+    <ClCompile Include="$(CGProjectSourceRoot)engine\base\MeshColliderAuthoring.cpp"><Filter>Engine</Filter></ClCompile>
+    <ClInclude Include="$(CGProjectSourceRoot)engine\base\MeshColliderAuthoring.h"><Filter>Engine</Filter></ClInclude>
     <ClCompile Include="$(CGProjectSourceRoot)engine\base\PlayerCombatEditor.cpp"><Filter>Engine</Filter></ClCompile>
     <ClInclude Include="$(CGProjectSourceRoot)engine\base\PlayerCombatEditor.h"><Filter>Engine</Filter></ClInclude>
     <ClCompile Include="$(CGProjectSourceRoot)engine\base\PlayerCombatPreview.cpp"><Filter>Engine</Filter></ClCompile>

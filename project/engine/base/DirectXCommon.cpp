@@ -5,6 +5,9 @@
 #include <DirectXTex.h>
 #include "../utility/EditableResourcePath.h"
 #include <cassert>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include "../../externals/DirectXTex/d3dx12.h"
 #pragma comment(lib,"d3d12.lib")
 #pragma comment(lib,"dxgi.lib")
@@ -24,6 +27,23 @@ std::wstring ResolveRuntimePath(const std::wstring& filePath) {
 		std::filesystem::path(filePath)
 	).wstring();
 }
+
+[[noreturn]] void ExitAfterDirectOwnershipFailure(const char* operation, HRESULT error,
+	uint64_t target, uint64_t completed) noexcept {
+	char message[256]{};
+	std::snprintf(message, sizeof(message),
+		"DIRECT resource retention failed at %s (HRESULT %ld, target fence %llu, completed fence %llu).\n",
+		operation, static_cast<long>(error), static_cast<unsigned long long>(target),
+		static_cast<unsigned long long>(completed));
+	try {
+		Logger::Log(std::string(message));
+	} catch (...) {
+		OutputDebugStringA(message);
+		std::fputs(message, stderr);
+		std::fflush(stderr);
+	}
+	std::_Exit(EXIT_FAILURE);
+}
 }
 
 DirectXCommon::~DirectXCommon() {
@@ -31,6 +51,7 @@ DirectXCommon::~DirectXCommon() {
 	commandList.Reset();
 	postDrawRetainedResource_.Reset();
 	postDrawRetainedObjects_.clear();
+	spriteDrawRefs_.clear();
 }
 
 bool DirectXCommon::TryRetainResourceForNextPostDraw(ID3D12Resource* resource) noexcept {
@@ -44,6 +65,61 @@ bool DirectXCommon::TryRetainObjectsForNextPostDraw(std::vector<Microsoft::WRL::
 	for (const auto& object : refs) if (!object) return false;
 	postDrawRetainedObjects_.swap(refs);
 	return true;
+}
+
+bool DirectXCommon::TryRetainSpriteDraw(ID3D12Resource* index, ID3D12Resource* vertices,
+	ID3D12Resource* material, ID3D12Resource* transform) noexcept {
+	if (!commandList || !index || !vertices || !material || !transform) return false;
+	try {
+		auto& refs = spriteDrawRefs_.emplace_back();
+		refs[0] = index;
+		refs[1] = vertices;
+		refs[2] = material;
+		refs[3] = transform;
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
+bool DirectXCommon::TryRetainObjectDraw(ID3D12Resource* primary, ID3D12Resource* secondary,
+	std::span<ID3D12Resource* const> materials, const std::shared_ptr<void>& skin,
+	const std::shared_ptr<void>& model) noexcept {
+	if (!commandList || !primary) return false;
+	const auto buffers = objectDrawBuffers_.size();
+	const auto owners = objectDrawOwners_.size();
+	try {
+		objectDrawBuffers_.emplace_back(primary);
+		if (secondary) objectDrawBuffers_.emplace_back(secondary);
+		for (auto* material : materials) if (material) objectDrawBuffers_.emplace_back(material);
+		if (skin) objectDrawOwners_.push_back(skin);
+		if (model) objectDrawOwners_.push_back(model);
+		return true;
+	} catch (...) {
+		objectDrawBuffers_.resize(buffers);
+		objectDrawOwners_.resize(owners);
+		return false;
+	}
+}
+
+void DirectXCommon::ClearObjectDrawRefs() noexcept {
+	objectDrawBuffers_.clear();
+	objectDrawOwners_.clear();
+	unresolvedObjectDrawFence_ = 0;
+}
+
+void DirectXCommon::ResolveObjectDrawsBeforeSrvShutdown() noexcept {
+	if (objectDrawBuffers_.empty()) return;
+	if (unresolvedObjectDrawFence_) {
+		const uint64_t completed = fence->GetCompletedValue();
+		if (completed != (std::numeric_limits<uint64_t>::max)() &&
+			SUCCEEDED(device->GetDeviceRemovedReason()) && completed < unresolvedObjectDrawFence_) {
+			ExitAfterDirectOwnershipFailure("Object3d shutdown", E_FAIL, unresolvedObjectDrawFence_, completed);
+		}
+	}
+	// 途中同期は復帰前に確認済み。最後の未提出listを捨ててから記述子を返す。
+	commandList.Reset();
+	ClearObjectDrawRefs();
 }
 
 void DirectXCommon::Initialize(WinApp* winApp){
@@ -79,37 +155,21 @@ void DirectXCommon::Initialize(WinApp* winApp){
 	DXCCompilerGenerate();
 
 #ifdef _DEBUG
-	ID3D12InfoQueue* infoQueue = nullptr;
-	if(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&infoQueue)))){
-		// ヤバイエラー時に止まる
+	if (Microsoft::WRL::ComPtr<ID3D12InfoQueue> infoQueue;
+		SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(infoQueue.GetAddressOf())))) {
 		infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, true);
-		// エラー時に止まる
 		infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, true);
 
-		//リソースのログを知りたいのでコメントアウト
-		//// 警告時に止まる
-		//infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, true);
-
-
-		// 解放
-		infoQueue->Release();
-
-		// 抑制するメッセージのID
+		// DXGIとD3D12のデバッグレイヤーを併用する場合の既存フィルター。
 		D3D12_MESSAGE_ID denyIds[] = {
-			// Windows11でのDXGIデバッグレイヤーとDX12デバッグレイヤーの相互作用バグによるエラーメッセージ
-			// https://stackoverflow.com/questions/69805245/directx-12-application-is-crashing-in-windows-11
 			D3D12_MESSAGE_ID_RESOURCE_BARRIER_MISMATCHING_COMMAND_LIST_TYPE
 		};
-
-		// 抑制するレベル
 		D3D12_MESSAGE_SEVERITY severities[] = { D3D12_MESSAGE_SEVERITY_INFO };
 		D3D12_INFO_QUEUE_FILTER filter{};
 		filter.DenyList.NumIDs = _countof(denyIds);
 		filter.DenyList.pIDList = denyIds;
 		filter.DenyList.NumSeverities = _countof(severities);
 		filter.DenyList.pSeverityList = severities;
-
-		// 指定したメッセージの表示を抑制する
 		infoQueue->PushStorageFilter(&filter);
 	}
 #endif
@@ -155,13 +215,18 @@ void DirectXCommon::PreDraw(){
 
 DirectFrameResult DirectXCommon::PostDraw() {
 	constexpr auto removedFence = (std::numeric_limits<uint64_t>::max)();
+	const bool hasRetainedDraws = !spriteDrawRefs_.empty() || !objectDrawBuffers_.empty();
 	DirectFrameResult result;
 	const auto fail = [&](HRESULT error, const char* operation) {
 		result.error = error;
 		result.failedOperation = operation;
 		// ゲーム側が粒子やheapを解放する前に、実行されないlistの参照を捨てる。
-		if (result.gpuState == DirectFrameGpuState::NotSubmitted || result.gpuState == DirectFrameGpuState::DeviceRemoved)
+		if (result.gpuState == DirectFrameGpuState::NotSubmitted || result.gpuState == DirectFrameGpuState::DeviceRemoved) {
 			commandList.Reset();
+			// このlistが未提出なら、以前の中間提出は同期側で完了を確認済み。
+			if (result.gpuState == DirectFrameGpuState::NotSubmitted) spriteDrawRefs_.clear();
+			ClearObjectDrawRefs();
+		}
 		return result;
 	};
 	const auto submittedFailure = [&](HRESULT error, const char* operation) {
@@ -172,10 +237,11 @@ DirectFrameResult DirectXCommon::PostDraw() {
 	};
 
 	// UINT64_MAXはdevice除去の通知に使われるため、提出前にFence値を確認する。
-	if (fenceValue >= removedFence - 1) {
+	const uint64_t lastFence = (std::max)(fenceValue, recoveredDirectFence_);
+	if (lastFence >= removedFence - 1) {
 		return fail(E_FAIL, "DIRECT fence value allocation");
 	}
-	const uint64_t submittedFence = fenceValue + 1;
+	const uint64_t submittedFence = lastFence + 1;
 	barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
 	barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
 	commandList->ResourceBarrier(1, &barrier);
@@ -184,6 +250,7 @@ DirectFrameResult DirectXCommon::PostDraw() {
 
 	ID3D12CommandList* commandLists[] = { commandList.Get() };
 	commandQueue->ExecuteCommandLists(1, commandLists);
+	if (!objectDrawBuffers_.empty()) unresolvedObjectDrawFence_ = submittedFence;
 	result.gpuState = DirectFrameGpuState::Unconfirmed;
 
 	const HRESULT presentResult = swapChain->Present(1, 0);
@@ -206,16 +273,19 @@ DirectFrameResult DirectXCommon::PostDraw() {
 		if (FAILED(hr)) {
 			waitError = hr;
 			waitOperation = "DIRECT fence SetEventOnCompletion";
+			completed = fence->GetCompletedValue();
 		} else {
-			const DWORD wait = WaitForSingleObject(fenceEvent, INFINITE);
-			if (wait != WAIT_OBJECT_0) {
-				const DWORD lastError = wait == WAIT_FAILED ? GetLastError() : 0;
-				waitError = lastError ? HRESULT_FROM_WIN32(lastError) : E_FAIL;
-				waitOperation = "DIRECT fence wait";
-			}
+			do {
+				const DWORD wait = WaitForSingleObject(fenceEvent, INFINITE);
+				if (wait != WAIT_OBJECT_0) {
+					const DWORD lastError = wait == WAIT_FAILED ? GetLastError() : 0;
+					waitError = lastError ? HRESULT_FROM_WIN32(lastError) : E_FAIL;
+					waitOperation = "DIRECT fence wait";
+				}
+				// イベントの結果とは別に、同じ提出のFence実値で完了を証明する。
+				completed = fence->GetCompletedValue();
+			} while (hasRetainedDraws && !waitOperation && completed < submittedFence);
 		}
-		// イベントの結果とは別に、同じ提出のFence実値で完了を証明する。
-		completed = fence->GetCompletedValue();
 	}
 	if (completed == removedFence) {
 		result.gpuState = DirectFrameGpuState::DeviceRemoved;
@@ -228,17 +298,20 @@ DirectFrameResult DirectXCommon::PostDraw() {
 	result.gpuState = DirectFrameGpuState::Completed;
 	result.completedFence = completed;
 	// Present/Reset失敗でも、同じ提出の完了確認後なら保持を解ける。
-	// 未提出・device除去・完了不明のreturnでは保持したまま終了する。
+	// device除去・完了不明では、この完了分岐を通らない。
 	postDrawRetainedResource_.Reset();
 	postDrawRetainedObjects_.clear();
+	spriteDrawRefs_.clear();
+	ClearObjectDrawRefs();
 
 	// ここからの失敗でも、この提出のGPU完了証跡は保持する。
 	if (FAILED(presentResult)) return fail(presentResult, "Present");
-	if (waitOperation) return fail(waitError, waitOperation);
+	if (waitOperation && !hasRetainedDraws) return fail(waitError, waitOperation);
 	hr = commandAllocator->Reset();
 	if (FAILED(hr)) return fail(hr, "DIRECT allocator Reset");
 	hr = commandList->Reset(commandAllocator, nullptr);
 	if (FAILED(hr)) return fail(hr, "DIRECT command list Reset");
+	++spriteDrawEpoch_;
 	return result;
 }
 
@@ -499,13 +572,17 @@ void DirectXCommon::DXCCompilerGenerate(){
 }
 
 void DirectXCommon::ExecuteCommandListAndWait(){
+	if (!spriteDrawRefs_.empty() || !objectDrawBuffers_.empty()) {
+		ExecuteRetainingListAndWait();
+		return;
+	}
 	HRESULT hr = commandList->Close();
 	assert(SUCCEEDED(hr));
 
 	ID3D12CommandList* lists[] = { commandList.Get() };
 	commandQueue->ExecuteCommandLists(1, lists);
 
-	++fenceValue;
+	fenceValue = (std::max)(fenceValue, recoveredDirectFence_) + 1;
 	commandQueue->Signal(fence.Get(), fenceValue);
 
 	if(fence->GetCompletedValue() < fenceValue){
@@ -517,6 +594,60 @@ void DirectXCommon::ExecuteCommandListAndWait(){
 	assert(SUCCEEDED(hr));
 	hr = commandList->Reset(commandAllocator, nullptr);
 	assert(SUCCEEDED(hr));
+}
+
+void DirectXCommon::ExecuteRetainingListAndWait() {
+	constexpr uint64_t removedFence = (std::numeric_limits<uint64_t>::max)();
+	// void呼出元に戻ると転送中間資源の解放や次の記録が進む。
+	const auto fail = ExitAfterDirectOwnershipFailure;
+
+	const uint64_t lastFence = (std::max)(fenceValue, recoveredDirectFence_);
+	if (lastFence >= removedFence - 1) fail("fence value allocation before submit", E_FAIL, 0, 0);
+	const uint64_t target = lastFence + 1;
+	HRESULT hr = commandList->Close();
+	if (FAILED(hr)) {
+		commandList.Reset();
+		fail("command list Close before submit", hr, target, 0);
+	}
+	ID3D12CommandList* lists[] = {commandList.Get()};
+	commandQueue->ExecuteCommandLists(1, lists);
+
+	const HRESULT signalResult = commandQueue->Signal(fence.Get(), target);
+	if (SUCCEEDED(signalResult)) fenceValue = target;
+	const char* operation = FAILED(signalResult) ? "queue Signal" : "fence completion verification";
+	HRESULT error = FAILED(signalResult) ? signalResult : E_FAIL;
+	uint64_t completed = fence->GetCompletedValue();
+	if (SUCCEEDED(signalResult) && completed != removedFence && completed < target) {
+		hr = fence->SetEventOnCompletion(target, fenceEvent);
+		if (FAILED(hr)) {
+			operation = "fence SetEventOnCompletion";
+			error = hr;
+			completed = fence->GetCompletedValue();
+		} else {
+			do {
+				const DWORD wait = WaitForSingleObject(fenceEvent, INFINITE);
+				if (wait != WAIT_OBJECT_0) {
+					const DWORD code = wait == WAIT_FAILED ? GetLastError() : 0;
+					operation = "fence wait";
+					error = code ? HRESULT_FROM_WIN32(code) : E_FAIL;
+				}
+				// 古いイベント通知は、今回のFenceの完了証跡に使わない。
+				completed = fence->GetCompletedValue();
+				if (wait != WAIT_OBJECT_0) break;
+			} while (completed < target);
+		}
+	}
+	if (completed == removedFence) fail("device removed", DXGI_ERROR_DEVICE_REMOVED, target, completed);
+	hr = device->GetDeviceRemovedReason();
+	if (FAILED(hr)) fail("device removed", hr, target, completed);
+	if (completed < target) fail(operation, error, target, completed);
+	if (FAILED(signalResult)) recoveredDirectFence_ = target;
+
+	hr = commandAllocator->Reset();
+	if (FAILED(hr)) fail("allocator Reset", hr, target, completed);
+	hr = commandList->Reset(commandAllocator, nullptr);
+	if (FAILED(hr)) fail("command list Reset", hr, target, completed);
+	// 中間提出の完了後も、残りの主描画が同じepochを使うため保持はPostDrawに任せる。
 }
 
 Microsoft::WRL::ComPtr<IDxcBlob> DirectXCommon::CompileShader(const std::wstring& filePath, const wchar_t* profile) {
@@ -677,8 +808,10 @@ ID3D12Resource* DirectXCommon::UploadTextureData(const Microsoft::WRL::ComPtr <I
 	uint64_t intermediateSize =
 		GetRequiredIntermediateSize(texture.Get(), 0, subresourceCount);
 
-	Microsoft::WRL::ComPtr<ID3D12Resource> intermediateResource =
-		CreateBufferResource(intermediateSize);
+	Microsoft::WRL::ComPtr<ID3D12Resource> intermediateResource;
+	if (!TryCreateBufferResource(intermediateSize, intermediateResource)) {
+		return nullptr;
+	}
 
 	// 3. 中間バッファ → テクスチャ へのコピーコマンドを登録
 	UpdateSubresources(
@@ -700,8 +833,7 @@ ID3D12Resource* DirectXCommon::UploadTextureData(const Microsoft::WRL::ComPtr <I
 
 	commandList->ResourceBarrier(1, &barrier);
 
-	// 中間リソースを呼び出し元に返す
-	// Detach で ComPtr から所有権を手放し、生ポインタだけ返す
+	// 呼び出し元に所有権を移し、同期転送の完了まで中間バッファを保持させる。
 	return intermediateResource.Detach();
 
 }

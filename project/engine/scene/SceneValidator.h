@@ -34,6 +34,8 @@ struct SceneValidationIssue {
 
 class SceneValidator final {
 public:
+	// 地点のPrefab選択と開始前検証でルート・体当たり参照を照合する。報酬方式は成功時に返す。
+	static bool IsAmbushEnemyPrefab(const std::string& reference, bool& guaranteed);
 	// Editorと選択Runtimeが同じ参照/Writer/候補pool制約を使用。空文字は正常。
 	static std::string UpgradeSelectionIssue(const SceneDocument& document, uint64_t panelId,
 		const std::vector<SceneUpgradePoolEntry>* pool = nullptr);
@@ -52,7 +54,7 @@ public:
 	// 比率は既存のSphere形状評価と同じ制約を使う。空文字列は正常。
 	static const char* SpearSphereAxisIssue(const SceneDocument&, const SceneEntity&, const SceneComponent&,
 		const SceneAttackDefinition&, const Vector3&);
-	// 分散方式の候補は参照条件だけを確認し、枠・初期数はDirectorの設定と合わせて検証する。
+	// 候補の全地点が開幕スポナーとして使えるかを返す。分散の群予算・上限はDirector側で検証する。
 	static bool IsKillMilestoneOpeningSpawner(const SceneDocument&, const SceneEntity&, bool distributed = false);
 	// editedId指定時は選択した参照の妥当性だけを確認し、残りの未設定項目は許容する。
 	static const char* GameCameraOptionsIssue(const SceneDocument&, const SceneEntity&, const SceneComponent&, uint64_t editedId = 0);

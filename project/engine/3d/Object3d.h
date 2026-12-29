@@ -1,6 +1,7 @@
 // 役割: モデルインスタンスのTransform、材質、Animation状態、描画を管理する。
 #pragma once
 #include <optional>
+#include <array>
 #include "../scene/SceneRuntimePreparation.h"
 #include <cstdint>
 #include <string>
@@ -8,6 +9,7 @@
 #include <sstream>
 #include <cassert>
 #include <memory>
+#include <span>
 #include <vector>
 #include "../math/Vector2.h"
 #include "../math/Vector3.h"
@@ -64,6 +66,13 @@ private://インナークラス
 	};
 
 public: //公開メンバ関数
+	// Sceneの親・物理・Bindingが実体と内部Transformを借りる。
+	Object3d() = default;
+	Object3d(const Object3d&) = delete;
+	Object3d& operator=(const Object3d&) = delete;
+	Object3d(Object3d&&) = delete;
+	Object3d& operator=(Object3d&&) = delete;
+
 	struct MaterialOverride {
 		std::string materialName;
 		bool enabled = false;
@@ -132,7 +141,8 @@ public: //公開メンバ関数
 	RuntimePrepareStep StepPreparedInitialize(SceneRuntimePrepareBudget& remaining, std::string& diagnostic);
 	bool TrySetPreparedEnvironmentMap(const std::string& publishedKey, float coefficient);
 	bool TrySetPreparedMaterialOverrides(const std::vector<MaterialOverride>& resolvedOverrides);
-	void Initialize(Object3dCommon* object3dCommon);
+	// 基本CBが揃った時だけ成功する。失敗した個体を更新・公開しない。
+	bool Initialize(Object3dCommon* object3dCommon);
 	//更新
 	void Update();
 	void UpdateAnimation(float deltaTime);
@@ -163,7 +173,10 @@ public: //公開メンバ関数
 		float axisLength = 0.08f
 	) const;
 	//setter
-	void SetModel(Model* model);
+	// 一致するoverrideの画像も揃った場合にだけモデル状態を交換する。nullptrは明示的な解除。
+	bool SetModel(Model* model, std::span<const MaterialOverride> overrides = {});
+	// 通常キャッシュに属さない破片のModelだけ、借用先を描画完了まで保持できるようにする。
+	void SetFractureModelOwner(const std::shared_ptr<Model>& owner);
 	// setter
 	void SetScale(const Vector3& scale){ transform.scale = scale; }
 	void SetRotate(const Vector3& rotate){
@@ -173,7 +186,7 @@ public: //公開メンバ関数
 	void SetRotateQuaternion(const Quaternion& rotate);
 	void ClearRotateQuaternion() { transform.useQuaternionRotation = false; }
 	void SetTranslate(const Vector3& translate){transform.translate = translate;}
-	void SetModel(const std::string& filePath);
+	bool SetModel(const std::string& filePath, std::span<const MaterialOverride> overrides = {});
 	void SetCamera(Camera* camera){ this->camera = camera; }
 	void SetParent(const Object3d* parent) { parent_ = parent; }
 	// ワールド空間の描画補正。論理World/骨参照/親子Transformには適用しない。
@@ -297,12 +310,15 @@ private: //非公開メンバ関数
 	void DrawInternal(bool editorGhost, float coverage, std::optional<Object3dCommon::OcclusionPass> occlusion = {},
 		bool tag = false, MainMaterialPass materialPass = MainMaterialPass::Normal, float afterimageOpacity = 0.0f);
 
-	//座標変換行列用リソース作成関数
-	void CreateTransformationMatrixResource();
-
-	void CreateCameraResource();
-	void CreateShadowTransformationMatrixResource();
-	void CreateMaterialResources();
+	struct ColorConstants {
+		Microsoft::WRL::ComPtr<ID3D12Resource> transform, camera;
+		TransformationMatrix* transformData = nullptr;
+		CameraForGPU* cameraData = nullptr;
+		TransformationMatrix transformValue{};
+		CameraForGPU cameraValue{};
+	};
+	const ColorConstants* PrepareColorConstants();
+	bool CreateBaseResources(Object3dCommon& common, CameraForGPU initialCamera);
 	void UpdateMaterialResources();
 	void UpdateMaterialResource(size_t index);
 	void UpdateAnimationPose();
@@ -310,11 +326,14 @@ private: //非公開メンバ関数
 	void DispatchSkinningIfNeeded();
 	void UpdateInternal();
 private://メンバ変数
-	// 通常Objectの既存所有契約には触れず、Replayのraw aliasだけを所有する。
-	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> replayResources_;
+	// 変換・カメラ・影の基本CBと、モデル交換単位の個体材質を別々に所有する。
+	std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> baseResources_;
+	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> materialOwners_;
+	std::vector<ColorConstants> colorConstants_;
+	uint64_t colorEpoch_ = 0;
+	size_t usedColorConstants_ = 0;
 	bool replayPoseActive_ = false;
 	int preparedStage_ = 0;
-	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> preparedResources_;
 	std::size_t preparedMaterialIndex_ = 0;
 	Transform transform;
 	Matrix4x4 objectWorldMatrix_ = MakeIdentity4x4();
@@ -326,21 +345,18 @@ private://メンバ変数
 	Object3dCommon* object3dCommon = nullptr;
 
 
-	//バッファリソース
-	ID3D12Resource* transformationMatrixResource = nullptr;
-	//バッファリソース内のデータおw指すポインタ
+	// 基本CBにMapした書込先。
 	TransformationMatrix* transformationMatrixData = nullptr;
-	ID3D12Resource* shadowTransformationMatrixResource = nullptr;
 	ShadowTransformationMatrix* shadowTransformationMatrixData = nullptr;
 
 	//見た目用のモデル
 	Model* model = nullptr;
+	std::shared_ptr<Model> fractureModelOwner_;
 	Skeleton skeleton_{};
-	std::unique_ptr<SkinCluster> skinCluster_;
+	std::shared_ptr<SkinCluster> skinCluster_;
 	//カメラ
 	Camera* camera = nullptr;
 
-	ID3D12Resource* cameraResource = nullptr;
 	CameraForGPU* cameraData = nullptr;
 	std::vector<MaterialSlotResource> materialSlots_;
 	std::vector<ID3D12Resource*> materialResourcesForDraw_;

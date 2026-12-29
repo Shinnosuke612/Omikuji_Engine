@@ -2178,18 +2178,23 @@ ScenePreparePumpResult SceneManager::PumpPreparationTransaction(const ScenePrepa
 					}
 				}
 				if (const auto* spawner = SceneEntityQuery::FindEnabledComponent(entity, "EnemySpawner");
-					spawner && !spawner->enemySpawnerPrefabPath.empty() && SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) {
-					// 有限ウェーブから開始するSpawnerも対象なので、autoStartでは絞らない。
-					std::error_code error;
-					const auto resolved = std::filesystem::absolute(EditableResourcePath::ResolveResource(
-						StringUtility::ToPath(spawner->enemySpawnerPrefabPath)), error);
-					if (error) {
-						job.ReportSpawnerPrefetchDeferred(spawner->enemySpawnerPrefabPath, "Prefab path could not be resolved");
-					} else {
+					spawner && SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) {
+					// 旧原点を選ぶWaveと各座標行が別のPrefabを使える。autoStartに関係なく一度ずつ先読みする。
+					const auto addSpawnerPrefab = [&](const std::string& prefabPath) {
+						if (prefabPath.empty()) return;
+						std::error_code error;
+						const auto resolved = std::filesystem::absolute(EditableResourcePath::ResolveResource(
+							StringUtility::ToPath(prefabPath)), error);
+						if (error) {
+							job.ReportSpawnerPrefetchDeferred(prefabPath, "Prefab path could not be resolved");
+							return;
+						}
 						auto path = StringUtility::ToUtf8(resolved.lexically_normal());
 						if (std::find(job.spawnerPrefabPaths.begin(), job.spawnerPrefabPaths.end(), path) == job.spawnerPrefabPaths.end())
 							job.spawnerPrefabPaths.push_back(std::move(path));
-					}
+					};
+					addSpawnerPrefab(spawner->enemySpawnerPrefabPath);
+					for (const auto& point : spawner->enemySpawnerSpawnPoints) addSpawnerPrefab(point.prefabPath);
 				}
 				if (!job.environmentFound && SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) {
 					if (const auto* environment = SceneEntityQuery::FindEnabledComponent(entity, "Environment")) {

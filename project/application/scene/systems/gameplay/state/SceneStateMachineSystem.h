@@ -51,6 +51,7 @@ public:
 	bool IsInputTriggered(const std::string& inputName) const;
 	bool HasMoveInput() const;
 	bool IsGuardHeld() const { return guardHeld_; }
+	bool IsInputHitStunned() const { return inputHitStunned_; }
 	bool IsFinishingBrokenWeaponAttack() const { return finishBrokenWeapon_; }
 	bool UsesPickupWeapon() const { return usesWeaponPickup_; }
 	// 装備枝の定義と必須参照の両方を確認し、旧武器の攻撃を選ばない。
@@ -122,6 +123,7 @@ private:
 	bool usesWeaponPickup_ = false, finishBrokenWeapon_ = false;
 	uint64_t equippedWeaponId_ = 0;
 	bool guardHeld_ = false, guardOwnsRight_ = false;
+	bool inputHitStunned_ = false;
 	Vector3 playerMoveInput_{};
 	std::string comboEntryInput_;
 	bool preserveAttackOnExit_ = false;
@@ -136,6 +138,7 @@ public:
 	virtual void Update(StateContext&, float deltaTime) = 0;
 	virtual void Exit(StateContext&) {}
 	virtual void SuspendComboInput(bool) {}
+	virtual void DiscardComboReservation() {}
 	virtual void CollectSkippedHitWindows(StateContext&, std::vector<SceneSkippedAttackWindow>&) const {}
 };
 
@@ -173,7 +176,8 @@ public:
 		const std::unordered_set<uint64_t>& blockedEntityIds = {},
 		bool acceptGameplayInput = true,
 		const SceneRunUpgradeModifiers& upgrades = {},
-		SceneParticleMovementObservation* movement = nullptr
+		SceneParticleMovementObservation* movement = nullptr,
+		uint64_t inputHitStunnedOwner = 0
 	);
 	bool RequestState(uint64_t entityId, const std::string& stateName);
 	const std::string* GetCurrentState(uint64_t entityId) const;
@@ -181,6 +185,8 @@ public:
 	bool OwnsLocomotionPose(const SceneDocument& document, uint64_t entityId) const;
 	// Stop中は離しだけを観測。入力所有を失う場合は新形式の予約も破棄する。
 	void SuspendComboInput(bool discard);
+	// 当該個体の未開始派生だけを破棄し、現在の攻撃や外部反応の要求は維持する。
+	void DiscardComboReservation(uint64_t owner);
 	void CollectLegacySkippedHitWindows(SceneDocument& document, SceneAttackRunnerSystem& attacks,
 		ScenePrefabAnimationSystem& animations, const std::unordered_set<uint64_t>& blocked,
 		std::vector<SceneSkippedAttackWindow>& skipped);

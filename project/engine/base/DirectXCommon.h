@@ -11,6 +11,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -46,6 +48,16 @@ public:
 	bool TryRetainResourceForNextPostDraw(ID3D12Resource* resource) noexcept;
 	// 同じslotへ全参照を原子的に受付。成功時だけrefsを消費し、完了またはlist破棄まで保持する。
 	bool TryRetainObjectsForNextPostDraw(std::vector<Microsoft::WRL::ComPtr<IUnknown>>& refs) noexcept;
+	// 主DIRECTの記録専用。IBとViewの3本をまとめて保持し、同期提出を挟んでもepochは据え置く。
+	bool TryRetainSpriteDraw(ID3D12Resource* index, ID3D12Resource* vertices,
+		ID3D12Resource* material, ID3D12Resource* transform) noexcept;
+	uint64_t GetSpriteDrawEpoch() const noexcept { return spriteDrawEpoch_; }
+	// 主DIRECTで実際に使うCBと、その描画が借りるCluster／破片Modelをまとめて保持する。
+	bool TryRetainObjectDraw(ID3D12Resource* primary, ID3D12Resource* secondary,
+		std::span<ID3D12Resource* const> materials, const std::shared_ptr<void>& skin,
+		const std::shared_ptr<void>& model) noexcept;
+	// SrvManagerが生きている間に、記述子を所有する描画参照を解決する。
+	void ResolveObjectDrawsBeforeSrvShutdown() noexcept;
 	//初期化
 	void Initialize(WinApp* winApp);
 	//描画前処理
@@ -122,6 +134,15 @@ public:
 private:
 	Microsoft::WRL::ComPtr<ID3D12Resource> postDrawRetainedResource_;
 	std::vector<Microsoft::WRL::ComPtr<IUnknown>> postDrawRetainedObjects_;
+	std::vector<std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 4>> spriteDrawRefs_;
+	uint64_t spriteDrawEpoch_ = 1;
+	// Signalが失敗を返しても実値で確認できた番号を、次回のSignalに再利用しない。
+	uint64_t recoveredDirectFence_ = 0;
+	void ExecuteRetainingListAndWait();
+	void ClearObjectDrawRefs() noexcept;
+	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> objectDrawBuffers_;
+	std::vector<std::shared_ptr<void>> objectDrawOwners_;
+	uint64_t unresolvedObjectDrawFence_ = 0;
 	//コマンド関連
 	ID3D12CommandQueue* commandQueue;//コマンドキュー
 	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commandList;//コマンドリスト

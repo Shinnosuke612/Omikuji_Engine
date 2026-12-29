@@ -13,8 +13,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <exception>
-#include <type_traits>
 #include <utility>
 
 namespace {
@@ -35,18 +35,56 @@ bool IsSameColor(const Vector4& left, const Vector4& right) {
 
 } // namespace
 
-void Object3d::Initialize(Object3dCommon* object3dCommon){
-	this->object3dCommon = object3dCommon;
+namespace {
+template<class T>
+bool CreateMappedObjectBuffer(DirectXCommon& dx, Microsoft::WRL::ComPtr<ID3D12Resource>& buffer, T*& data) {
+	Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
+	void* mapped = nullptr;
+	if (!dx.TryCreateBufferResource(sizeof(T), candidate) || !candidate ||
+		FAILED(candidate->Map(0, nullptr, &mapped)) || !mapped) return false;
+	buffer = std::move(candidate);
+	data = static_cast<T*>(mapped);
+	return true;
+}
+}
 
-	CreateTransformationMatrixResource();
-	CreateCameraResource();
-	CreateShadowTransformationMatrixResource();
-	environmentTextureFilePath_ = "resources/rostock_laage_airport_4k.dds";
-	TextureManager::GetInstance()->LoadTexture(environmentTextureFilePath_);
+bool Object3d::CreateBaseResources(Object3dCommon& common, CameraForGPU initialCamera) {
+	auto* dx = common.GetDxCommon();
+	if (!dx) return false;
+	decltype(baseResources_) buffers;
+	TransformationMatrix* transformData = nullptr;
+	CameraForGPU* viewData = nullptr;
+	ShadowTransformationMatrix* shadowData = nullptr;
+	if (!CreateMappedObjectBuffer(*dx, buffers[0], transformData) ||
+		!CreateMappedObjectBuffer(*dx, buffers[1], viewData) ||
+		!CreateMappedObjectBuffer(*dx, buffers[2], shadowData)) return false;
+	*transformData = {MakeIdentity4x4(), MakeIdentity4x4()};
+	*viewData = initialCamera;
+	*shadowData = {MakeIdentity4x4()};
+	baseResources_ = std::move(buffers);
+	transformationMatrixData = transformData;
+	cameraData = viewData;
+	shadowTransformationMatrixData = shadowData;
+	return true;
+}
 
-	//Transform変数を作る
+bool Object3d::Initialize(Object3dCommon* common) {
+	if (object3dCommon || !common || !CreateBaseResources(*common, {{0,0,-10}, 0})) return false;
+	try {
+		environmentTextureFilePath_ = "resources/rostock_laage_airport_4k.dds";
+		TextureManager::GetInstance()->LoadTexture(environmentTextureFilePath_);
+	} catch (const std::exception&) {
+		baseResources_ = {};
+		transformationMatrixData = nullptr;
+		cameraData = nullptr;
+		shadowTransformationMatrixData = nullptr;
+		return false;
+	}
+
 	transform = { {1.0f,1.0f,1.0f},{0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f} };
-	this->camera = object3dCommon->GetDefaultCamera();
+	camera = common->GetDefaultCamera();
+	object3dCommon = common;
+	return true;
 }
 
 bool Object3d::BeginPreparedInitialize(Object3dCommon& common, Camera& candidateCamera,
@@ -59,7 +97,7 @@ bool Object3d::BeginPreparedInitialize(Object3dCommon& common, Camera& candidate
 	}
 	try {
 		const size_t count = preparedModel ? preparedModel->GetMaterialSlots().size() : 0;
-		preparedResources_.resize(3 + count);
+		materialOwners_.resize(count);
 		materialSlots_.resize(count);
 		materialResourcesForDraw_.resize(count);
 		materialTexturesForDraw_.resize(count);
@@ -87,21 +125,16 @@ RuntimePrepareStep Object3d::StepPreparedInitialize(SceneRuntimePrepareBudget& r
 		return Step::Failed;
 	}
 	if (!remaining.maxCopyBytes) return Step::Pending;
-	// preparedResources_ owns buffers; existing draw fields are borrowed aliases.
-	const auto prepare = [&](size_t slot, auto*& data, size_t bytes) {
-		auto& resource = preparedResources_[slot];
+	// 確保後にコピー予算が足りなければ、同じバッファを次回へ持ち越す。
+	const auto prepare = [&](auto& resource, auto*& data, size_t bytes) {
 		if (!resource) {
 			if (!remaining.maxResourceCreates) return false;
 			--remaining.maxResourceCreates;
-			void* mapped = nullptr;
-			D3D12_RANGE readRange{0, 0};
-			if (!object3dCommon->GetDxCommon()->TryCreateBufferResource(bytes, resource) || !resource ||
-				FAILED(resource->Map(0, &readRange, &mapped)) || !mapped) {
+			if (!CreateMappedObjectBuffer(*object3dCommon->GetDxCommon(), resource, data)) {
 				preparedStage_ = -1;
 				diagnostic = "Failed to create or map a prepared Object3d buffer.";
 				return false;
 			}
-			data = static_cast<std::remove_reference_t<decltype(*data)>*>(mapped);
 		}
 		if (remaining.maxCopyBytes < bytes) return false;
 		remaining.maxCopyBytes -= bytes;
@@ -110,26 +143,24 @@ RuntimePrepareStep Object3d::StepPreparedInitialize(SceneRuntimePrepareBudget& r
 	const auto pendingOrFailed = [&] { return preparedStage_ < 0 ? Step::Failed : Step::Pending; };
 	switch (preparedStage_) {
 	case 1:
-		if (!prepare(0, transformationMatrixData, sizeof(TransformationMatrix))) return pendingOrFailed();
-		transformationMatrixResource = preparedResources_[0].Get();
+		if (!prepare(baseResources_[0], transformationMatrixData, sizeof(TransformationMatrix))) return pendingOrFailed();
 		*transformationMatrixData = {MakeIdentity4x4(), MakeIdentity4x4()};
 		break;
 	case 2:
-		if (!prepare(1, cameraData, sizeof(CameraForGPU))) return pendingOrFailed();
-		cameraResource = preparedResources_[1].Get();
+		if (!prepare(baseResources_[1], cameraData, sizeof(CameraForGPU))) return pendingOrFailed();
 		*cameraData = {{0,0,-10}, 0};
 		break;
 	case 3:
-		if (!prepare(2, shadowTransformationMatrixData, sizeof(ShadowTransformationMatrix))) return pendingOrFailed();
-		shadowTransformationMatrixResource = preparedResources_[2].Get();
+		if (!prepare(baseResources_[2], shadowTransformationMatrixData, sizeof(ShadowTransformationMatrix))) return pendingOrFailed();
 		*shadowTransformationMatrixData = {MakeIdentity4x4()};
 		break;
 	case 4:
 		if (preparedMaterialIndex_ < materialSlots_.size()) {
 			const auto i = preparedMaterialIndex_;
 			auto& material = materialSlots_[i];
-			if (!prepare(3 + i, material.data, sizeof(Material))) return pendingOrFailed();
-			material.resource = preparedResources_[3 + i].Get();
+			if (!prepare(materialOwners_[i], material.data, sizeof(Material))) return pendingOrFailed();
+			*material.data = {};
+			material.resource = materialOwners_[i].Get();
 			material.modelColor = model->GetMaterialSlots()[i].baseColor;
 			UpdateMaterialResource(i);
 			if (++preparedMaterialIndex_ < materialSlots_.size()) return Step::Progress;
@@ -141,7 +172,7 @@ RuntimePrepareStep Object3d::StepPreparedInitialize(SceneRuntimePrepareBudget& r
 			skeleton_ = model ? CreateSkeleton(model->GetRootNode()) : Skeleton{};
 			if (model && model->HasSkinning()) {
 				// 頂点は公開済みModelから借り、変形用バッファは個体ごとに描画開始前に揃える。
-				auto cluster = std::make_unique<SkinCluster>();
+				auto cluster = std::make_shared<SkinCluster>();
 				if (!cluster->TryInitializeReplay(object3dCommon->GetDxCommon(), SrvManager::GetInstance(), skeleton_, *model)) {
 					preparedStage_ = -1;
 					diagnostic = "Failed to initialize skinning resources for the prepared Object3d.";
@@ -254,41 +285,83 @@ void Object3d::UpdateInternal() {
 	}
 }
 
-void Object3d::SetModel(Model* model) {
+bool Object3d::SetModel(Model* candidate, std::span<const MaterialOverride> overrides) {
+	if (!object3dCommon || !object3dCommon->GetDxCommon() ||
+		(preparedStage_ != 0 && preparedStage_ != 6)) return false;
+	decltype(materialOwners_) owners;
+	decltype(materialSlots_) slots;
+	decltype(materialResourcesForDraw_) drawResources;
+	decltype(materialTexturesForDraw_) drawTextures;
+	Skeleton skeleton;
+	std::shared_ptr<SkinCluster> cluster;
+	try {
+		const auto count = candidate ? candidate->GetMaterialSlots().size() : 0;
+		owners.resize(count);
+		slots.resize(count);
+		drawResources.resize(count);
+		drawTextures.resize(count);
+#if defined(DEVELOPMENT)
+		{
+			EnemySpawnTrace::Timer allocation(EnemySpawnTrace::Stage::GpuAllocate);
+#endif
+		for (size_t i = 0; i < count; ++i) {
+			auto& slot = slots[i];
+			if (!CreateMappedObjectBuffer(*object3dCommon->GetDxCommon(), owners[i], slot.data)) return false;
+			*slot.data = {};
+			slot.resource = owners[i].Get();
+			const auto& material = candidate->GetMaterialSlots()[i];
+			slot.modelColor = material.baseColor;
+		}
+#if defined(DEVELOPMENT)
+		}
+#endif
+		for (size_t i = 0; i < count && !overrides.empty(); ++i) {
+			auto& slot = slots[i];
+			const auto& material = candidate->GetMaterialSlots()[i];
+			const auto match = std::find_if(overrides.begin(), overrides.end(), [&](const MaterialOverride& entry) {
+				return entry.enabled && !entry.materialName.empty() && entry.materialName == material.name;
+			});
+			if (match == overrides.end()) continue;
+			slot.colorOverrideEnabled = match->colorOverrideEnabled;
+			slot.colorOverride = match->color;
+			if (match->texturePath.empty()) continue;
+			auto& textures = *TextureManager::GetInstance();
+			if (!textures.LoadTexture(match->texturePath) || !textures.HasTexture(match->texturePath)) return false;
+			slot.textureOverride = textures.GetSrvHandleGPU(match->texturePath);
+			if (!slot.textureOverride.ptr) return false;
+			slot.textureOverrideKey = match->texturePath;
+		}
+		if (candidate) skeleton = CreateSkeleton(candidate->GetRootNode());
+		if (candidate && candidate->HasSkinning()) {
+			cluster = std::make_shared<SkinCluster>();
+			if (!cluster->TryInitializeReplay(object3dCommon->GetDxCommon(),
+				SrvManager::GetInstance(), skeleton, *candidate)) return false;
+		}
+	} catch (const std::exception&) {
+		return false;
+	}
+
+	// 以前の描画が読む材質とClusterは主DIRECTの参照が保持する。
 	attackBodyClip_.reset();
 	ClearLocomotionPose();
 	replayPoseActive_ = false;
-	this->model = model;
-#if defined(DEVELOPMENT)
-	{
-		EnemySpawnTrace::Timer allocation(EnemySpawnTrace::Stage::GpuAllocate);
-#endif
-	CreateMaterialResources();
-#if defined(DEVELOPMENT)
-	}
-#endif
-	animationPlayer_.SetAnimations(
-		model ? &model->GetAnimations() : nullptr
-	);
-	skeleton_ = model
-		? CreateSkeleton(model->GetRootNode())
-		: Skeleton{};
-	skinCluster_.reset();
-	if (
-		model &&
-		model->HasSkinning() &&
-		skeleton_.IsValid()
-	) {
-		skinCluster_ = std::make_unique<SkinCluster>();
-		skinCluster_->Initialize(
-			object3dCommon->GetDxCommon(),
-			SrvManager::GetInstance(),
-			skeleton_,
-			*model
-		);
-	}
+	if (model != candidate) fractureModelOwner_.reset();
+	model = candidate;
+	materialOwners_.swap(owners);
+	materialSlots_.swap(slots);
+	materialResourcesForDraw_.swap(drawResources);
+	materialTexturesForDraw_.swap(drawTextures);
+	UpdateMaterialResources();
+	animationPlayer_.SetAnimations(model ? &model->GetAnimations() : nullptr);
+	skeleton_ = std::move(skeleton);
+	skinCluster_ = std::move(cluster);
 	animationPoseDirty_ = true;
 	skinningDispatchPending_ = true;
+	return true;
+}
+
+void Object3d::SetFractureModelOwner(const std::shared_ptr<Model>& owner) {
+	if (owner && owner.get() == model) fractureModelOwner_ = owner;
 }
 
 void Object3d::UpdateAnimationPose() {
@@ -425,13 +498,55 @@ void Object3d::DrawAfterimage(const Camera& view, float opacity) {
 	DrawInternal(false, 1.0f, {}, false, MainMaterialPass::Normal, (std::min)(opacity, 1.0f));
 }
 
+const Object3d::ColorConstants* Object3d::PrepareColorConstants() {
+	auto& dx = *object3dCommon->GetDxCommon();
+	const uint64_t epoch = dx.GetSpriteDrawEpoch();
+	if (colorEpoch_ != epoch) {
+		colorEpoch_ = epoch;
+		usedColorConstants_ = 0;
+	}
+	const auto& transformValue = *transformationMatrixData;
+	const auto& cameraValue = *cameraData;
+	for (size_t i = 0; i < usedColorConstants_; ++i) {
+		const auto& slot = colorConstants_[i];
+		// 配列と確定済みのフィールドだけを比較し、構造体のpaddingには依存しない。
+		if (std::memcmp(slot.transformValue.WVP.m, transformValue.WVP.m, sizeof(transformValue.WVP.m)) == 0 &&
+			std::memcmp(slot.transformValue.World.m, transformValue.World.m, sizeof(transformValue.World.m)) == 0 &&
+			slot.cameraValue.worldPosition.x == cameraValue.worldPosition.x &&
+			slot.cameraValue.worldPosition.y == cameraValue.worldPosition.y &&
+			slot.cameraValue.worldPosition.z == cameraValue.worldPosition.z &&
+			slot.cameraValue.environmentCoefficient == cameraValue.environmentCoefficient) return &slot;
+	}
+	if (usedColorConstants_ == colorConstants_.size()) {
+		ColorConstants slot;
+		if (!CreateMappedObjectBuffer(dx, slot.transform, slot.transformData) ||
+			!CreateMappedObjectBuffer(dx, slot.camera, slot.cameraData)) return nullptr;
+		try {
+			colorConstants_.push_back(std::move(slot));
+		} catch (const std::exception&) {
+			return nullptr;
+		}
+	}
+	auto& slot = colorConstants_[usedColorConstants_++];
+	*slot.transformData = slot.transformValue = transformValue;
+	*slot.cameraData = slot.cameraValue = cameraValue;
+	return &slot;
+}
+
 void Object3d::DrawInternal(bool editorGhost, float coverage,
 	std::optional<Object3dCommon::OcclusionPass> occlusion, bool tag, MainMaterialPass materialPass, float afterimageOpacity) {
-	if (!model) {
+	if (!model || !transformationMatrixData || !cameraData ||
+		(preparedStage_ != 0 && preparedStage_ != 6)) {
 		return;
 	}
 
-	auto* commandList = object3dCommon->GetDxCommon()->GetCommandList();
+	auto* dx = object3dCommon->GetDxCommon();
+	auto* commandList = dx->GetCommandList();
+	if (!commandList) return;
+	const auto* constants = PrepareColorConstants();
+	const bool skinned = skinCluster_ && skinCluster_->IsValid();
+	if (!constants || !dx->TryRetainObjectDraw(constants->transform.Get(), constants->camera.Get(),
+		materialResourcesForDraw_, skinned ? skinCluster_ : nullptr, fractureModelOwner_)) return;
 	using Pass = Object3dCommon::OcclusionPass;
 	if (editorGhost) {
 		object3dCommon->SetEditorGhostRenderState(cullMode_);
@@ -450,9 +565,9 @@ void Object3d::DrawInternal(bool editorGhost, float coverage,
 	}
 
 	// 座標変換行列CBufferの場所を設定
-	commandList->SetGraphicsRootConstantBufferView(1, transformationMatrixResource->GetGPUVirtualAddress());
+	commandList->SetGraphicsRootConstantBufferView(1, constants->transform->GetGPUVirtualAddress());
 
-	commandList->SetGraphicsRootConstantBufferView(4, cameraResource->GetGPUVirtualAddress());
+	commandList->SetGraphicsRootConstantBufferView(4, constants->camera->GetGPUVirtualAddress());
 
 	commandList->SetGraphicsRootDescriptorTable(
 		7,
@@ -489,16 +604,21 @@ void Object3d::DrawInternal(bool editorGhost, float coverage,
 }
 
 void Object3d::DrawShadow(const Matrix4x4& lightViewProjection) {
-	if (!model) {
+	if (!model || !transformationMatrixData || !shadowTransformationMatrixData ||
+		(preparedStage_ != 0 && preparedStage_ != 6)) {
 		return;
 	}
 	if (materialDissolveAmount_ >= 0.98f) {
 		return;
 	}
 
-	shadowTransformationMatrixData->WVP = Multiply(transformationMatrixData->World, lightViewProjection);
+	auto* dx = object3dCommon->GetDxCommon();
+	auto* commandList = dx->GetCommandList();
+	const bool skinned = skinCluster_ && skinCluster_->IsValid();
+	if (!commandList || !dx->TryRetainObjectDraw(baseResources_[2].Get(), nullptr, {},
+		skinned ? skinCluster_ : nullptr, fractureModelOwner_)) return;
 
-	auto* commandList = object3dCommon->GetDxCommon()->GetCommandList();
+	shadowTransformationMatrixData->WVP = Multiply(transformationMatrixData->World, lightViewProjection);
 	if (skinCluster_ && skinCluster_->IsValid()) {
 		DispatchSkinningIfNeeded();
 	}
@@ -508,7 +628,7 @@ void Object3d::DrawShadow(const Matrix4x4& lightViewProjection) {
 	object3dCommon->SetShadowRenderState(cullMode_);
 	commandList->SetGraphicsRootConstantBufferView(
 		0,
-		shadowTransformationMatrixResource->GetGPUVirtualAddress()
+		baseResources_[2]->GetGPUVirtualAddress()
 	);
 
 	if (skinCluster_ && skinCluster_->IsValid()) {
@@ -599,12 +719,12 @@ void Object3d::DrawSkeletonDebug(
 #endif
 }
 
-void Object3d::SetModel(const std::string& filePath){
+bool Object3d::SetModel(const std::string& filePath, std::span<const MaterialOverride> overrides) {
 #if defined(DEVELOPMENT)
 	EnemySpawnTrace::Timer setModel(EnemySpawnTrace::Stage::SetModel);
 #endif
-//モデルを検索してセットする
-	SetModel(ModelManager::GetInstance()->FindModel(filePath));
+	auto* candidate = ModelManager::GetInstance()->FindModel(filePath);
+	return candidate && SetModel(candidate, overrides);
 }
 
 bool Object3d::HasAnimation() const {
@@ -912,29 +1032,6 @@ void Object3d::SetDissolve(
 	UpdateMaterialResources();
 }
 
-void Object3d::CreateTransformationMatrixResource(){
-	//WVP用リソースのリソースを作る。Matrix4x4 1つ分のサイズを用意する
-	transformationMatrixResource = *&object3dCommon->GetDxCommon()->CreateBufferResource(sizeof(TransformationMatrix));
-	//書き込むためのアドレス取得
-	transformationMatrixResource->Map(0, nullptr, reinterpret_cast<void**>(&transformationMatrixData));
-	//単位行列を書き込んでおく
-	transformationMatrixData->WVP = MakeIdentity4x4();
-	transformationMatrixData->World = MakeIdentity4x4();
-}
-
-void Object3d::CreateShadowTransformationMatrixResource() {
-	shadowTransformationMatrixResource = *&object3dCommon->GetDxCommon()->CreateBufferResource(sizeof(ShadowTransformationMatrix));
-	shadowTransformationMatrixResource->Map(0, nullptr, reinterpret_cast<void**>(&shadowTransformationMatrixData));
-	shadowTransformationMatrixData->WVP = MakeIdentity4x4();
-}
-
-void Object3d::CreateCameraResource() {
-	cameraResource = *&object3dCommon->GetDxCommon()->CreateBufferResource(sizeof(CameraForGPU));
-	cameraResource->Map(0, nullptr, reinterpret_cast<void**>(&cameraData));
-	cameraData->worldPosition = { 0.0f, 0.0f, -10.0f };
-	cameraData->environmentCoefficient = 0.0f;
-}
-
 void Object3d::SetMaterialOverrides(
 	const std::vector<MaterialOverride>& overrides
 ) {
@@ -978,29 +1075,6 @@ void Object3d::ClearTextureOverride() {
 		return;
 	}
 	textureOverrideHandle_ = {};
-	UpdateMaterialResources();
-}
-
-void Object3d::CreateMaterialResources() {
-	materialSlots_.clear();
-	materialResourcesForDraw_.clear();
-	materialTexturesForDraw_.clear();
-	if (!model) {
-		return;
-	}
-
-	const std::vector<Model::MaterialSlot>& modelMaterials =
-		model->GetMaterialSlots();
-	materialSlots_.resize(modelMaterials.size());
-	for (size_t index = 0; index < modelMaterials.size(); ++index) {
-		MaterialSlotResource& materialSlot = materialSlots_[index];
-		materialSlot.resource = *&object3dCommon->GetDxCommon()
-			->CreateBufferResource(sizeof(Material));
-		materialSlot.resource->Map(
-			0, nullptr, reinterpret_cast<void**>(&materialSlot.data)
-		);
-		materialSlot.modelColor = modelMaterials[index].baseColor;
-	}
 	UpdateMaterialResources();
 }
 
@@ -1103,8 +1177,8 @@ bool Object3d::EstimateAfterimageGpuBytes(uint64_t& bytes) const {
 		total += size * count;
 		return true;
 	};
-	// TryInitializeReplayとSkinClusterの個別committed bufferを割当粒度まで数える。
-	if (!addBuffers(sizeof(TransformationMatrix), 1) || !addBuffers(sizeof(CameraForGPU), 1) ||
+	// 主ビュー専用の残像は、基本CBと描画時に固定する一対をそれぞれ一組使う。
+	if (!addBuffers(sizeof(TransformationMatrix), 2) || !addBuffers(sizeof(CameraForGPU), 2) ||
 		!addBuffers(sizeof(ShadowTransformationMatrix), 1) || !addBuffers(sizeof(Material), materialSlots_.size())) return false;
 	if (model->HasSkinning()) {
 		const uint64_t vertices = model->GetVertexCount();
@@ -1271,43 +1345,20 @@ void Object3d::SetRigidFractureWorld(const Matrix4x4& world) {
 }
 
 bool Object3d::TryInitializeReplay(Object3dCommon* common, const ReplayPose& pose, bool useDefaultCamera) {
-    if (object3dCommon || !common || !common->GetDxCommon()) return false;
-    Model* cached = ModelManager::GetInstance()->FindModel(pose.modelKey);
-    if (!cached || cached->GetMaterialSlots().size() != pose.materials.size()) return false;
-    object3dCommon = common;
-    model = cached;
-    camera = useDefaultCamera ? common->GetDefaultCamera() : nullptr;
-    auto buffer = [&](size_t bytes, ID3D12Resource*& alias, void** mapped) {
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        if (!common->GetDxCommon()->TryCreateBufferResource(bytes, resource) ||
-            FAILED(resource->Map(0, nullptr, mapped)) || !*mapped) return false;
-        replayResources_.push_back(resource);
-        alias = resource.Get();
-        return true;
-    };
-    if (!buffer(sizeof(TransformationMatrix), transformationMatrixResource,
-            reinterpret_cast<void**>(&transformationMatrixData)) ||
-        !buffer(sizeof(CameraForGPU), cameraResource, reinterpret_cast<void**>(&cameraData)) ||
-        !buffer(sizeof(ShadowTransformationMatrix), shadowTransformationMatrixResource,
-            reinterpret_cast<void**>(&shadowTransformationMatrixData))) return false;
-    *transformationMatrixData = { MakeIdentity4x4(), MakeIdentity4x4() };
-    *cameraData = {};
-    *shadowTransformationMatrixData = { MakeIdentity4x4() };
-    materialSlots_.resize(pose.materials.size());
-    materialResourcesForDraw_.resize(pose.materials.size());
-    materialTexturesForDraw_.resize(pose.materials.size());
-    for (size_t i = 0; i < materialSlots_.size(); ++i) {
-        auto& slot = materialSlots_[i];
-        if (!buffer(sizeof(Material), slot.resource, reinterpret_cast<void**>(&slot.data))) return false;
-        *slot.data = {};
-        materialResourcesForDraw_[i] = slot.resource;
-    }
-    skeleton_ = CreateSkeleton(model->GetRootNode());
-    if (model->HasSkinning()) {
-        skinCluster_ = std::make_unique<SkinCluster>();
-        if (!skinCluster_->TryInitializeReplay(common->GetDxCommon(), SrvManager::GetInstance(), skeleton_, *model)) return false;
-    }
-    return ApplyReplayPose(pose);
+	if (object3dCommon || !common || !common->GetDxCommon()) return false;
+	auto* cached = ModelManager::GetInstance()->FindModel(pose.modelKey);
+	if (!cached || cached->GetMaterialSlots().size() != pose.materials.size() ||
+		!CreateBaseResources(*common, {})) return false;
+	object3dCommon = common;
+	camera = useDefaultCamera ? common->GetDefaultCamera() : nullptr;
+	if (!SetModel(cached)) return false;
+	// Replayは収録した姿勢を適用し、モデルのアニメーションを再生しない。
+	animationPlayer_.SetAnimations(nullptr);
+	try {
+		return ApplyReplayPose(pose);
+	} catch (const std::exception&) {
+		return false;
+	}
 }
 
 bool Object3d::ComputeReplayBounds(const ReplayPose& pose, ReplayBounds& out) {

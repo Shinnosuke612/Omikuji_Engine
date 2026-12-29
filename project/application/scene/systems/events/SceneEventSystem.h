@@ -137,7 +137,8 @@ public:
 		const SceneEventRuntimeSignals& signals,
 		const std::unordered_set<uint64_t>& blockedEntityIds = {},
 		bool acceptGameplayInput = true,
-		bool evaluateGameplay = true
+		bool evaluateGameplay = true,
+		uint64_t hitStunnedPlayer = 0
 	);
 	// Pool再利用時だけGameplayのonce/cooldownを破棄する。UI/Menu入力は変更しない。
 	void ResetEntity(uint64_t entityId);

@@ -142,16 +142,12 @@ private://非公開メンバ関数
 		std::vector<std::string>& diagnostics
 	);
 
-	//頂点リソース作成関数
-	void CreateVertexResource();
-	void CreateIndexResource();
-	//マテリアルリソース作成関数
-	void CreateMaterialResource();
+	bool TryCreateRenderBuffers();
 	static Material MakeMaterial(const MaterialSlot&);
 
 	static Node ReadNode(aiNode* aiNode);
 public://公開メンバ関数
-	//初期化
+	// 未使用のModelを初期化する。失敗した候補はキャッシュに登録しない。
 	bool Initialize(
 		ModelCommon* modelCommon,
 		const std::filesystem::path& modelFilePath
@@ -212,6 +208,7 @@ public://公開メンバ関数
 	const SkinClusterData& GetSkinClusterData() const {
 		return modelData.skinClusterData;
 	}
+	// SkinClusterへ入力頂点を貸し出す。所有はModelに残る。
 	ID3D12Resource* GetVertexResource() const { return vertexResource; }
 	const D3D12_VERTEX_BUFFER_VIEW& GetVertexBufferView() const {
 		return vertexBufferView;
@@ -226,11 +223,11 @@ private:
 	mutable std::mutex skinInfluencesMutex_;
 	mutable std::map<SkinLayout, std::shared_ptr<const SkinInfluenceData>> skinInfluences_;
 	//バッファリソース
-	ID3D12Resource* vertexResource;
+	ID3D12Resource* vertexResource = nullptr;
 	//バッファリソース内のデータを指すポインタ
 	VertexData* vertexData = nullptr;
 	//バッファリソースの使い道を補足するバッファビュー
-	D3D12_VERTEX_BUFFER_VIEW vertexBufferView;
+	D3D12_VERTEX_BUFFER_VIEW vertexBufferView{};
 	ID3D12Resource* indexResource = nullptr;
 	uint32_t* indexData = nullptr;
 	D3D12_INDEX_BUFFER_VIEW indexBufferView{};
@@ -239,8 +236,8 @@ private:
 	std::vector<ID3D12Resource*> materialResources;
 	std::vector<Material*> materialDataList;
 	std::vector<Animation> animations_;
-	// 準備経路の資源所有。既存描画には同じraw viewを渡す。
-	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> preparedResources_;
+	// 通常・段階初期化の所有元。頂点、インデックス、材質の順に保持し、描画側には借用だけを渡す。
+	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> bufferResources_;
 	bool preparedReady_ = false;
 	friend class ModelManager;
 	friend class ModelBuild;

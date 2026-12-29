@@ -31,8 +31,10 @@ namespace {
 	constexpr std::array<EditorComponentDefinition, 58> kDefinitions = {{
 		{
 			"GameFlowDirector", "ゲーム進行", "Game Flow Director",
-			"Phase進行または討伐数による強化を設定します。討伐方式では開幕準備後にカウントダウンと開始の合図を出します。「参照・計測・結果」でカウントダウンの文字と演出を指定し、登録したスポーナーの総討伐枠をクリアに必要な討伐数と揃えます。「視野外で分散出現」では地点の初期数を0またはその地点の総討伐枠にします。初期数0の群は戦闘中、各出現点がプレイヤーから指定のXZ距離内かつ主カメラの視野外にあるときに出現します。全体の同時出現上限には準備中の枠も含みます。\n討伐強化は既定で即時三択です。「金平糖を拾得」に切り替える場合はドロップPrefab、強化選択Panel、候補プールを指定し、PlayerのEventTriggerにGameplayのF押下で『金平糖の拾得を要求』だけを登録します。強化に必要な討伐数の間隔で金平糖が落ち、Fで拾うと三択を開きます。設定後に「開始設定を確認」を押してください。",
-			"Configures phased progression or kill milestones. In Kill Milestones, the countdown and start cue follow opening preparation. Assign Countdown Text and Countdown Motion in References, Timer and Result. Set Kills to Clear to the sum of Total Kill Slots on the assigned spawners. In Distributed Offscreen, set each spawner's Initial Count to zero or its full Total Kill Slots. Groups with zero initial enemies appear during combat when all spawn points are within the player's configured XZ distance range and outside the main camera view. The Concurrent Enemy Limit includes reserved slots.\nMilestone upgrades default to Immediate Choices. For Collect Pickup, assign the drop prefab, Upgrade Selection panel, and upgrade pool. On the Player EventTrigger, bind Gameplay / On Key Pressed / F to Request Milestone Upgrade Pickup alone. A pickup drops at each Kills per Upgrade interval and opens the choices when collected with F. Use Check Start Settings after setup.",
+			"Phase進行または討伐数による強化を設定します。討伐方式では開幕準備後にカウントダウンと開始の合図を出します。「参照・計測・結果」でカウントダウンの文字と演出を指定し、登録したスポーナーの総討伐枠をクリアに必要な討伐数と揃えます。「視野外で分散出現」では地点の初期数を0またはその地点の総討伐枠にします。初期数0の群は戦闘中、各出現点がプレイヤーから指定のXZ距離内かつ主カメラの視野外にあるときに出現します。全体の同時出現上限には準備中の枠も含みます。\n討伐強化は既定で即時三択です。「金平糖を拾得」に切り替える場合はドロップPrefab、強化選択Panel、候補プールを指定し、PlayerのEventTriggerにGameplayのF押下で『金平糖の拾得を要求』だけを登録します。強化に必要な討伐数の間隔で金平糖が落ち、Fで拾うと三択を開きます。設定後に「開始設定を確認」を押してください。"
+			"\n「エディター→敵→奇襲地点」またはHierarchyの「＋→奇襲地点」でゲーム進行と地点を選びます。敵Prefabを選び、Sceneで入口と敵の足元を同じ床に置きます。床が一つなら自動、階が重なれば「奇襲が発動する床」を指定します。印を選びWで移動、Eで向き、入口はRで幅・高さ。数値のXYZはワールド座標、0度は+Zです。「適用」後にSceneを保存します。旧参照は「旧参照を座標へ変換」でその行のみ切り替えられ、元のEntityは残ります。確定ドロップの敵には金平糖の設定も確認してください。",
+			"Configures phased progression or kill milestones. In Kill Milestones, the countdown and start cue follow opening preparation. Assign Countdown Text and Countdown Motion in References, Timer and Result. Set Kills to Clear to the sum of Total Kill Slots on the assigned spawners. In Distributed Offscreen, set each spawner's Initial Count to zero or its full Total Kill Slots. Groups with zero initial enemies appear during combat when all spawn points are within the player's configured XZ distance range and outside the main camera view. The Concurrent Enemy Limit includes reserved slots.\nMilestone upgrades default to Immediate Choices. For Collect Pickup, assign the drop prefab, Upgrade Selection panel, and upgrade pool. On the Player EventTrigger, bind Gameplay / On Key Pressed / F to Request Milestone Upgrade Pickup alone. A pickup drops at each Kills per Upgrade interval and opens the choices when collected with F. Use Check Start Settings after setup."
+			"\nOpen Editors > Enemy > Ambush sites or Hierarchy > + > Ambush sites. Choose the director, site and enemy prefab. Place the entrance and feet on the same floor. A unique floor is automatic. Select the trigger floor where levels overlap. Select a marker, use W to move, E to turn and R to resize the entrance. XYZ is in world space and zero degrees faces +Z. Apply, then save the scene. Convert legacy markers to coordinates to change only that row and keep both original entities. Set up Collect Pickup for guaranteed rewards.",
 			EditorComponentCategory::EventAndFlow,
 			SceneContext, 43, -1, "",
 			EditorComponentTagBit(EditorComponentTag::Event) | EditorComponentTagBit(EditorComponentTag::Spawn)
@@ -136,8 +138,8 @@ namespace {
 		},
 		{
 			"ThirdPersonCamera", "三人称カメラ", "Third Person Camera",
-			"対象を追従する三人称カメラを設定します。「戦闘注視の敵寄り」は攻撃開始時に選ばれた敵への表示上の注視量です。0（既定）はプレイヤー、0.5は中間、1は敵中心です。遮蔽建物の最低表示率は0〜100％（既定50％）です。0％では完全にフェードした棟とその輪郭が消え、100％では建物のフェードと連動する輪郭を無効にします。",
-			"Configures a third-person camera that follows a target. Combat Focus toward Enemy shifts the view toward the enemy selected at attack start. Use 0 (default) for the player, 0.5 for the midpoint, or 1 for the enemy center. Minimum occluding building coverage ranges from 0 to 100% (default 50%). At 0%, fully faded buildings and their outlines disappear. At 100%, building fade and its associated outlines are disabled.",
+			"対象を追従する三人称カメラを設定します。「戦闘注視の敵寄り」は攻撃開始時に選ばれた敵への表示上の注視量です。0（既定）はプレイヤー、0.5は中間、1は敵中心です。遮蔽建物の最低表示率は0〜100％（既定50％）です。0％では完全にフェードした棟とその輪郭が消え、100％では建物のフェードと連動する輪郭を無効にします。「透過判定を注視点の手前で止める距離」はワールド単位です。0（既定）は注視点まで判定し、値を増やすと手前で判定を打ち切ります。カメラと注視点の距離以上にすると建物は透過しません。「透過判定の横幅（片側）」はカメラから判定終点まで一定です。0（既定）は中心線、1は視線の左右に各1ワールド単位です。",
+			"Configures a third-person camera that follows a target. Combat Focus toward Enemy shifts the view toward the enemy selected at attack start. Use 0 (default) for the player, 0.5 for the midpoint, or 1 for the enemy center. Minimum occluding building coverage ranges from 0 to 100% (default 50%). At 0%, fully faded buildings and their outlines disappear. At 100%, building fade and its associated outlines are disabled. Building Fade Distance before Focus uses world units. At 0 (default) the check reaches the focus. Increase it to stop earlier. A value at or beyond the camera-to-focus distance disables building fade for that view. Building Fade Width (Per Side) is constant from the camera to the check endpoint. Use 0 (default) for the center line or 1 for one world unit on each side of the line of sight.",
 			EditorComponentCategory::Camera,
 			SceneContext, 8, -1, "Camera",
 			EditorComponentTagBit(EditorComponentTag::Camera) |
@@ -202,8 +204,8 @@ namespace {
 		},
 		{
 			"WeaponPickup", "武器拾得", "Weapon Pickup",
-			"初期武器、装備先、拾得条件、飛来時間、持ち替えスローを設定します。武器が壊れる命中からスローの実秒を数え、その場で次の武器を呼び寄せられます。「入り時間（実秒）」は全体時間に含まれ、0なら即時適用です。スロー中の拾得距離は倍率で調整できます。",
-			"Sets the initial weapon, mount, pickup conditions, flight time and break swap slow motion. The hit that breaks a weapon starts the real-time timer and immediately makes pickup available. Fade-in Time is included in the total duration. Set it to 0 to apply the effect immediately. A separate multiplier adjusts pickup distance during slow motion.",
+			"初期武器、装備先、拾得条件、飛来時間、持ち替えスローを設定します。武器が壊れた時点からスローの実秒を数え、次の武器を呼び寄せられます。「入り時間（実秒）」は全体時間に含まれ、0なら即時適用です。スロー中の拾得距離は倍率で調整できます。",
+			"Sets the initial weapon, mount, pickup conditions, flight time and break swap slow motion. When the weapon breaks, the real-time timer starts and pickup becomes available. Fade-in Time is included in the total duration. Set it to 0 to apply the effect immediately. A separate multiplier adjusts pickup distance during slow motion.",
 			EditorComponentCategory::Gameplay, SceneAndPrefabContext, 55, 55, "PlayerBehavior",
 			EditorComponentTagBit(EditorComponentTag::Player)
 		},
@@ -265,8 +267,16 @@ namespace {
 		},
 		{
 			"OBBCollider", "当たり判定", "Box Collider",
-			"向きを持つ箱型の接触・Trigger判定を追加します。",
-			"Adds an oriented box for collision or trigger detection.",
+			"箱型の接触・Trigger判定。静的なモデルのInspectorまたは「Componentを追加」から「メッシュからColliderを作成」を開きます。"
+			"Sceneで建物を選ぶと「衝突部品」から自身または直下の判定専用の子を開けます。子から「元の建物へ戻る」で一覧に戻ります。"
+			"フォルダーを右クリックし、直下の建物を「適用」で選びます。変更できる判定は「変更から除外」が初期OFFです。残す判定は生成済みの子も含めてONにします。"
+			"緑の支持面・青の壁・黄の既存判定・紫の開口を確認します。保留中は赤い範囲と理由を確認し、除外を見直すか部位を分けます。途中候補は適用できません。"
+			"矢印の行は手作り元を無効化、または生成子を更新・削除します。適用後に保存します。「手動判定に切り替える」で自動更新から外せます。リンク配置はPrefab原本を開きます。",
+			"Box collision or trigger. Open Generate Colliders from Mesh in a static model's Inspector or Add Components. "
+			"Select a building in Scene and open Collision Parts for its own collider or a direct collision-only child. Use Back to Building on the child to return to the list. "
+			"Right-click a folder and use Apply to select direct placements. Exclude from changes starts off for eligible colliders. Turn it on to keep a manual or generated collider unchanged. "
+			"Review green supports, blue walls, yellow retained colliders and violet openings. For a hold, check the red area and reason, then review exclusions or split the model. Incomplete previews cannot be applied. "
+			"Arrows mark manual colliders to disable or generated children to update or remove. Apply, then save. Use Keep as Manual Collider to detach a child. Open the source prefab for linked models.",
 			EditorComponentCategory::Physics,
 			SceneAndPrefabContext, 19, 2, "",
 			EditorComponentTagBit(EditorComponentTag::Physics) |
@@ -427,8 +437,8 @@ namespace {
 		},
 		{
 			"HitBox", "攻撃判定", "Hit Box",
-			"攻撃中のDamageとKnockback情報を保持します。",
-			"Stores damage and knockback data used during attacks.",
+			"攻撃のダメージ・水平／上向きの吹き飛ばしを設定します。「プレイヤーの操作硬直（秒）」は有効な命中で生存したPlayerの操作を止める時間です。0は追加の硬直なし。敵Prefabの体当たりが参照する子で調整します。",
+			"Sets damage and horizontal/vertical knockback. Player input stun (seconds) stops controls on a surviving player after an accepted hit. Zero adds no input stun. Edit the child HitBox referenced by the enemy's charge.",
 			EditorComponentCategory::Physics,
 			SceneAndPrefabContext, 26, 3, "",
 			EditorComponentTagBit(EditorComponentTag::Combat) |
@@ -473,8 +483,8 @@ namespace {
 		},
 		{
 			"EnemyBehavior", "敵の基本行動", "Enemy Behavior",
-			"対象の探し方、位置取り・個体差・体当たり、任意の姿勢演出と中断条件を設定します。",
-			"Configures target selection, positioning, variation, charge attacks, optional poses and interruption conditions.",
+			"対象・位置取り・移動速度・体当たりの構え／方向固定時間とばらつき・中断条件を設定します。「エディター→敵→小型敵から制作」から「複製して別名保存」で独立Prefabを作ります。「見た目・色」で身体の材質の上書きと色を有効にします。暗い模様の影響を外す場合は「白テクスチャを使う」を選びます。「命中・吹き飛ばし・硬直」は攻撃子を編集します。撃破報酬を「強化を必ずドロップ」にすると、奇襲・通常スポナー・直接配置でPlayerが倒したときに金平糖を1個出します。規定枠外の直接配置は総討伐数と通常進捗に加算しません。Prefabを保存し、ゲーム進行の「路地の奇襲地点」で割り当ててSceneを保存します。",
+			"Sets targeting, positioning, movement, charge aim/locked timing, variation and interruption. In Editors > Enemy > Author from SimpleEnemy, save an independent copy. Open Appearance and color, enable the material override and color, and optionally use the white texture to remove dark albedo markings. Hit, knockback and stun opens the attack child. Guaranteed upgrade drop awards one pickup on a player kill for ambush, ordinary spawner or placed enemies. Direct placements outside the finite slots do not advance the kill total or normal progress. Save the prefab, assign it in Game Flow Director > Alley ambush sites, then save the scene.",
 			EditorComponentCategory::Gameplay,
 			SceneAndPrefabContext, 31, 31, "",
 			EditorComponentTagBit(EditorComponentTag::Combat) |
@@ -482,8 +492,8 @@ namespace {
 		},
 		{
 			"EnemySpawner", "敵の生成", "Enemy Spawner",
-			"Prefabから敵を生成し、同時上限と再生成間隔を管理します。討伐方式の総討伐枠には初期出現分を含め、総討伐枠の0は未設定です。分散方式で登録する地点は総討伐枠を1〜6体かつ地点の同時上限以下にし、初期数0なら戦闘中、総討伐枠と同じ数なら開幕に出現します。",
-			"Spawns enemies from a prefab and controls the active limit and interval. Total Kill Slots includes opening enemies in kill milestones, and zero slots means unconfigured. In Distributed Offscreen, assign 1–6 slots per spawner within its Max Alive. An Initial Count of zero schedules the group during combat, and a full count places it at the opening.",
+			"Prefabから敵を生成し、同時上限と再生成間隔を管理します。討伐方式の総討伐枠には初期出現分を含め、総討伐枠の0は未設定です。分散方式で登録する地点は総討伐枠を1〜6体かつ地点の同時上限以下にし、初期数0なら戦闘中、総討伐枠と同じ数なら開幕に出現します。「エディター→敵→通常スポナー」またはHierarchyの「＋」で所有元を選び、出現中心を追加します。印を選んで矢印をドラッグするかXYZを入力し「適用」後にSceneを保存します。中心は親に追従しないワールド座標、円は同じ高さの散布半径です。地点ごとに敵Prefab・数・間隔を設定できます。座標行が空なら従来の原点を使います。ウェーブはゲーム進行で割り当てた地点から指定数を出します。",
+			"Spawns enemies from a prefab and controls the active limit and interval. Total Kill Slots includes opening enemies in kill milestones, and zero slots means unconfigured. In Distributed Offscreen, assign 1–6 slots per spawner within its Max Alive. An Initial Count of zero schedules the group during combat, and a full count places it at the opening. Open Editors > Enemy > Normal spawners or Hierarchy > +, select the owner and add a center. Select a marker and drag its arrow or enter XYZ. Apply and save the scene. Centers stay in world space when the parent moves. The circle shows the horizontal spawn radius. Each row has its own prefab, counts and timing. An empty list uses the legacy origin. Assign a wave's point and count in Game Flow.",
 			EditorComponentCategory::Gameplay,
 			SceneContext, 32, -1, "",
 			EditorComponentTagBit(EditorComponentTag::Enemy) |
@@ -507,8 +517,8 @@ namespace {
 		},
 		{
 			"AttackSet", "攻撃Set", "Attack Set",
-			"攻撃定義、判定区間、演出、任意の武器専用派生を設定します。プレイヤーエディターの「移動と時間」で剣の空中派生を編集し、技別の「画面揺れ」で発生時刻・強さ・長さを調整します。振り音と任意の命中音は攻撃タイムラインで設定します。",
-			"Sets attacks, hit windows, effects and optional weapon-specific branches. Edit the sword's air branch under Movement and Timing, and use each attack's Screen Shake to set its time, strength and duration. Set swing and optional hit sounds in the attack timeline.",
+			"攻撃定義、判定区間、演出、任意の武器専用派生を設定します。プレイヤーエディターの「移動と時間」で剣の空中派生を編集し、技別の「画面揺れ」で発生時刻・強さ・長さを調整します。攻撃タイムラインで振り音、任意の命中音、耐久を使い切ったときの破壊方式を設定します。「タイムラインで指定」を選ぶと攻撃開始からの秒を指定でき、停止位置も使えます。新規技は「最後の判定が終わったら」、既存技で設定がない場合は「命中した瞬間」です。",
+			"Sets attacks, hit windows, effects and optional weapon-specific branches. Edit the sword's air branch under Movement and Timing, and use each attack's Screen Shake to set its time, strength and duration. Use the attack timeline for swing and optional hit sounds and to choose when the weapon breaks after depleting durability. Set in Timeline accepts seconds from attack start or the paused playhead. New attacks default to After Last Hit Window. Existing attacks without a setting use On Hit.",
 			EditorComponentCategory::Animation,
 			PrefabContext, -1, 7, "",
 			EditorComponentTagBit(EditorComponentTag::Combat) |

@@ -121,6 +121,10 @@ public:
 	// Texture resource、map entry、SRV slotを一組で返却する。未知keyまたはslot返却失敗はfalse。
 	bool ReleaseTexture(const std::string& textureKey);
 	bool HasTexture(const std::string& textureKey) const;
+	// GPU所有thread専用。ハッシュ照合済みの非圧縮sRGB DDSを呼出中だけ借用する。
+	// 既存keyを優先。全段・寸法・長さが一致した場合だけ登録し、失敗を負のキャッシュへ入れない。
+	bool TryRegisterPrecomputedSrgbDds(const std::string& textureKey,
+		const uint8_t* data, size_t dataSize, size_t width, size_t height, size_t mipLevels);
 	bool LoadTextureFromMemory(
 		const std::string& textureKey,
 		const uint8_t* data,

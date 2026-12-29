@@ -234,7 +234,7 @@ void SceneUIRenderSystem::DrawMilestonePickupHud(const SceneDocument& document, 
 		quad.m[3][1] = -(center.y - size * 0.5f) / halfView.y;
 		SpriteCommon::GetInstance()->SetCommonRenderState(SpriteCommon::OutputTarget::Display, true);
 		sprite->UpdateUI(quad, {1.0f, 1.0f, 1.0f, hudOpacity});
-		sprite->Draw();
+		if (!sprite->Draw()) return false;
 		hudQuads.push_back(quad);
 		return true;
 	};
@@ -312,7 +312,7 @@ bool SceneUIRenderSystem::DrawHealthBattery(uint64_t slot, const SceneHealthHudV
 	const auto frameQuad = rectangle(0.0f, 0.0f, 256.0f, 36.0f);
 	SpriteCommon::GetInstance()->SetCommonRenderState(SpriteCommon::OutputTarget::Display, true);
 	frame->UpdateUI(frameQuad, color);
-	frame->Draw();
+	if (!frame->Draw()) return false;
 	if (hudQuads) hudQuads->push_back(frameQuad);
 	if (fill) {
 		// UVと表示幅を同じ比率で切り、枠と塗りに焼き込んだ5区画の境界を保つ。
@@ -359,10 +359,12 @@ bool SceneUIRenderSystem::TryDrawNeonMilestoneKillMeter(const SceneMilestoneKill
 	};
 	const Vector4 color{1.0f, 1.0f, 1.0f, opacity};
 	SpriteCommon::GetInstance()->SetCommonRenderState(SpriteCommon::OutputTarget::Display, true);
+	bool drewTube = false;
 	for (size_t i = 0; i < tubeCount; ++i) {
 		const float x = kInset + static_cast<float>(i) * (tubeWidth + kGap);
 		off[i]->UpdateUI(rectangle(x, tubeWidth), color);
-		off[i]->Draw();
+		if (!off[i]->Draw()) continue;
+		drewTube = true;
 		if (i >= litCount) continue;
 
 		const uint64_t start = i * meter.majorStep;
@@ -377,7 +379,7 @@ bool SceneUIRenderSystem::TryDrawNeonMilestoneKillMeter(const SceneMilestoneKill
 			tubeWidth * litPixels / kTextureWidth), color);
 		on[i]->Draw();
 	}
-	return true;
+	return drewTube;
 }
 
 void SceneUIRenderSystem::DrawMilestoneKillMeter(const SceneMilestoneKillMeterView& meter,
@@ -401,8 +403,7 @@ void SceneUIRenderSystem::DrawMilestoneKillMeter(const SceneMilestoneKillMeterVi
 		++part;
 		const auto rectangle = Multiply(MakeAffineMatrix({w, h, 1.0f}, Vector3{}, {x, y, 0.0f}), quad);
 		sprite->UpdateUI(rectangle, WithHudOpacity(color, opacity));
-		sprite->Draw();
-		return true;
+		return sprite->Draw();
 	};
 	if (!draw(left, 0.73f, width, 0.19f, {0.07f, 0.09f, 0.13f, 0.88f})) return;
 	if (hudQuads) hudQuads->push_back(quad);
@@ -469,9 +470,9 @@ void SceneUIRenderSystem::DrawWeaponHudIcon(uint64_t slot, const SceneWeaponPick
 		sprite->SetTextureSize({imageWidth, length * imageHeight});
 		const auto rect = MakeAffineMatrix({1.0f, length, 1.0f}, Vector3{}, {0.0f, top, 0.0f});
 		sprite->UpdateUI(Multiply(rect, silhouette), {color.x, color.y, color.z, alpha * color.w});
-		sprite->Draw();
+		return sprite->Draw();
 	};
-	drawBand(0, 0.0f, 1.0f, 0.12f);
+	if (!drawBand(0, 0.0f, 1.0f, 0.12f)) return;
 	if (hudQuads && color.w > 0.0f) hudQuads->push_back(silhouette);
 	if (segmented) {
 		const float step = 1.0f / static_cast<float>(maximum);

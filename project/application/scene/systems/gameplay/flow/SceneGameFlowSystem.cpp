@@ -14,6 +14,18 @@
 #include <utility>
 
 namespace {
+	std::vector<SceneSpawnPointKey> MilestoneSpawnPoints(const SceneDocument& document, const SceneComponent& director) {
+		std::vector<SceneSpawnPointKey> points;
+		for (uint64_t id : director.gameFlowOpeningSpawnerEntityIds) {
+			const auto* owner = document.FindEntity(id);
+			const auto* spawner = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
+			if (!spawner || spawner->enemySpawnerSpawnPoints.empty()) points.push_back({id, 0});
+			else for (const auto& point : spawner->enemySpawnerSpawnPoints)
+				points.push_back({id, point.pointId});
+		}
+		return points;
+	}
+
 	const SceneComponent* FindDirector(const SceneDocument& document, uint64_t& entityId) {
 		const SceneComponent* found = nullptr;
 		entityId = 0;
@@ -40,7 +52,7 @@ namespace {
 			const SceneGameFlowWave& wave = phase.waves[index];
 			int waveRemaining = wave.count;
 			if (index < activeWaveGenerations.size()) {
-				const SceneEnemySpawnerSystem::FiniteWaveStatus status = spawnerSystem.GetFiniteWaveStatus(wave.spawnerEntityId);
+				const SceneEnemySpawnerSystem::FiniteWaveStatus status = spawnerSystem.GetFiniteWaveStatus({wave.spawnerEntityId, wave.spawnPointId});
 				if (status.generation == activeWaveGenerations[index]) {
 					const int defeated = (std::clamp)(status.activatedCount - status.activeCount, 0, (std::max)(status.requestedCount, 0));
 					waveRemaining = (std::max)(status.requestedCount - defeated, 0);
@@ -70,7 +82,7 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 		if (foundDirectorId || directorEntityId_) {
 			if (!directorEntityId_) directorEntityId_ = foundDirectorId;
 			Fail(ScenePreparationDiagnosticCode::InvalidReference, "FlowPreparation:InvalidReference");
-			for (uint64_t id : activeSpawnerIds_) spawnerSystem.StopFiniteWave(id);
+			for (const auto id : activeSpawnPoints_) spawnerSystem.StopFiniteWave(id);
 			result.gameplayAllowed = false;
 			result.diagnostic = diagnostic_;
 		} else Clear();
@@ -116,14 +128,14 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 	// 待機中の世代/個体破損はCountdown中も検知する。準備済みを再生成で補わない。
 	if (preparedFirstWave_ && phaseIndex_ == 0 && (state_ == SceneGameFlowState::PreparingFirstWave ||
 		state_ == SceneGameFlowState::Countdown || state_ == SceneGameFlowState::StartCue)) {
-		if (director->gameFlowPhases.empty() || activeSpawnerIds_.size() != director->gameFlowPhases.front().waves.size())
+		if (director->gameFlowPhases.empty() || activeSpawnPoints_.size() != director->gameFlowPhases.front().waves.size())
 			Fail(ScenePreparationDiagnosticCode::WaveMismatch, "FlowPreparation:WaveMismatch");
-		else for (size_t index = 0; index < activeSpawnerIds_.size(); ++index) {
+		else for (size_t index = 0; index < activeSpawnPoints_.size(); ++index) {
 			const auto& wave = director->gameFlowPhases.front().waves[index];
-			const auto status = spawnerSystem.GetFiniteWaveStatus(activeSpawnerIds_[index]);
+			const auto status = spawnerSystem.GetFiniteWaveStatus(activeSpawnPoints_[index]);
 			if (status.state == SceneEnemySpawnerSystem::FiniteWaveState::Failed)
 				Fail(ScenePreparationDiagnosticCode::SpawnFailed, "FlowPreparation:SpawnFailed " + status.diagnostic);
-			else if (wave.spawnerEntityId != activeSpawnerIds_[index] || status.generation != activeWaveGenerations_[index] ||
+			else if (SceneSpawnPointKey{wave.spawnerEntityId, wave.spawnPointId} != activeSpawnPoints_[index] || status.generation != activeWaveGenerations_[index] ||
 				status.requestedCount != wave.count || status.state != SceneEnemySpawnerSystem::FiniteWaveState::Running)
 				Fail(ScenePreparationDiagnosticCode::WaveMismatch, "FlowPreparation:WaveMismatch");
 		}
@@ -135,8 +147,8 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 		BeginPhaseWaves(*director, result, true);
 		preparedFirstWave_ = true;
 	} else if (!enteredState && state_ == SceneGameFlowState::PreparingFirstWave) {
-		bool ready = !activeSpawnerIds_.empty();
-		for (uint64_t id : activeSpawnerIds_) ready &= spawnerSystem.GetFiniteWaveStatus(id).preparationReady;
+		bool ready = !activeSpawnPoints_.empty();
+		for (const auto id : activeSpawnPoints_) ready &= spawnerSystem.GetFiniteWaveStatus(id).preparationReady;
 		if (ready) BeginCountdown(*director, result);
 	} else if (!enteredState && state_ == SceneGameFlowState::Countdown) {
 		AdvanceCountdown(*director, result);
@@ -152,7 +164,7 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 	} else if (finalize && state_ == SceneGameFlowState::PhaseActive) {
 		bool complete = !activeWaveGenerations_.empty();
 		for (size_t index = 0; index < activeWaveGenerations_.size(); ++index) {
-			const auto status = spawnerSystem.GetFiniteWaveStatus(activeSpawnerIds_[index]);
+			const auto status = spawnerSystem.GetFiniteWaveStatus(activeSpawnPoints_[index]);
 			if (status.state == SceneEnemySpawnerSystem::FiniteWaveState::Failed)
 				Fail(ScenePreparationDiagnosticCode::SpawnFailed, "FlowPreparation:SpawnFailed " + status.diagnostic);
 			else if (status.generation != activeWaveGenerations_[index] || status.state == SceneEnemySpawnerSystem::FiniteWaveState::Idle)
@@ -181,9 +193,9 @@ SceneGameFlowResult SceneGameFlowSystem::Update(SceneDocument& document, SceneEn
 	}
 	gameplayAllowed_ = state_ == SceneGameFlowState::PhaseActive || state_ == SceneGameFlowState::PhaseGap;
 	result.gameplayAllowed = gameplayAllowed_;
-	if (state_ == SceneGameFlowState::PreparingFirstWave) result.preparationSpawnerIds = activeSpawnerIds_;
+	if (state_ == SceneGameFlowState::PreparingFirstWave) result.preparationSpawnPoints = activeSpawnPoints_;
 	if (state_ == SceneGameFlowState::Faulted) {
-		for (uint64_t id : activeSpawnerIds_) spawnerSystem.StopFiniteWave(id);
+		for (const auto id : activeSpawnPoints_) spawnerSystem.StopFiniteWave(id);
 		result.diagnostic = diagnostic_;
 	}
 	const auto addText = [&result](uint64_t entityId, std::string text) {
@@ -255,48 +267,52 @@ SceneGameFlowResult SceneGameFlowSystem::UpdateKillMilestones(SceneDocument& doc
 			milestonePickupMode_ = director.gameFlowMilestoneUpgradeMode == "Pickup";
 			milestonePickupPrefab_ = director.gameFlowMilestoneUpgradePrefabPath;
 			state_ = SceneGameFlowState::PreparingFirstWave;
-			for (uint64_t id : director.gameFlowOpeningSpawnerEntityIds) {
-				const auto* spawner = document.FindEntity(id);
-				const auto* settings = spawner ? SceneEntityQuery::FindEnabledComponent(*spawner, "EnemySpawner") : nullptr;
-				if (!settings) {
+			for (const auto point : MilestoneSpawnPoints(document, director)) {
+				const auto resolved = ResolveEnemySpawnPoint(document, point);
+				if (!resolved) {
 					Fail(ScenePreparationDiagnosticCode::InvalidReference, "FlowPreparation:OpeningSpawner");
 					break;
 				}
 				const uint64_t generation = nextGeneration_++;
 				activeWaveGenerations_.push_back(generation);
-				activeSpawnerIds_.push_back(id);
-				const int openingCount = settings->enemySpawnerInitialCount;
-				result.waveRequests.push_back({id, generation, settings->enemySpawnerMilestoneTotalCount, true, openingCount,
+				activeSpawnPoints_.push_back(point);
+				const auto& settings = resolved->settings;
+				result.waveRequests.push_back({point, generation, settings.milestoneTotalCount, true, settings.initialCount,
 					distributed ? SceneFiniteSpawnRun::DistributedMilestones : SceneFiniteSpawnRun::OpeningMilestones});
 			}
 		}
 	} else if (finalize && state_ == SceneGameFlowState::PhaseActive && kills_ >= milestoneKillTarget_) {
 		// Runtimeが敗北を先に確定する。同じ更新でしきい値を越えても結果を優先する。
 		state_ = SceneGameFlowState::ResultDelay;
-		milestonePickupRights_.clear();
+		// 最終撃破と同じ更新の奇襲報酬だけ、既存の勝利演出中に表示できるようにする。
+		std::erase_if(milestonePickupRights_, [&](const auto& right) {
+			return !right.guaranteedDrop || right.milestone <= milestonePickupSerialBeforeBatch_;
+		});
 		stateElapsedSeconds_ = 0.0f;
 		timerRunning_ = false;
-		for (uint64_t id : activeSpawnerIds_) spawnerSystem.StopFiniteWave(id);
+		for (const auto id : activeSpawnPoints_) spawnerSystem.StopFiniteWave(id);
 		if (distributed) spawnerSystem.CancelDistributedPreparation(document);
 	}
 	if (finalize && state_ == SceneGameFlowState::ResultDelay &&
 		stateElapsedSeconds_ >= director.gameFlowResultRevealDelaySeconds) {
 		state_ = SceneGameFlowState::Result;
+		milestonePickupRights_.clear();
 		if (director.gameFlowResultRootEntityId) result.entityRequests.push_back({director.gameFlowResultRootEntityId, true});
 		if (director.gameFlowResultTimeTextEntityId && !director.gameFlowResultMotionClipId.empty())
 			result.motionRequests.push_back({director.gameFlowResultTimeTextEntityId, director.gameFlowResultMotionClipId});
 	} else if (openingCue || (state_ == SceneGameFlowState::PreparingFirstWave && result.waveRequests.empty()) ||
 		(finalize && state_ == SceneGameFlowState::PhaseActive)) {
-		bool openingReady = !activeSpawnerIds_.empty();
-		for (size_t i = 0; i < activeSpawnerIds_.size(); ++i) {
-			const uint64_t id = activeSpawnerIds_[i];
+		bool openingReady = !activeSpawnPoints_.empty();
+		for (size_t i = 0; i < activeSpawnPoints_.size(); ++i) {
+			const auto id = activeSpawnPoints_[i];
 			const auto status = spawnerSystem.GetFiniteWaveStatus(id);
 			if (status.state == SceneEnemySpawnerSystem::FiniteWaveState::Failed) {
 				Fail(ScenePreparationDiagnosticCode::SpawnFailed, "FlowPreparation:SpawnFailed " +
-					std::to_string(id) + " " + status.diagnostic);
+					std::to_string(id.spawnerEntityId) + " " + status.diagnostic);
 			} else if (status.generation != activeWaveGenerations_[i] ||
 				status.state == SceneEnemySpawnerSystem::FiniteWaveState::Idle) {
-				Fail(ScenePreparationDiagnosticCode::WaveMismatch, "FlowPreparation:WaveMismatch " + std::to_string(id));
+				Fail(ScenePreparationDiagnosticCode::WaveMismatch, "FlowPreparation:WaveMismatch " +
+					std::to_string(id.spawnerEntityId) + "." + std::to_string(id.pointId));
 			}
 			if (!distributed || status.openingCount > 0) openingReady &= status.preparationReady;
 		}
@@ -316,7 +332,7 @@ SceneGameFlowResult SceneGameFlowSystem::UpdateKillMilestones(SceneDocument& doc
 			result.startedDirectorEntityId = directorEntityId_;
 			result.startedDocumentGeneration = documentGeneration_;
 		} else if (state_ == SceneGameFlowState::PhaseActive && finalize && !milestoneUpgradesDisabled_ && !milestonePickupMode_ &&
-			kills_ / killsPerUpgrade_ > resolvedMilestones_) {
+			regularKills_ / killsPerUpgrade_ > resolvedMilestones_) {
 			state_ = SceneGameFlowState::UpgradeSelection;
 			timerRunning_ = false;
 			upgradeToken_ = {instance, documentGeneration_, directorEntityId_, ++nextSelectionSerial_, {}, resolvedMilestones_ + 1};
@@ -324,10 +340,10 @@ SceneGameFlowResult SceneGameFlowSystem::UpdateKillMilestones(SceneDocument& doc
 			upgradePool_ = director.gameFlowMilestoneUpgradePool;
 		}
 	}
-	if (state_ == SceneGameFlowState::PreparingFirstWave) result.preparationSpawnerIds = activeSpawnerIds_;
+	if (state_ == SceneGameFlowState::PreparingFirstWave) result.preparationSpawnPoints = activeSpawnPoints_;
 	if (state_ == SceneGameFlowState::Faulted) {
 		result.waveRequests.clear();
-		for (uint64_t id : activeSpawnerIds_) spawnerSystem.StopFiniteWave(id);
+		for (const auto id : activeSpawnPoints_) spawnerSystem.StopFiniteWave(id);
 		if (distributed) spawnerSystem.CancelDistributedPreparation(document);
 	}
 	result.diagnostic = diagnostic_;
@@ -347,7 +363,7 @@ SceneGameFlowResult SceneGameFlowSystem::UpdateKillMilestones(SceneDocument& doc
 				FormatHudTimer(elapsedSeconds_, director.gameFlowTimerDisplayStepSeconds)});
 	}
 	if (gameplayAllowed_ && director.gameFlowRemainingTextEntityId && !milestoneUpgradesDisabled_ && !milestonePickupMode_) {
-		const auto remaining = killsPerUpgrade_ - kills_ % killsPerUpgrade_;
+		const auto remaining = killsPerUpgrade_ - regularKills_ % killsPerUpgrade_;
 		const auto text = remaining < untilClear ? "次の強化まで あと" + std::to_string(remaining) + "体" :
 			"クリアまで あと" + std::to_string(untilClear) + "体";
 		result.textRequests.push_back({director.gameFlowRemainingTextEntityId, text});
@@ -386,22 +402,23 @@ bool SceneGameFlowSystem::Preflight(const SceneDocument& document, uint64_t dire
 		int64_t total = 0;
 		int64_t openingTotal = 0;
 		int largestGroup = 0;
-		for (uint64_t id : spawners) {
-			const auto* owner = document.FindEntity(id);
-			const auto* spawner = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
+		for (const auto point : MilestoneSpawnPoints(document, *director)) {
+			const auto resolved = ResolveEnemySpawnPoint(document, point);
+			const auto* spawner = resolved ? &resolved->settings : nullptr;
 			const bool validCount = spawner && (distributed
-				? spawner->enemySpawnerMilestoneTotalCount > 0 && spawner->enemySpawnerMilestoneTotalCount <= 6 &&
-					spawner->enemySpawnerMilestoneTotalCount <= spawner->enemySpawnerMaxAlive &&
-					(spawner->enemySpawnerInitialCount == 0 || spawner->enemySpawnerInitialCount == spawner->enemySpawnerMilestoneTotalCount)
-				: spawner->enemySpawnerInitialCount > 0 && spawner->enemySpawnerMilestoneTotalCount >= spawner->enemySpawnerInitialCount);
+				? spawner->milestoneTotalCount > 0 && spawner->milestoneTotalCount <= 6 &&
+					spawner->milestoneTotalCount <= spawner->maxAlive &&
+					(spawner->initialCount == 0 || spawner->initialCount == spawner->milestoneTotalCount)
+				: spawner->initialCount > 0 && spawner->milestoneTotalCount >= spawner->initialCount);
 			if (!validCount) {
 				diagnostic.code = ScenePreparationDiagnosticCode::InvalidSettings;
-				diagnostic.detail = "FlowPreparation:InvalidSettings MilestoneTotalCount " + std::to_string(id);
+				diagnostic.detail = "FlowPreparation:InvalidSettings MilestoneTotalCount " + std::to_string(point.spawnerEntityId);
+				if (point.pointId) diagnostic.detail += " pointId=" + std::to_string(point.pointId);
 				return false;
 			}
-			total += spawner->enemySpawnerMilestoneTotalCount;
-			openingTotal += spawner->enemySpawnerInitialCount;
-			largestGroup = (std::max)(largestGroup, spawner->enemySpawnerMilestoneTotalCount);
+			total += spawner->milestoneTotalCount;
+			openingTotal += spawner->initialCount;
+			largestGroup = (std::max)(largestGroup, spawner->milestoneTotalCount);
 		}
 		if (distributed && (director->gameFlowOpeningSpawnerEntityIds.size() != spawners.size() ||
 			!std::isfinite(director->gameFlowMilestoneSpawnMinDistance) || !std::isfinite(director->gameFlowMilestoneSpawnMaxDistance) ||
@@ -446,12 +463,12 @@ void SceneGameFlowSystem::BeginPhaseWaves(const SceneComponent& director, SceneG
 		return;
 	}
 	activeWaveGenerations_.clear();
-	activeSpawnerIds_.clear();
+	activeSpawnPoints_.clear();
 	for (const auto& wave : director.gameFlowPhases[phaseIndex_].waves) {
 		const uint64_t generation = nextGeneration_++;
 		activeWaveGenerations_.push_back(generation);
-		activeSpawnerIds_.push_back(wave.spawnerEntityId);
-		result.waveRequests.push_back({wave.spawnerEntityId, generation, wave.count, holdUntilGameplay});
+		activeSpawnPoints_.push_back({wave.spawnerEntityId, wave.spawnPointId});
+		result.waveRequests.push_back({{wave.spawnerEntityId, wave.spawnPointId}, generation, wave.count, holdUntilGameplay});
 	}
 }
 
@@ -501,7 +518,7 @@ bool SceneGameFlowSystem::ResumeAfterUpgrade(const SceneUpgradeToken& token) {
 			return right.milestone == token.killMilestone && right.state == SceneMilestonePickupState::Consumed;
 		})) return false;
 		if (!milestonePickupMode_) resolvedMilestones_ = token.killMilestone;
-		if (!milestonePickupMode_ && resolvedMilestones_ < kills_ / killsPerUpgrade_) {
+		if (!milestonePickupMode_ && resolvedMilestones_ < regularKills_ / killsPerUpgrade_) {
 			upgradeToken_.killMilestone = resolvedMilestones_ + 1;
 			upgradeToken_.selectionSerial = ++nextSelectionSerial_;
 			return true;
@@ -512,14 +529,26 @@ bool SceneGameFlowSystem::ResumeAfterUpgrade(const SceneUpgradeToken& token) {
 	upgradeToken_ = {}; upgradePanel_ = 0; upgradePool_.clear(); return true;
 }
 
-bool SceneGameFlowSystem::RecordKill(uint64_t enemyRoot, uint64_t activation, const Vector3& deathPosition) {
-	if (!killMilestones_ || !IsPhaseActive() || !enemyRoot || kills_ >= milestoneKillTarget_) return false;
+bool SceneGameFlowSystem::RecordKill(uint64_t enemyRoot, uint64_t activation, const Vector3& deathPosition,
+	bool guaranteedDrop, bool countsTowardClear) {
+	if (!killMilestones_ || !IsPhaseActive() || !enemyRoot) return false;
+	const bool count = countsTowardClear && kills_ < milestoneKillTarget_;
+	const bool canDrop = milestonePickupMode_ && !milestoneUpgradesDisabled_;
+	if (!count && !(guaranteedDrop && canDrop)) return false;
 	auto [last, inserted] = lastKillActivations_.try_emplace(enemyRoot, activation);
 	if (!inserted && activation <= last->second) return false;
 	last->second = activation;
-	++kills_;
-	if (milestonePickupMode_ && !milestoneUpgradesDisabled_ && kills_ < milestoneKillTarget_ && kills_ % killsPerUpgrade_ == 0)
-		milestonePickupRights_.push_back({kills_ / killsPerUpgrade_, deathPosition});
+	if (count) ++kills_;
+	if (count && !guaranteedDrop) ++regularKills_;
+	if (canDrop) {
+		if (guaranteedDrop) {
+			// 取得権の通番を通常の節目から分離し、同じ更新の両報酬も別々に追跡する。
+			milestonePickupRights_.push_back({++nextMilestonePickupSerial_, deathPosition,
+				SceneMilestonePickupState::Pending, true});
+		} else if (count && kills_ < milestoneKillTarget_ && regularKills_ % killsPerUpgrade_ == 0) {
+			milestonePickupRights_.push_back({++nextMilestonePickupSerial_, deathPosition});
+		}
+	}
 	return true;
 }
 
@@ -531,7 +560,7 @@ std::optional<SceneMilestoneHudProgress> SceneGameFlowSystem::GetMilestoneHudPro
 
 std::optional<uint64_t> SceneGameFlowSystem::RemainingToNextMilestonePickup() const {
 	if (!milestonePickupMode_ || milestoneUpgradesDisabled_ || !HoldsCombatEffects()) return std::nullopt;
-	const auto remaining = killsPerUpgrade_ - kills_ % killsPerUpgrade_;
+	const auto remaining = killsPerUpgrade_ - regularKills_ % killsPerUpgrade_;
 	return remaining < GetRemainingMilestoneKills() ? std::optional<uint64_t>(remaining) : std::nullopt;
 }
 
@@ -573,7 +602,12 @@ void SceneGameFlowSystem::CommitMilestonePickup(const SceneUpgradeToken& token) 
 
 void SceneGameFlowSystem::EndCombatOnDefeat() {
 	if (!killMilestones_) return;
-	milestonePickupRights_.clear();
+	if (!terminalDefeatDrop_) {
+		std::erase_if(milestonePickupRights_, [&](const auto& right) {
+			return !right.guaranteedDrop || right.milestone <= milestonePickupSerialBeforeBatch_;
+		});
+		terminalDefeatDrop_ = !milestonePickupRights_.empty();
+	}
 	upgradeToken_ = {};
 	upgradePanel_ = 0;
 	upgradePool_.clear();
@@ -610,7 +644,7 @@ void SceneGameFlowSystem::Clear() {
 	countdownValue_ = 0;
 	nextGeneration_ = 1;
 	activeWaveGenerations_.clear();
-	activeSpawnerIds_.clear();
+	activeSpawnPoints_.clear();
 	preparedFirstWave_ = false;
 	documentGeneration_ = 0;
 	diagnostic_ = {};
@@ -619,7 +653,9 @@ void SceneGameFlowSystem::Clear() {
 	timerRunning_ = false;
 	gameplayAllowed_ = true;
 	killMilestones_ = milestoneUpgradesDisabled_ = false;
-	kills_ = resolvedMilestones_ = milestonePlayerId_ = milestoneKillTarget_ = 0;
+	kills_ = regularKills_ = resolvedMilestones_ = milestonePlayerId_ = milestoneKillTarget_ = 0;
+	nextMilestonePickupSerial_ = milestonePickupSerialBeforeBatch_ = 0;
+	terminalDefeatDrop_ = false;
 	killsPerUpgrade_ = 1;
 	lastKillActivations_.clear();
 	milestonePickupMode_ = false;

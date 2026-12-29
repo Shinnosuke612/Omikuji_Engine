@@ -97,9 +97,9 @@ bool WeaponFxPreview::PrepareGuides(bool grid, bool cube) {
 		manager->LoadModel("Cube.obj");
 		auto* model = manager->FindModel("Cube.obj");
 		if (!model) return false;
-		cube_ = std::make_unique<Object3d>();
-		cube_->Initialize(Object3dCommon::GetInstance());
-		cube_->SetModel(model);
+		auto candidate = std::make_unique<Object3d>();
+		if (!candidate->Initialize(Object3dCommon::GetInstance()) || !candidate->SetModel(model)) return false;
+		cube_ = std::move(candidate);
 		cube_->SetEnableLighting(false);
 		cube_->SetEnvironmentCoefficient(0.0f);
 		cube_->SetColor({0.24f,0.25f,0.28f,1.0f});

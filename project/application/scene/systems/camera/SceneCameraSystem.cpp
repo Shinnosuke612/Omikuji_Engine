@@ -602,7 +602,9 @@ bool SceneCameraSystem::TryGetPlayerFollowFocus(
 	const SceneDocument& document,
 	Vector3& focus,
 	float& minimumBuildingCoverage,
-	const Camera* presentationCamera
+	const Camera* presentationCamera,
+	float* buildingFadeFocusInset,
+	float* buildingFadeRayHalfWidth
 ) const {
 	if (!playerCameraInitialized_ || IsFirstPersonMode() || IsPathPlaying()) {
 		return false;
@@ -624,6 +626,14 @@ bool SceneCameraSystem::TryGetPlayerFollowFocus(
 		? combatFocusPoint_ : playerCameraController_.GetCurrentFocus();
 	const float coverage = thirdPerson->thirdPersonBuildingFadeMinimumCoverage;
 	minimumBuildingCoverage = std::isfinite(coverage) ? std::clamp(coverage, 0.0f, 1.0f) : 0.50f;
+	if (buildingFadeFocusInset) {
+		const float inset = thirdPerson->thirdPersonBuildingFadeFocusInset;
+		*buildingFadeFocusInset = std::isfinite(inset) && inset > 0.0f ? inset : 0.0f;
+	}
+	if (buildingFadeRayHalfWidth) {
+		const float width = thirdPerson->thirdPersonBuildingFadeRayHalfWidth;
+		*buildingFadeRayHalfWidth = std::isfinite(width) && width > 0.0f ? width : 0.0f;
+	}
 	return true;
 }
 

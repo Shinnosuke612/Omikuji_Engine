@@ -1,26 +1,83 @@
 // 役割: スプライトの頂点更新と描画コマンド設定を実装する。
 #include "Sprite.h"
-#include <type_traits>
 #include <algorithm>
 #include <exception>
 #include <cstring>
+#include <utility>
 #include "SpriteCommon.h"
 #include "../base/DirectXCommon.h"
 #include "TextureManager.h"
-void Sprite::Initialize(SpriteCommon* spriteCommon, std::string textureFilePath){
-	transform = { {1.0f,1.0f,1.0f},{0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f} };
-	this->spriteCommon_ = spriteCommon;
-	MakeVertexData();
-	MakeMaterialData();
-	MakeTransformationMatrixData();
-	this->textureFilePath_ = textureFilePath;
+namespace {
+template<class T>
+bool CreateMappedSpriteBuffer(DirectXCommon& dx, size_t bytes,
+	Microsoft::WRL::ComPtr<ID3D12Resource>& resource, T*& data) {
+	Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
+	void* mapped = nullptr;
+	// 描画時のスナップショットが、Mapした頂点と定数をCPUから読み取る。
+	const D3D12_RANGE readRange{0, bytes};
+	if (!dx.TryCreateBufferResource(bytes, candidate) || !candidate ||
+		FAILED(candidate->Map(0, &readRange, &mapped)) || !mapped) {
+		return false;
+	}
+	resource = std::move(candidate);
+	data = static_cast<T*>(mapped);
+	return true;
+}
+
+bool HasSpriteTexture(TextureManager& textures, const std::string& key) {
+	if (!textures.HasTexture(key) || !textures.GetSrvHandleGPU(key).ptr) return false;
+	const auto& metadata = textures.GetMetaData(key);
+	return metadata.width != 0 && metadata.height != 0;
+}
+}
+
+bool Sprite::Initialize(SpriteCommon* spriteCommon, std::string textureFilePath) {
+	auto* dx = spriteCommon ? spriteCommon->GetDxCommon() : nullptr;
+	if (spriteCommon_ || !dx || !dx->GetDevice() ||
+		!HasSpriteTexture(*TextureManager::GetInstance(), textureFilePath)) {
+		return false;
+	}
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> vertices, material, matrices, indices;
+	VertexData* mappedVertices = nullptr;
+	Material* mappedMaterial = nullptr;
+	TransformationMatrix* mappedMatrices = nullptr;
+	uint32_t* mappedIndices = nullptr;
+	if (!CreateMappedSpriteBuffer(*dx, sizeof(VertexData) * 6, vertices, mappedVertices) ||
+		!CreateMappedSpriteBuffer(*dx, sizeof(Material), material, mappedMaterial) ||
+		!CreateMappedSpriteBuffer(*dx, sizeof(TransformationMatrix), matrices, mappedMatrices) ||
+		!CreateMappedSpriteBuffer(*dx, sizeof(uint32_t) * 6, indices, mappedIndices)) {
+		return false;
+	}
+
+	std::fill_n(mappedVertices, 6, VertexData{});
+	*mappedMaterial = {};
+	mappedMaterial->color = {1,1,1,1};
+	mappedMaterial->uvTransform = MakeIdentity4x4();
+	*mappedMatrices = {MakeIdentity4x4(), MakeIdentity4x4()};
+	const uint32_t initialIndices[] = {0,1,2,1,4,2};
+	std::memcpy(mappedIndices, initialIndices, sizeof(initialIndices));
+	indices->Unmap(0, nullptr);
+
+	textureFilePath_ = std::move(textureFilePath);
+	transform = {{1,1,1},{0,0,0},{0,0,0}};
+	vertexBufferView = {vertices->GetGPUVirtualAddress(), sizeof(VertexData) * 6, sizeof(VertexData)};
+	indexBufferView = {indices->GetGPUVirtualAddress(), sizeof(initialIndices), DXGI_FORMAT_R32_UINT};
+	bufferResources_[0] = std::move(vertices);
+	bufferResources_[1] = std::move(indices);
+	bufferResources_[2] = std::move(material);
+	bufferResources_[3] = std::move(matrices);
+	vertexData = mappedVertices;
+	materialData = mappedMaterial;
+	transformationMatrixData = mappedMatrices;
 	AdjustTextureSize();
+	spriteCommon_ = spriteCommon;
+	return true;
 }
 
 bool Sprite::BeginPreparedInitialize(SpriteCommon& common, const std::string& key, std::string& diagnostic) {
 	auto& textures = *TextureManager::GetInstance();
-	if (spriteCommon_ || !common.GetDxCommon() || !textures.HasTexture(key) ||
-		!textures.GetSrvHandleGPU(key).ptr) {
+	if (spriteCommon_ || !common.GetDxCommon() || !HasSpriteTexture(textures, key)) {
 		diagnostic = "Sprite requires an unused instance, a device and a published texture key.";
 		return false;
 	}
@@ -51,15 +108,11 @@ RuntimePrepareStep Sprite::StepPreparedInitialize(SceneRuntimePrepareBudget& rem
 		if (!resource) {
 			if (!remaining.maxResourceCreates) return false;
 			--remaining.maxResourceCreates;
-			void* mapped = nullptr;
-			D3D12_RANGE readRange{0, 0};
-			if (!spriteCommon_->GetDxCommon()->TryCreateBufferResource(bytes, resource) || !resource ||
-				FAILED(resource->Map(0, &readRange, &mapped)) || !mapped) {
+			if (!CreateMappedSpriteBuffer(*spriteCommon_->GetDxCommon(), bytes, resource, data)) {
 				preparedStage_ = -1;
 				diagnostic = "Sprite upload buffer creation or mapping failed.";
 				return false;
 			}
-			data = static_cast<std::remove_reference_t<decltype(*data)>*>(mapped);
 		}
 		if (remaining.maxCopyBytes < bytes) return false;
 		remaining.maxCopyBytes -= bytes;
@@ -68,31 +121,29 @@ RuntimePrepareStep Sprite::StepPreparedInitialize(SceneRuntimePrepareBudget& rem
 	const auto pendingOrFailed = [&] { return preparedStage_ < 0 ? Step::Failed : Step::Pending; };
 	switch (preparedStage_) {
 	case 1: {
-		if (!prepare(preparedResources_[0], vertexData, sizeof(VertexData) * 6)) return pendingOrFailed();
-		vertexResource = preparedResources_[0].Get();
-		vertexBufferView = {vertexResource->GetGPUVirtualAddress(), sizeof(VertexData) * 6, sizeof(VertexData)};
+		if (!prepare(bufferResources_[0], vertexData, sizeof(VertexData) * 6)) return pendingOrFailed();
+		vertexBufferView = {bufferResources_[0]->GetGPUVirtualAddress(), sizeof(VertexData) * 6, sizeof(VertexData)};
 		std::fill_n(vertexData, 6, VertexData{});
 		break;
 	}
 	case 2: {
-		if (!prepare(preparedResources_[1], indexData, sizeof(uint32_t) * 6)) return pendingOrFailed();
-		indexResource = preparedResources_[1].Get();
-		indexBufferView = {indexResource->GetGPUVirtualAddress(), sizeof(uint32_t) * 6, DXGI_FORMAT_R32_UINT};
+		if (!prepare(bufferResources_[1], indexData, sizeof(uint32_t) * 6)) return pendingOrFailed();
+		indexBufferView = {bufferResources_[1]->GetGPUVirtualAddress(), sizeof(uint32_t) * 6, DXGI_FORMAT_R32_UINT};
 		const uint32_t indices[] = {0,1,2,1,4,2};
 		std::memcpy(indexData, indices, sizeof(indices));
+		bufferResources_[1]->Unmap(0, nullptr);
+		indexData = nullptr;
 		break;
 	}
 	case 3: {
-		if (!prepare(preparedResources_[2], materialData, sizeof(Material))) return pendingOrFailed();
-		materialResource = preparedResources_[2].Get();
+		if (!prepare(bufferResources_[2], materialData, sizeof(Material))) return pendingOrFailed();
 		*materialData = {};
 		materialData->color = {1,1,1,1};
 		materialData->uvTransform = MakeIdentity4x4();
 		break;
 	}
 	case 4: {
-		if (!prepare(preparedResources_[3], transformationMatrixData, sizeof(TransformationMatrix))) return pendingOrFailed();
-		transformationMatrixResource = preparedResources_[3].Get();
+		if (!prepare(bufferResources_[3], transformationMatrixData, sizeof(TransformationMatrix))) return pendingOrFailed();
 		*transformationMatrixData = {MakeIdentity4x4(), MakeIdentity4x4()};
 		AdjustTextureSize();
 		break;
@@ -157,10 +208,6 @@ void Sprite::Update(){
 
 	vertexData[0].normal = { 0.0f,0.0f,-1.0f };
 
-	indexResource->Map(0, nullptr, reinterpret_cast<void**>(&indexData));
-	indexData[0] = 0; indexData[1] = 1; indexData[2] = 2;
-	indexData[3] = 1; indexData[4] = 4; indexData[5] = 2;
-
 	transform.translate = { position.x,position.y,0.0f };
 	transform.rotate = { 0.0f,0.0f,rotation };
 	transform.scale = { size.x,size.y,1.0f };
@@ -198,88 +245,60 @@ void Sprite::UpdateUI(const Matrix4x4& unitQuadToClip, const Vector4& color) {
 	transformationMatrixData->WVP = unitQuadToClip;
 }
 
-void Sprite::Draw(bool editorView){
-	// 描画済みのViewが参照するupload領域へ、後のViewのUpdateを書き込まない。
-	auto& buffers = viewDrawBuffers_[editorView ? 1 : 0];
-	if (!buffers.vertices) {
-		buffers.vertices = spriteCommon_->GetDxCommon()->CreateBufferResource(sizeof(VertexData) * 6);
-		buffers.material = spriteCommon_->GetDxCommon()->CreateBufferResource(sizeof(Material));
-		buffers.transform = spriteCommon_->GetDxCommon()->CreateBufferResource(sizeof(TransformationMatrix));
+bool Sprite::Draw(bool editorView) {
+	auto* dx = spriteCommon_ ? spriteCommon_->GetDxCommon() : nullptr;
+	if (!dx || !dx->GetCommandList() || !bufferResources_[1] || !vertexData || !materialData ||
+		!transformationMatrixData || (preparedStage_ != 0 && preparedStage_ != 5)) return false;
+	const auto texture = TextureManager::GetInstance()->GetSrvHandleGPU(textureFilePath_);
+	if (!texture.ptr) return false;
+	auto& pool = viewDrawPools_[editorView ? 1 : 0];
+	const uint64_t epoch = dx->GetSpriteDrawEpoch();
+	if (pool.epoch != epoch) {
+		pool.epoch = epoch;
+		pool.used = 0;
 	}
+	if (pool.used == pool.buffers.size()) {
+		ViewDrawBuffers candidate;
+		if (!dx->TryCreateBufferResource(sizeof(VertexData) * 6, candidate.vertices) ||
+			!dx->TryCreateBufferResource(sizeof(Material), candidate.material) ||
+			!dx->TryCreateBufferResource(sizeof(TransformationMatrix), candidate.transform)) return false;
+		try {
+			pool.buffers.push_back(std::move(candidate));
+		} catch (const std::exception&) {
+			return false;
+		}
+	}
+	const auto& buffers = pool.buffers[pool.used];
 	auto snapshot = [](ID3D12Resource* resource, const void* data, size_t bytes) {
 		void* mapped = nullptr;
-		if (FAILED(resource->Map(0, nullptr, &mapped))) return false;
+		const D3D12_RANGE readRange{0, 0};
+		if (FAILED(resource->Map(0, &readRange, &mapped))) return false;
+		if (!mapped) {
+			const D3D12_RANGE noWrite{0, 0};
+			resource->Unmap(0, &noWrite);
+			return false;
+		}
 		std::memcpy(mapped, data, bytes);
 		resource->Unmap(0, nullptr);
 		return true;
 	};
 	if (!snapshot(buffers.vertices.Get(), vertexData, sizeof(VertexData) * 6) ||
 		!snapshot(buffers.material.Get(), materialData, sizeof(Material)) ||
-		!snapshot(buffers.transform.Get(), transformationMatrixData, sizeof(TransformationMatrix))) return;
+		!snapshot(buffers.transform.Get(), transformationMatrixData, sizeof(TransformationMatrix)) ||
+		!dx->TryRetainSpriteDraw(bufferResources_[1].Get(), buffers.vertices.Get(),
+			buffers.material.Get(), buffers.transform.Get())) return false;
+	++pool.used;
+
 	auto viewVertices = vertexBufferView;
 	viewVertices.BufferLocation = buffers.vertices->GetGPUVirtualAddress();
-	spriteCommon_->GetDxCommon()->GetCommandList()->IASetVertexBuffers(0, 1, &viewVertices); // VBVを設定
-	spriteCommon_->GetDxCommon()->GetCommandList()->IASetIndexBuffer(&indexBufferView); // IBVを設定
-
-	//TransformationMatrixCBufferの場所を限定
-	spriteCommon_->GetDxCommon()->GetCommandList()->SetGraphicsRootConstantBufferView(1, buffers.transform->GetGPUVirtualAddress());
-
-	spriteCommon_->GetDxCommon()->GetCommandList()->SetGraphicsRootConstantBufferView(0, buffers.material->GetGPUVirtualAddress());
-
-	spriteCommon_->GetDxCommon()->GetCommandList()->SetGraphicsRootDescriptorTable(2, TextureManager::GetInstance()->GetSrvHandleGPU(textureFilePath_));
-	//描画
-	spriteCommon_->GetDxCommon()->GetCommandList()->DrawIndexedInstanced(6, 1, 0, 0, 0);
-}
-
-void Sprite::MakeVertexData(){
-	//VertexResourceを作る
-	vertexResource = *&spriteCommon_->GetDxCommon()->CreateBufferResource(sizeof(VertexData) * 6);
-	//IndexResourceを作る
-	indexResource = *&spriteCommon_->GetDxCommon()->CreateBufferResource(sizeof(uint32_t) * 6);
-
-	//VertexBufferViewを作成する
-	// リソースの先頭のアドレスから使う
-	vertexBufferView.BufferLocation = vertexResource->GetGPUVirtualAddress();
-	// 使用するリソースのサイズは頂点3つ分のサイズ
-	vertexBufferView.SizeInBytes = sizeof(VertexData) * 6;
-	// 1頂点あたりのサイズ
-	vertexBufferView.StrideInBytes = sizeof(VertexData);
-
-	//IndexBufferViewを作成する
-	indexBufferView.BufferLocation = indexResource->GetGPUVirtualAddress();
-	//使用するリソースのインデックスは6つ分のサイズ
-	indexBufferView.SizeInBytes = sizeof(uint32_t) * 6;
-	//インデックスはuint32_tとする
-	indexBufferView.Format = DXGI_FORMAT_R32_UINT;
-
-	//VertexResourceにデータを書き込むためのアドレスを取得してvertexDataに割り当て
-	vertexResource->Map(0, nullptr, reinterpret_cast<void**>(&vertexData));
-	//IndexxResourceにデータを書き込むためのアドレスを取得してindexDataに割り当てる
-	indexResource->Map(0, nullptr, reinterpret_cast<void**>(&indexData));
-
-}
-
-void Sprite::MakeMaterialData(){
-	//マテリアルリソースを作る
-	materialResource = *&spriteCommon_->GetDxCommon()->CreateBufferResource(sizeof(Material));
-	//書き込むためのアドレスを取得
-	materialResource->Map(0, nullptr, reinterpret_cast<void**>(&materialData));
-	//今回は赤を書き込んでる
-	materialData->color = Vector4(1.0f, 1.0f, 1.0f, 1.0f);
-	//ライティングの有無
-	materialData->enableLighting = false;
-	//uvTransform行列を単位行列で初期化
-	materialData->uvTransform = MakeIdentity4x4();
-}
-
-void Sprite::MakeTransformationMatrixData(){
-	//WVP用リソースのリソースを作る。Matrix4x4 1つ分のサイズを用意する
-	transformationMatrixResource = *&spriteCommon_->GetDxCommon()->CreateBufferResource(sizeof(TransformationMatrix));
-	//書き込むためのアドレス取得
-	transformationMatrixResource->Map(0, nullptr, reinterpret_cast<void**>(&transformationMatrixData));
-	//単位行列を書き込んでおく
-	transformationMatrixData->WVP = MakeIdentity4x4();
-	transformationMatrixData->World = MakeIdentity4x4();
+	auto* list = dx->GetCommandList();
+	list->IASetVertexBuffers(0, 1, &viewVertices);
+	list->IASetIndexBuffer(&indexBufferView);
+	list->SetGraphicsRootConstantBufferView(1, buffers.transform->GetGPUVirtualAddress());
+	list->SetGraphicsRootConstantBufferView(0, buffers.material->GetGPUVirtualAddress());
+	list->SetGraphicsRootDescriptorTable(2, texture);
+	list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+	return true;
 }
 
 void Sprite::AdjustTextureSize(){

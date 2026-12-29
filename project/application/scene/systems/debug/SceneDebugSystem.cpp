@@ -12,6 +12,9 @@
 #include "../../../../engine/scene/SceneEntityQuery.h"
 #include "../../../../engine/scene/SceneTransformResolver.h"
 #include "../../../../externals/imgui/imgui.h"
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+#include "../../../../engine/base/ImGuiManager.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +23,10 @@
 #include <vector>
 
 namespace {
+#if defined(_DEBUG) || defined(DEVELOPMENT)
+	// Edit・PlayでSceneが再生成されても同じ表示にする。Sceneや各Colliderには保存しない。
+	bool showAllCollidersForInspection = false;
+#endif
 	using SceneEntityQuery::FindEnabledComponent;
 	using SceneEntityQuery::HasComponent;
 	using SceneEntityQuery::IsEntityActiveInHierarchy;
@@ -299,6 +306,14 @@ void SceneDebugSystem::DrawEditor(
 		"Show Colliders",
 		&showColliders_
 	);
+	if (const auto* editor = ImGuiManager::GetInstance()) {
+		const auto language = editor->GetEditorLanguage();
+		ImGui::Checkbox(SelectEditorText(language, "すべてのColliderを一時表示###ShowAllCollidersForInspection",
+			"Temporarily show all colliders###ShowAllCollidersForInspection"), &showAllCollidersForInspection);
+		ImGui::SetItemTooltip("%s", SelectEditorText(language,
+			"個別のDebug表示がオフのColliderも表示します。オフにすると元の表示に戻ります。",
+			"Includes colliders with Debug Visible turned off. Turn this off to restore the previous display."));
+	}
 	settingsChanged |= ImGui::Checkbox(
 		"Show CameraPath",
 		&showCameraPath_
@@ -574,7 +589,7 @@ void SceneDebugSystem::AddDebugDraw(
 		cameraSystem,
 		runtimeCamera
 	);
-	if (showColliders_) {
+	if (showColliders_ || showAllCollidersForInspection) {
 		AddColliderDebugDraw(*document, objectSystem, upgrades);
 	}
 	if (showSkeleton_) {
@@ -765,7 +780,7 @@ void SceneDebugSystem::AddColliderDebugDraw(
 			runtime &&
 			runtime->hasCollider &&
 			IsEntityActiveInHierarchy(document, entity) &&
-			runtime->colliderDebugVisible
+			(runtime->colliderDebugVisible || showAllCollidersForInspection)
 		) {
 			float range = 1;
 			if (const auto* hit = FindEnabledComponent(entity, "HitBox")) {

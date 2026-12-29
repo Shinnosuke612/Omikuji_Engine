@@ -221,7 +221,8 @@ SceneEventResult SceneEventSystem::Update(
 	const SceneEventRuntimeSignals& signals,
 	const std::unordered_set<uint64_t>& blockedEntityIds,
 	bool acceptGameplayInput,
-	bool evaluateGameplay
+	bool evaluateGameplay,
+	uint64_t hitStunnedPlayer
 ) {
 	SceneEventResult result{};
 	if (deathSystem.IsDefeated()) return result;
@@ -346,6 +347,15 @@ SceneEventResult SceneEventSystem::Update(
 				shouldFire = condition && !state.wasConditionTrue;
 			} else if (binding.triggerType == "OnKeyPressed") {
 				if (!acceptGameplayInput) continue;
+				// 硬直中も他の個体や入力以外のイベントは通常どおり動かす。
+				if (hitStunnedPlayer && (entity.id == hitStunnedPlayer ||
+					document.IsDescendantOf(entity.id, hitStunnedPlayer) ||
+					(target && target->id == hitStunnedPlayer) ||
+					std::any_of(binding.actions.begin(), binding.actions.end(), [&](const auto& action) {
+						if (action.type != "ChangeState") return false;
+						const auto* actor = ResolveEntity(document, action.targetEntityId, action.targetEntityName, entity.id);
+						return actor && actor->id == hitStunnedPlayer;
+					}))) continue;
 				Input* input = Input::GetInstance();
 				const auto keys = ResolveSceneInputKeys(binding.triggerKey, binding.additionalTriggerKeys);
 				condition = input && std::any_of(keys.begin(), keys.end(),

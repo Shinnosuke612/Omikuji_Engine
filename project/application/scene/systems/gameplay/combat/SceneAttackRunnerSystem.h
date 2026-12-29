@@ -172,6 +172,8 @@ public:
 	std::optional<Vector3> GetComboForward(uint64_t owner, uint64_t generation) const;
 	bool IsInGuardRecovery(uint64_t ownerEntityId) const;
 	float GetTime(uint64_t ownerEntityId) const;
+	// 同一実行の実効時刻を返す。即時方式・攻撃が失効した場合は0秒。
+	float GetWeaponBreakDeadline(const SceneDocument& document, uint64_t owner, uint64_t weapon, uint64_t execution) const;
 	// 同一Documentの現在の攻撃だけを参照。名前の借用は次の更新まで。
 	const std::string* GetBodyAnimation(uint64_t owner, uint64_t generation, float& time) const;
 	float GetDuration(uint64_t ownerEntityId) const;

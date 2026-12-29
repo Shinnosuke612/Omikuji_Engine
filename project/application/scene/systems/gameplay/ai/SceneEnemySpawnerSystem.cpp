@@ -7,6 +7,7 @@
 #include "../../../../../engine/collision/OBBCollider.h"
 #include "../../../../../engine/collision/SphereCollider.h"
 #include "../../../../../engine/math/Math.h"
+#include "../../../../../engine/math/Quaternion.h"
 #include "../../../../../engine/utility/EditableResourcePath.h"
 #include "../../../../../engine/utility/StringUtility.h"
 #include "../../../../../engine/utility/Logger.h"
@@ -37,12 +38,12 @@ namespace {
 		}
 		return id == 0;
 	}
-	bool ValidSettings(const SceneComponent& settings) {
-		return (settings.enemySpawnerSpawnAppearance == "Instant" || settings.enemySpawnerSpawnAppearance == "ScaleUp") &&
-			(settings.enemySpawnerSpawnCurve == "Linear" || settings.enemySpawnerSpawnCurve == "EaseOutCubic") &&
-			std::isfinite(settings.enemySpawnerSpawnStartScale) && settings.enemySpawnerSpawnStartScale >= 0.0f &&
-			settings.enemySpawnerSpawnStartScale <= 1.0f && std::isfinite(settings.enemySpawnerSpawnDuration) &&
-			(settings.enemySpawnerSpawnAppearance != "ScaleUp" || settings.enemySpawnerSpawnDuration > 0.0f);
+	bool ValidSettings(const SceneEnemySpawnPoint& settings) {
+		return (settings.spawnAppearance == "Instant" || settings.spawnAppearance == "ScaleUp") &&
+			(settings.spawnCurve == "Linear" || settings.spawnCurve == "EaseOutCubic") &&
+			std::isfinite(settings.spawnStartScale) && settings.spawnStartScale >= 0.0f &&
+			settings.spawnStartScale <= 1.0f && std::isfinite(settings.spawnDuration) &&
+			(settings.spawnAppearance != "ScaleUp" || settings.spawnDuration > 0.0f);
 	}
 
 	bool Finite(const Vector3& p) {
@@ -124,7 +125,7 @@ namespace {
 	}
 }
 
-void SceneEnemySpawnerSystem::Fail(uint64_t spawnerId, Runtime& runtime,
+void SceneEnemySpawnerSystem::Fail(SceneSpawnPointKey spawnerId, Runtime& runtime,
 	ScenePreparationDiagnosticCode code, const std::string& detail) {
 	if (runtime.stopped) return;
 	runtime.stopped = true;
@@ -132,7 +133,8 @@ void SceneEnemySpawnerSystem::Fail(uint64_t spawnerId, Runtime& runtime,
 	runtime.finiteWave.preparationReady = false;
 	if (runtime.finiteWave.state == FiniteWaveState::Running) runtime.finiteWave.state = FiniteWaveState::Failed;
 	runtime.finiteWave.diagnostic = detail;
-	diagnostic_ = { code, documentGeneration_, spawnerId, ++diagnosticSerial_, detail };
+	if (spawnerId.pointId) runtime.finiteWave.diagnostic += " pointId=" + std::to_string(spawnerId.pointId);
+	diagnostic_ = { code, documentGeneration_, spawnerId.spawnerEntityId, ++diagnosticSerial_, runtime.finiteWave.diagnostic };
 }
 
 void SceneEnemySpawnerSystem::CancelPending(SceneDocument& document, Runtime& runtime) {
@@ -153,7 +155,7 @@ void SceneEnemySpawnerSystem::CancelPending(SceneDocument& document, Runtime& ru
 	runtime.cancelPending = false;
 }
 
-void SceneEnemySpawnerSystem::AdvanceInstances(SceneDocument& document, uint64_t spawnerId,
+void SceneEnemySpawnerSystem::AdvanceInstances(SceneDocument& document, SceneSpawnPointKey spawnerId,
 	Runtime& runtime, float deltaTime, bool gameplayAllowed) {
 	for (auto& instance : runtime.instances) {
 		if (instance.appearance == AppearanceState::Prepared) continue;
@@ -242,16 +244,16 @@ void SceneEnemySpawnerSystem::Update(SceneDocument& document, const SceneSpawnUp
 	const float elapsed = std::isfinite(sourceDelta) ? (std::max)(sourceDelta, 0.0f) : 0.0f;
 	// 通常列挙から消えたSpawnerも、取消と破損検出だけは取りこぼさない。
 	for (auto& [id, runtime] : runtimes_) {
-		if (context.blockedEntityIds.contains(id)) continue;
+		if (context.blockedEntityIds.contains(id.spawnerEntityId)) continue;
 		CancelPending(document, runtime);
-		const auto* owner = document.FindEntity(id);
-		const auto* component = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
+		const auto resolved = ResolveEnemySpawnPoint(document, id);
 		const bool pending = std::any_of(runtime.instances.begin(), runtime.instances.end(), [](const Instance& i) {
 			return i.appearance == AppearanceState::Growing || i.appearance == AppearanceState::FullSizePending || i.holdUntilGameplay;
 		});
-		if ((pending || runtime.finiteWave.state == FiniteWaveState::Running) && (!component || !ActiveInHierarchy(document, id)))
+		if ((pending || runtime.finiteWave.state == FiniteWaveState::Running) &&
+			(!resolved || !ActiveInHierarchy(document, id.spawnerEntityId)))
 			Fail(id, runtime, ScenePreparationDiagnosticCode::InvalidReference, "Spawner is no longer active");
-		const bool preparing = std::find(context.preparationSpawnerIds.begin(), context.preparationSpawnerIds.end(), id) != context.preparationSpawnerIds.end();
+		const bool preparing = std::find(context.preparationSpawnPoints.begin(), context.preparationSpawnPoints.end(), id) != context.preparationSpawnPoints.end();
 		const bool distributed = runtime.run == SceneFiniteSpawnRun::DistributedMilestones;
 		if (context.gameplayAllowed && runtime.run != SceneFiniteSpawnRun::Phase &&
 			(!distributed || (!context.distributedSuspended && elapsed > 0.0f))) runtime.holdUntilGameplay = false;
@@ -260,53 +262,63 @@ void SceneEnemySpawnerSystem::Update(SceneDocument& document, const SceneSpawnUp
 		CancelPending(document, runtime);
 		RefreshStatus(document, runtime);
 	}
-	std::vector<uint64_t> spawnerIds;
+	std::vector<SceneSpawnPointKey> spawnerIds;
 	for (const auto& entity : document.GetEntities()) {
 		if (context.blockedEntityIds.contains(entity.id)) continue;
 		const auto* spawner = SceneEntityQuery::FindEnabledComponent(entity, "EnemySpawner");
 		if (!spawner) continue;
-		const auto found = runtimes_.find(entity.id);
-		const bool finite = found != runtimes_.end() && found->second.finiteWave.state == FiniteWaveState::Running;
-		if (found != runtimes_.end() && (found->second.run == SceneFiniteSpawnRun::DistributedMilestones ||
-			(!finite && found->second.run != SceneFiniteSpawnRun::Phase))) continue;
-		if (!context.gameplayAllowed && (!finite || std::find(context.preparationSpawnerIds.begin(), context.preparationSpawnerIds.end(), entity.id) == context.preparationSpawnerIds.end())) continue;
-		if (!spawner->enemySpawnerAutoStart && !finite) continue;
-		if (spawner->enemySpawnerPrefabPath.empty() && spawner->enemySpawnerSpawnAppearance == "Instant" && !finite) continue;
-		spawnerIds.push_back(entity.id);
+		const auto consider = [&](SceneSpawnPointKey key, bool useAutoStart) {
+			const auto found = runtimes_.find(key);
+			const bool finite = found != runtimes_.end() && found->second.finiteWave.state == FiniteWaveState::Running;
+			if (found != runtimes_.end() && (found->second.run == SceneFiniteSpawnRun::DistributedMilestones ||
+				(!finite && found->second.run != SceneFiniteSpawnRun::Phase))) return;
+			if (!finite && !useAutoStart) return;
+			if (!context.gameplayAllowed && (!finite ||
+				std::find(context.preparationSpawnPoints.begin(), context.preparationSpawnPoints.end(), key) ==
+					context.preparationSpawnPoints.end())) return;
+			spawnerIds.push_back(key);
+		};
+		consider({entity.id, 0}, spawner->enemySpawnerSpawnPoints.empty() && spawner->enemySpawnerAutoStart &&
+			(!spawner->enemySpawnerPrefabPath.empty() || spawner->enemySpawnerSpawnAppearance != "Instant"));
+		if (spawner->enemySpawnerSpawnPoints.empty() || !ActiveInHierarchy(document, entity.id)) continue;
+		for (const auto& point : spawner->enemySpawnerSpawnPoints) {
+			if (!point.pointId) continue;
+			consider({entity.id, point.pointId}, point.autoStart &&
+				(!point.prefabPath.empty() || point.spawnAppearance != "Instant"));
+		}
 	}
-	for (uint64_t spawnerId : spawnerIds) {
-		const auto* owner = document.FindEntity(spawnerId);
-		const auto* component = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
-		if (!component) continue;
+	for (const auto spawnerId : spawnerIds) {
+		const auto point = ResolveEnemySpawnPoint(document, spawnerId);
+		if (!point) continue;
 		// InstantiatePrefabでDocument配列が再配置される前に、参照していた設定/位置を値で固定する。
-		const SceneComponent settings = *component;
-		const SceneEntity spawnerEntity = *owner;
+		const auto& settings = point->settings;
 		Runtime& runtime = runtimes_[spawnerId];
 		if (runtime.stopped) continue;
 		if (!ValidSettings(settings)) { Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::InvalidSettings, "Invalid spawn appearance settings"); continue; }
-		if (settings.enemySpawnerSpawnAppearance == "ScaleUp") {
-			if (!ActiveInHierarchy(document, spawnerId) || settings.enemySpawnerPrefabPath.empty()) {
-				Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::InvalidReference, settings.enemySpawnerPrefabPath); continue;
+		if (settings.spawnAppearance == "ScaleUp") {
+			if (!ActiveInHierarchy(document, spawnerId.spawnerEntityId) || settings.prefabPath.empty()) {
+				Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::InvalidReference, settings.prefabPath); continue;
 			}
-			if (runtime.validatedPrefabPath != settings.enemySpawnerPrefabPath) {
+			if (runtime.validatedPrefabPath != settings.prefabPath) {
 				SceneDocument prefab;
-				const auto path = EditableResourcePath::ResolveResource(StringUtility::ToPath(settings.enemySpawnerPrefabPath));
+				const auto path = EditableResourcePath::ResolveResource(StringUtility::ToPath(settings.prefabPath));
 				const bool loaded = prefab.Load(StringUtility::ToUtf8(path));
 				uint64_t rootId = 0;
 				for (const auto& entity : prefab.GetEntities()) if (entity.parentId == 0) {
 					if (rootId) { rootId = 0; break; }
 					rootId = entity.id;
 				}
-				if (!loaded || !rootId) { Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::SpawnFailed, settings.enemySpawnerPrefabPath); continue; }
-				if (!SupportedBranch(prefab, rootId)) { Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::UnsupportedPrefab, settings.enemySpawnerPrefabPath); continue; }
-				runtime.validatedPrefabPath = settings.enemySpawnerPrefabPath;
+				if (!loaded || !rootId) { Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::SpawnFailed, settings.prefabPath); continue; }
+				if (!SupportedBranch(prefab, rootId)) { Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::UnsupportedPrefab, settings.prefabPath); continue; }
+				runtime.validatedPrefabPath = settings.prefabPath;
 			}
 			if (context.gameplayAllowed && elapsed <= 0.0f) continue;
 		}
-		if (runtime.run != SceneFiniteSpawnRun::Phase || !settings.enemySpawnerAutoStart || !context.gameplayAllowed) {
-			if (runtime.finiteWave.state == FiniteWaveState::Running) UpdateFiniteWave(document, spawnerEntity, settings, runtime, elapsed);
+		if (runtime.finiteWave.state == FiniteWaveState::Running) {
+			UpdateFiniteWave(document, spawnerId, settings, runtime, elapsed);
 			continue;
 		}
+		if (!context.gameplayAllowed || !settings.autoStart) continue;
 		std::erase_if(runtime.instances, [&](const Instance& instance) { return !document.FindEntity(instance.rootEntityId); });
 		int alive = 0;
 		Instance* reusable = nullptr;
@@ -314,26 +326,26 @@ void SceneEnemySpawnerSystem::Update(SceneDocument& document, const SceneSpawnUp
 			const auto* root = document.FindEntity(instance.rootEntityId);
 			if (root->active) ++alive; else if (!reusable) reusable = &instance;
 		}
-		const int initial = (std::max)(settings.enemySpawnerInitialCount, 0);
-		const int maxAlive = (std::max)(settings.enemySpawnerMaxAlive, initial);
+		const int initial = (std::max)(settings.initialCount, 0);
+		const int maxAlive = (std::max)(settings.maxAlive, initial);
 		const bool needsInitial = runtime.spawnedInitial < initial;
 		runtime.timer = (std::max)(runtime.timer - elapsed, 0.0f);
 		if (alive >= maxAlive || (!needsInitial && runtime.timer > 0.0f)) continue;
 		const float angle = static_cast<float>(runtime.spawnIndex) * 2.39996323f;
-		const float radius = (std::max)(settings.enemySpawnerRadius, 0.0f);
-		const Vector3& origin = spawnerEntity.transform.translate;
+		const float radius = (std::max)(settings.radius, 0.0f);
+		const Vector3& origin = settings.position;
 		const Vector3 position = { origin.x + std::cos(angle) * radius, origin.y, origin.z + std::sin(angle) * radius };
 		if (!ActivateInstance(document, spawnerId, settings, runtime, reusable, position, false)) continue;
 		if (needsInitial) ++runtime.spawnedInitial;
 		++runtime.spawnIndex;
-		runtime.timer = (std::max)(settings.enemySpawnerInterval, 0.0f);
+		runtime.timer = (std::max)(settings.interval, 0.0f);
 	}
 	if (context.distributedSettings) UpdateDistributed(document, context, elapsed);
 	for (auto& [id, runtime] : runtimes_) { (void)id; CancelPending(document, runtime); RefreshStatus(document, runtime); }
 }
 
-bool SceneEnemySpawnerSystem::ActivateInstance(SceneDocument& document, uint64_t spawnerId,
-	const SceneComponent& settings, Runtime& runtime, Instance* reusable, const Vector3& position, bool finite, bool prepared) {
+bool SceneEnemySpawnerSystem::ActivateInstance(SceneDocument& document, SceneSpawnPointKey spawnerId,
+	const SceneEnemySpawnPoint& settings, Runtime& runtime, Instance* reusable, const Vector3& position, bool finite, bool prepared) {
 #if defined(DEVELOPMENT)
 	const auto prefabStart = EnemySpawnTrace::Clock::now();
 	double prefabMs = 0;
@@ -345,7 +357,7 @@ bool SceneEnemySpawnerSystem::ActivateInstance(SceneDocument& document, uint64_t
 		prefabMs = std::chrono::duration<double, std::milli>(EnemySpawnTrace::Clock::now() - prefabStart).count();
 #endif
 	} else {
-		const uint64_t id = document.InstantiatePrefab(settings.enemySpawnerPrefabPath, 0, true);
+		const uint64_t id = document.InstantiatePrefab(settings.prefabPath, 0, true);
 #if defined(DEVELOPMENT)
 		prefabMs = std::chrono::duration<double, std::milli>(EnemySpawnTrace::Clock::now() - prefabStart).count();
 #endif
@@ -356,16 +368,16 @@ bool SceneEnemySpawnerSystem::ActivateInstance(SceneDocument& document, uint64_t
 		}
 	}
 	if (!activated) {
-		if (!prepared && (finite || settings.enemySpawnerSpawnAppearance == "ScaleUp")) Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::SpawnFailed, settings.enemySpawnerPrefabPath);
+		if (!prepared && (finite || settings.spawnAppearance == "ScaleUp")) Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::SpawnFailed, settings.prefabPath);
 		return false;
 	}
 	activated->activationSerial = ++activationSerial_;
 	activated->waveGeneration = finite ? runtime.finiteWave.generation : 0;
 	activated->elapsed = 0.0f;
-	activated->startScale = settings.enemySpawnerSpawnStartScale;
-	activated->duration = settings.enemySpawnerSpawnDuration;
-	activated->easeOut = settings.enemySpawnerSpawnCurve == "EaseOutCubic";
-	activated->scaleUp = settings.enemySpawnerSpawnAppearance == "ScaleUp";
+	activated->startScale = settings.spawnStartScale;
+	activated->duration = settings.spawnDuration;
+	activated->easeOut = settings.spawnCurve == "EaseOutCubic";
+	activated->scaleUp = settings.spawnAppearance == "ScaleUp";
 	activated->holdUntilGameplay = finite && runtime.holdUntilGameplay;
 	activated->milestoneKillCounted = false;
 	activated->appearance = prepared ? AppearanceState::Prepared : activated->scaleUp ? AppearanceState::Growing : AppearanceState::Ready;
@@ -378,14 +390,14 @@ bool SceneEnemySpawnerSystem::ActivateInstance(SceneDocument& document, uint64_t
 		if (prepared) {
 			if (auto* root = document.FindEntity(activated->rootEntityId)) root->active = false;
 			activated->appearance = AppearanceState::Retired;
-		} else Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::UnsupportedPrefab, settings.enemySpawnerPrefabPath);
+		} else Fail(spawnerId, runtime, ScenePreparationDiagnosticCode::UnsupportedPrefab, settings.prefabPath);
 		return false;
 	}
 	if (finite && !prepared && !activated->scaleUp && runtime.finiteWave.appearanceCompletedCount < (std::numeric_limits<int>::max)())
 		++runtime.finiteWave.appearanceCompletedCount;
 #if defined(DEVELOPMENT)
 	if (EnemySpawnTrace::IsFrameOpen()) {
-		const auto filename = StringUtility::ToPath(settings.enemySpawnerPrefabPath).filename();
+		const auto filename = StringUtility::ToPath(settings.prefabPath).filename();
 		const char* kind = filename == L"SimpleEnemy.prefab.json" ? "small" :
 			filename == L"HeavyEnemy.prefab.json" ? "large" : nullptr;
 		if (kind) {
@@ -404,7 +416,7 @@ bool SceneEnemySpawnerSystem::ActivateInstance(SceneDocument& document, uint64_t
 	return true;
 }
 
-void SceneEnemySpawnerSystem::BeginFiniteWave(uint64_t spawnerEntityId, uint64_t generation, int requestedCount,
+void SceneEnemySpawnerSystem::BeginFiniteWave(SceneSpawnPointKey spawnerEntityId, uint64_t generation, int requestedCount,
 	bool holdUntilGameplay, int openingCount, SceneFiniteSpawnRun run) {
 	Runtime& runtime = runtimes_[spawnerEntityId];
 	auto& status = runtime.finiteWave;
@@ -430,7 +442,7 @@ void SceneEnemySpawnerSystem::BeginFiniteWave(uint64_t spawnerEntityId, uint64_t
 	runtime.spawnIndex = 0;
 }
 
-SceneEnemySpawnerSystem::FiniteWaveStatus SceneEnemySpawnerSystem::GetFiniteWaveStatus(uint64_t spawnerEntityId) const {
+SceneEnemySpawnerSystem::FiniteWaveStatus SceneEnemySpawnerSystem::GetFiniteWaveStatus(SceneSpawnPointKey spawnerEntityId) const {
 	const auto found = runtimes_.find(spawnerEntityId);
 	return found == runtimes_.end() ? FiniteWaveStatus{} : found->second.finiteWave;
 }
@@ -464,6 +476,19 @@ void SceneEnemySpawnerSystem::ConfirmMilestoneKill(uint64_t rootId, uint64_t act
 	}
 }
 
+bool SceneEnemySpawnerSystem::OwnsMilestoneSlot(uint64_t rootId, uint64_t activation) const {
+	if (!activation) return false;
+	for (const auto& [id, runtime] : runtimes_) {
+		(void)id;
+		if (runtime.run == SceneFiniteSpawnRun::Phase || runtime.finiteWave.state != FiniteWaveState::Running) continue;
+		if (std::any_of(runtime.instances.begin(), runtime.instances.end(), [&](const Instance& instance) {
+			return instance.rootEntityId == rootId && instance.activationSerial == activation &&
+				instance.waveGeneration == runtime.finiteWave.generation && !instance.milestoneKillCounted;
+		})) return true;
+	}
+	return false;
+}
+
 void SceneEnemySpawnerSystem::RetireMilestoneDeathsWithoutPresentation(
 	SceneDocument& document, const std::function<bool(const SceneEntity&)>& shouldRetire) {
 	if (documentGeneration_ != document.GetContentGeneration()) return;
@@ -480,7 +505,7 @@ void SceneEnemySpawnerSystem::RetireMilestoneDeathsWithoutPresentation(
 	}
 }
 
-void SceneEnemySpawnerSystem::StopFiniteWave(uint64_t spawnerEntityId) {
+void SceneEnemySpawnerSystem::StopFiniteWave(SceneSpawnPointKey spawnerEntityId) {
 	const auto found = runtimes_.find(spawnerEntityId);
 	if (found == runtimes_.end()) return;
 	found->second.finiteWave.state = FiniteWaveState::Idle;
@@ -492,12 +517,12 @@ void SceneEnemySpawnerSystem::StopFiniteWave(uint64_t spawnerEntityId) {
 	found->second.timer = 0.0f;
 }
 
-void SceneEnemySpawnerSystem::UpdateFiniteWave(SceneDocument& document, const SceneEntity& spawnerEntity,
-	const SceneComponent& spawner, Runtime& runtime, float deltaTime) {
+void SceneEnemySpawnerSystem::UpdateFiniteWave(SceneDocument& document, SceneSpawnPointKey spawnerEntity,
+	const SceneEnemySpawnPoint& spawner, Runtime& runtime, float deltaTime) {
 	auto& status = runtime.finiteWave;
 	const int spawnLimit = runtime.run != SceneFiniteSpawnRun::Phase && runtime.holdUntilGameplay ? runtime.openingCount : status.requestedCount;
-	if (runtime.holdUntilGameplay && spawnLimit > spawner.enemySpawnerMaxAlive) {
-		Fail(spawnerEntity.id, runtime, ScenePreparationDiagnosticCode::CapacityExceeded, "Initial preparation count exceeds max alive"); return;
+	if (runtime.holdUntilGameplay && spawnLimit > spawner.maxAlive) {
+		Fail(spawnerEntity, runtime, ScenePreparationDiagnosticCode::CapacityExceeded, "Initial preparation count exceeds max alive"); return;
 	}
 	std::erase_if(runtime.instances, [&](const Instance& instance) { return !document.FindEntity(instance.rootEntityId); });
 	RefreshStatus(document, runtime);
@@ -513,25 +538,39 @@ void SceneEnemySpawnerSystem::UpdateFiniteWave(SceneDocument& document, const Sc
 	const int reserved = managingBattle ? runtime.milestoneUncountedActive : status.activatedCount;
 	const int spent = managingBattle ? runtime.milestoneConfirmedKills : 0;
 	if (reserved >= spawnLimit - spent ||
-		status.activeCount >= (std::max)(spawner.enemySpawnerMaxAlive, 1) || runtime.timer > 0.0f) return;
+		status.activeCount >= (std::max)(spawner.maxAlive, 1) || runtime.timer > 0.0f) return;
 	const float angle = static_cast<float>(runtime.spawnIndex) * 2.39996323f;
-	const float radius = (std::max)(spawner.enemySpawnerRadius, 0.0f);
-	const Vector3& origin = spawnerEntity.transform.translate;
+	const float radius = (std::max)(spawner.radius, 0.0f);
+	const Vector3& origin = spawner.position;
 	const Vector3 position = { origin.x + std::cos(angle) * radius, origin.y, origin.z + std::sin(angle) * radius };
-	if (!ActivateInstance(document, spawnerEntity.id, spawner, runtime, reusable, position, true)) return;
+	if (!ActivateInstance(document, spawnerEntity, spawner, runtime, reusable, position, true)) return;
 	if (status.activatedCount < (std::numeric_limits<int>::max)()) ++status.activatedCount;
 	++runtime.spawnIndex;
-	runtime.timer = (std::max)(spawner.enemySpawnerInterval, 0.0f);
+	runtime.timer = (std::max)(spawner.interval, 0.0f);
 }
 
-bool SceneEnemySpawnerSystem::PrepareDistributedLayout(const SceneDocument& document, const SceneEntity& owner,
-	const SceneComponent& settings, Runtime& runtime) {
-	if (!runtime.slots.empty()) return runtime.distributedPrefab == settings.enemySpawnerPrefabPath;
-	const auto& path = settings.enemySpawnerPrefabPath;
-	const auto ownerWorld = SceneTransformResolver::ResolveSceneWorldMatrix(document, owner);
-	const Vector3 origin{ownerWorld.m[3][0], ownerWorld.m[3][1], ownerWorld.m[3][2]};
+bool SceneEnemySpawnerSystem::PrepareDistributedLayout(const SceneResolvedEnemySpawnPoint& resolved, Runtime& runtime) {
+	const auto& settings = resolved.settings;
+	if (!runtime.slots.empty()) return runtime.distributedPrefab == settings.prefabPath;
+	const auto& path = settings.prefabPath;
+	const auto& origin = resolved.distributedOrigin;
 	if (!ValidSettings(settings) || path.empty() || !Finite(origin) ||
-		!std::isfinite(settings.enemySpawnerRadius) || settings.enemySpawnerRadius < 0.0f) return false;
+		!std::isfinite(settings.radius) || settings.radius < 0.0f) return false;
+	if (!LoadDistributedBounds(path)) return false;
+	runtime.distributedPrefab = path;
+	runtime.slots.reserve(runtime.finiteWave.requestedCount);
+	// 既存の黄金角を生成・復元で共用し、Run中のリング番号と座標を固定する。
+	for (int i = 0; i < runtime.finiteWave.requestedCount; ++i) {
+		const float angle = static_cast<float>(i) * 2.39996323f;
+		const Vector3 point{origin.x + std::cos(angle) * settings.radius,
+			origin.y, origin.z + std::sin(angle) * settings.radius};
+		if (!Finite(point)) return false;
+		runtime.slots.push_back({point});
+	}
+	return true;
+}
+
+bool SceneEnemySpawnerSystem::LoadDistributedBounds(const std::string& path) {
 	if (!distributedBounds_.contains(path)) {
 		SceneDocument prefab;
 		const auto resolved = EditableResourcePath::ResolveResource(StringUtility::ToPath(path));
@@ -544,6 +583,9 @@ bool SceneEnemySpawnerSystem::PrepareDistributedLayout(const SceneDocument& docu
 		if (!root || !SupportedBranch(prefab, root->id)) return false;
 		const float inf = (std::numeric_limits<float>::infinity)();
 		PrefabBounds bounds{{inf, inf, inf}, {-inf, -inf, -inf}, {}};
+		bounds.solidBottom = inf;
+		bounds.rootRotation = root->transform.rotate;
+		bounds.enemyRoot = SceneEntityQuery::FindEnabledComponent(*root, "EnemyBehavior") != nullptr;
 		const auto include = [&](const Vector3& point) {
 			bounds.min = {(std::min)(bounds.min.x, point.x), (std::min)(bounds.min.y, point.y), (std::min)(bounds.min.z, point.z)};
 			bounds.max = {(std::max)(bounds.max.x, point.x), (std::max)(bounds.max.y, point.y), (std::max)(bounds.max.z, point.z)};
@@ -586,20 +628,67 @@ bool SceneEnemySpawnerSystem::PrepareDistributedLayout(const SceneDocument& docu
 			}
 			include(Math::Subtract(shape.center, half));
 			include(Math::Add(shape.center, half));
-			if (!colliderSettings->colliderIsTrigger) bounds.solidShapes.push_back(shape);
+			if (!colliderSettings->colliderIsTrigger) {
+				bounds.solidShapes.push_back(shape);
+				bounds.solidBottom = (std::min)(bounds.solidBottom, shape.center.y - half.y);
+			}
 		}
 		if (!Finite(bounds.min) || !Finite(bounds.max) || bounds.solidShapes.empty()) return false;
 		distributedBounds_.emplace(path, std::move(bounds));
 	}
-	runtime.distributedPrefab = path;
-	runtime.slots.reserve(runtime.finiteWave.requestedCount);
-	// 既存の黄金角を生成・復元で共用し、Run中のリング番号と座標を固定する。
-	for (int i = 0; i < runtime.finiteWave.requestedCount; ++i) {
-		const float angle = static_cast<float>(i) * 2.39996323f;
-		const Vector3 point{origin.x + std::cos(angle) * settings.enemySpawnerRadius,
-			origin.y, origin.z + std::sin(angle) * settings.enemySpawnerRadius};
-		if (!Finite(point)) return false;
-		runtime.slots.push_back({point});
+	return true;
+}
+
+void SceneEnemySpawnerSystem::SetSpecialAmbush(std::optional<SpecialAmbush> ambush) {
+	specialAmbush_ = std::move(ambush);
+}
+
+Vector3 SceneEnemySpawnerSystem::AmbushRootPosition(const SpecialAmbush& ambush) const {
+	auto position = ambush.position;
+	// 出現点は足元。実PrefabのSolid底面に合わせ、通常個体のrootピボットをそのまま使用する。
+	position.y -= distributedBounds_.at(ambush.prefabPath).solidBottom;
+	position.y += 0.001f;
+	return position;
+}
+
+bool SceneEnemySpawnerSystem::CanPrepareAmbush(const PendingGroup& group, const SceneDistributedSpawnWorld& world) const {
+	const auto& ambush = *group.ambush;
+	const bool recovery = runtimes_.at(group.spawner).slots[group.slots.front()].published;
+	if (!recovery && (!specialAmbush_ || specialAmbush_->site != ambush.site ||
+		specialAmbush_->prefabPath != ambush.prefabPath)) return false;
+	if (!world.ambushHasSupport || !world.ambushHasSupport(ambush.supportFloorId, ambush.position)) return false;
+	const auto boundsEntry = distributedBounds_.find(ambush.prefabPath);
+	if (!distributedView_ || !previousDistributedView_ || boundsEntry == distributedBounds_.end()) return false;
+	const auto& bounds = boundsEntry->second;
+	const auto base = bounds.rootRotation;
+	const auto undo = MakeRotateMatrix({-base.x, -base.y, -base.z, base.w});
+	auto pose = Multiply(undo, MakeRotateMatrix(ambush.rotation));
+	const auto position = AmbushRootPosition(ambush);
+	pose.m[3][0] = position.x;
+	pose.m[3][1] = position.y;
+	pose.m[3][2] = position.z;
+	const float inf = (std::numeric_limits<float>::infinity)();
+	Vector3 min{inf, inf, inf}, max{-inf, -inf, -inf};
+	IncludeTransformedBox(bounds.min, bounds.max, pose, [&](const Vector3& point) {
+		min = {(std::min)(min.x, point.x), (std::min)(min.y, point.y), (std::min)(min.z, point.z)};
+		max = {(std::max)(max.x, point.x), (std::max)(max.y, point.y), (std::max)(max.z, point.z)};
+	});
+	if (!OutsideSpawnView(min, max, distributedView_->viewProjection) ||
+		!OutsideSpawnView(min, max, previousDistributedView_->viewProjection)) return false;
+	const auto rotate = [&](const Vector3& v) {
+		return Vector3{v.x * pose.m[0][0] + v.y * pose.m[1][0] + v.z * pose.m[2][0],
+			v.x * pose.m[0][1] + v.y * pose.m[1][1] + v.z * pose.m[2][1],
+			v.x * pose.m[0][2] + v.y * pose.m[1][2] + v.z * pose.m[2][2]};
+	};
+	for (auto shape : bounds.solidShapes) {
+		shape.center = Math::Add(rotate(shape.center), position);
+		for (auto& axis : shape.axis) axis = rotate(axis);
+		shape.attribute = shape.mask = 0xffffffffu;
+		if (!world.ambushStaticShapeClear || !world.ambushStaticShapeClear(shape)) return false;
+		for (const auto& blocker : world.occupied) {
+			ColliderSweepHit hit;
+			if (SweepColliderTranslation(shape, {}, blocker, {}, hit) != ColliderSweepResult::Miss) return false;
+		}
 	}
 	return true;
 }
@@ -654,6 +743,12 @@ void SceneEnemySpawnerSystem::CancelDistributedPreparation(SceneDocument& docume
 	if (!pendingGroup_) return;
 	if (auto found = runtimes_.find(pendingGroup_->spawner); found != runtimes_.end()) {
 		auto& runtime = found->second;
+		if (const uint64_t root = pendingGroup_->preparedAmbushRoot;
+			root && root != runtime.slots[pendingGroup_->slots.front()].root) {
+			// 公開直前は他SystemもEntity配列を参照中。枝は非表示でプールへ返す。
+			for (auto& instance : runtime.instances)
+				if (instance.rootEntityId == root) instance.ringSlot = -1;
+		}
 		for (auto& instance : runtime.instances) {
 			if (instance.appearance != AppearanceState::Prepared) continue;
 			if (auto* root = document.FindEntity(instance.rootEntityId)) root->active = false;
@@ -668,10 +763,11 @@ void SceneEnemySpawnerSystem::CancelDistributedPreparation(SceneDocument& docume
 void SceneEnemySpawnerSystem::FailDistributedPreparation(SceneDocument& document, const char* reason, size_t missing) {
 	const auto id = pendingGroup_->spawner;
 	const bool opening = pendingGroup_->opening;
-	const std::string detail = std::string("DistributedOffscreen: ") + reason + ", missing " + std::to_string(missing);
+	std::string detail = std::string("DistributedOffscreen: ") + reason + ", missing " + std::to_string(missing);
+	if (!opening && id.pointId) detail += " pointId=" + std::to_string(id.pointId);
 	CancelDistributedPreparation(document);
 	if (opening) Fail(id, runtimes_.at(id), ScenePreparationDiagnosticCode::SpawnFailed, detail);
-	else diagnostic_ = {ScenePreparationDiagnosticCode::SpawnFailed, documentGeneration_, id, ++diagnosticSerial_, detail};
+	else diagnostic_ = {ScenePreparationDiagnosticCode::SpawnFailed, documentGeneration_, id.spawnerEntityId, ++diagnosticSerial_, detail};
 }
 
 bool SceneEnemySpawnerSystem::IsDistributedPreparationEntity(uint64_t entity) const {
@@ -689,13 +785,12 @@ void SceneEnemySpawnerSystem::UpdateDistributed(SceneDocument& document, const S
 	int active = 0;
 	for (auto& [id, runtime] : runtimes_) {
 		if (runtime.run != SceneFiniteSpawnRun::DistributedMilestones || runtime.finiteWave.state != FiniteWaveState::Running) continue;
-		const auto* owner = document.FindEntity(id);
-		const auto* spawner = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
-		if (!spawner || !PrepareDistributedLayout(document, *owner, *spawner, runtime))
+		const auto resolved = ResolveEnemySpawnPoint(document, id);
+		if (!resolved || !PrepareDistributedLayout(*resolved, runtime))
 			Fail(id, runtime, ScenePreparationDiagnosticCode::InvalidSettings, "DistributedOffscreen: prefab/ring bounds");
 		active += runtime.finiteWave.activeCount;
 	}
-	if (opening && context.preparationSpawnerIds.empty()) return;
+	if (opening && context.preparationSpawnPoints.empty()) return;
 	if (!(elapsed > 0.0f)) return;
 	if (!opening) distributedCooldown_ = (std::max)(0.0f, distributedCooldown_ - elapsed);
 	// 停止やCamera切替後は新しい二枚を待ち、古いカメラを理由に仮確保を取り消さない。
@@ -705,26 +800,61 @@ void SceneEnemySpawnerSystem::UpdateDistributed(SceneDocument& document, const S
 	{
 		const int reserved = pendingGroup_ ? static_cast<int>(pendingGroup_->slots.size()) : 0;
 		std::optional<PendingGroup> selected;
-		std::tuple<uint64_t, double, uint64_t> best{};
+		std::tuple<uint64_t, double, SceneSpawnPointKey> best{};
+		if (!opening && !pendingGroup_ && distributedCooldown_ <= 0.0f &&
+			active < settings.concurrentLimit && context.distributedWorld) {
+			bool newAmbush = specialAmbush_ && !specialAmbushPublished_ &&
+				!unusableAmbushPrefabs_.contains(specialAmbush_->prefabPath);
+			if (newAmbush && (!LoadDistributedBounds(specialAmbush_->prefabPath) ||
+				!distributedBounds_.at(specialAmbush_->prefabPath).enemyRoot)) {
+				unusableAmbushPrefabs_.insert(specialAmbush_->prefabPath);
+				newAmbush = false;
+			}
+			for (auto& [id, runtime] : runtimes_) {
+				if (runtime.run != SceneFiniteSpawnRun::DistributedMilestones ||
+					runtime.finiteWave.state != FiniteWaveState::Running || context.blockedEntityIds.contains(id.spawnerEntityId)) continue;
+				const auto resolved = ResolveEnemySpawnPoint(document, id);
+				if (!resolved || !ActiveInHierarchy(document, id.spawnerEntityId) ||
+					runtime.finiteWave.activeCount >= resolved->settings.maxAlive)
+					continue;
+				// 振替元は既存の通常小型。振替先と報酬の区分はPrefab名で判定しない。
+				const bool donor = newAmbush &&
+					StringUtility::ToPath(resolved->settings.prefabPath).filename() == L"SimpleEnemy.prefab.json";
+				for (size_t index = 0; index < runtime.slots.size(); ++index) {
+					const auto& slot = runtime.slots[index];
+					if (slot.spent || (slot.root && ActiveInHierarchy(document, slot.root)) ||
+						(!slot.ambush && (!donor || slot.published))) continue;
+					PendingGroup candidate{id, {index}, 0, false, slot.ambush ? slot.ambush : specialAmbush_};
+					if ((!selected || id < selected->spawner) && CanPrepareAmbush(candidate, *context.distributedWorld))
+						selected = std::move(candidate);
+					break;
+				}
+			}
+			if (selected) {
+				pendingGroup_ = std::move(selected);
+				selected.reset();
+			}
+		}
 		for (auto& [id, runtime] : runtimes_) {
 			if (runtime.run != SceneFiniteSpawnRun::DistributedMilestones || runtime.finiteWave.state != FiniteWaveState::Running) continue;
 			if (pendingGroup_ && pendingGroup_->spawner == id) continue;
-			const auto* owner = document.FindEntity(id);
-			const auto* spawner = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
-			if (!spawner || context.blockedEntityIds.contains(id) || !ActiveInHierarchy(document, id) ||
-				(opening && (!runtime.openingCount || runtime.firstGroupPublished))) {
+			const auto resolved = ResolveEnemySpawnPoint(document, id);
+			if (!resolved || context.blockedEntityIds.contains(id.spawnerEntityId) || !ActiveInHierarchy(document, id.spawnerEntityId) ||
+				(opening && (!runtime.openingCount || runtime.firstGroupPublished ||
+					std::find(context.preparationSpawnPoints.begin(), context.preparationSpawnPoints.end(), id) ==
+						context.preparationSpawnPoints.end()))) {
 				runtime.eligibleSince = 0;
 				continue;
 			}
 			std::vector<size_t> slots;
 			for (size_t index = 0; index < runtime.slots.size(); ++index) {
 				const auto& slot = runtime.slots[index];
-				if (slot.spent || (slot.root && ActiveInHierarchy(document, slot.root))) continue;
+				if (slot.spent || slot.ambush || (slot.root && ActiveInHierarchy(document, slot.root))) continue;
 				slots.push_back(index);
 			}
 			const auto count = static_cast<int>(slots.size());
 			double distanceSq = 0.0;
-			if (!count || count > settings.concurrentLimit - active - reserved || count > spawner->enemySpawnerMaxAlive - runtime.finiteWave.activeCount ||
+			if (!count || count > settings.concurrentLimit - active - reserved || count > resolved->settings.maxAlive - runtime.finiteWave.activeCount ||
 				(!opening && (!context.distributedWorld || !CanPrepareGroup(runtime, slots, settings, *context.distributedWorld, distanceSq)))) {
 				runtime.eligibleSince = 0;
 				continue;
@@ -741,14 +871,14 @@ void SceneEnemySpawnerSystem::UpdateDistributed(SceneDocument& document, const S
 	if (!pendingGroup_) return;
 	auto& group = *pendingGroup_;
 	auto& runtime = runtimes_.at(group.spawner);
-	const auto* owner = document.FindEntity(group.spawner);
-	const auto* spawner = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
+	const auto resolved = ResolveEnemySpawnPoint(document, group.spawner);
 	double distanceSq = 0.0;
-	if (!spawner || runtime.finiteWave.state != FiniteWaveState::Running || !ActiveInHierarchy(document, group.spawner) ||
-		context.blockedEntityIds.contains(group.spawner) || group.opening != opening ||
+	if (!resolved || runtime.finiteWave.state != FiniteWaveState::Running || !ActiveInHierarchy(document, group.spawner.spawnerEntityId) ||
+		context.blockedEntityIds.contains(group.spawner.spawnerEntityId) || group.opening != opening ||
 		static_cast<int>(group.slots.size()) > settings.concurrentLimit - active ||
-		static_cast<int>(group.slots.size()) > spawner->enemySpawnerMaxAlive - runtime.finiteWave.activeCount ||
-		(!opening && (!context.distributedWorld || !CanPrepareGroup(runtime, group.slots, settings, *context.distributedWorld, distanceSq)))) {
+		static_cast<int>(group.slots.size()) > resolved->settings.maxAlive - runtime.finiteWave.activeCount ||
+		(!opening && (!context.distributedWorld || !(group.ambush ? CanPrepareAmbush(group, *context.distributedWorld) :
+			CanPrepareGroup(runtime, group.slots, settings, *context.distributedWorld, distanceSq))))) {
 		CancelDistributedPreparation(document);
 		return;
 	}
@@ -756,24 +886,41 @@ void SceneEnemySpawnerSystem::UpdateDistributed(SceneDocument& document, const S
 	const auto index = group.slots[group.prepared];
 	auto& slot = runtime.slots[index];
 	std::erase_if(runtime.instances, [&](const Instance& instance) { return !document.FindEntity(instance.rootEntityId); });
-	const auto reusable = std::find_if(runtime.instances.begin(), runtime.instances.end(),
-		[&](const Instance& instance) { return instance.rootEntityId == slot.root; });
-	const bool reusing = reusable != runtime.instances.end() &&
-		std::all_of(reusable->baselineEntities.begin(), reusable->baselineEntities.end(),
+	const auto intact = [&](const Instance& instance) {
+		return std::all_of(instance.baselineEntities.begin(), instance.baselineEntities.end(),
 			[&](const auto& entry) { return document.FindEntity(entry.first) != nullptr; });
-	if (!reusing && reusable != runtime.instances.end()) {
+	};
+	auto reusable = std::find_if(runtime.instances.begin(), runtime.instances.end(),
+		[&](const Instance& instance) { return instance.rootEntityId == slot.root; });
+	if (group.ambush && (!slot.published || reusable == runtime.instances.end() || !intact(*reusable)))
+		reusable = std::find_if(runtime.instances.begin(), runtime.instances.end(), [&](const Instance& instance) {
+			return instance.ringSlot < 0 && instance.appearance == AppearanceState::Retired &&
+				instance.specialPrefabPath == group.ambush->prefabPath && intact(instance);
+		});
+	const bool compatible = reusable != runtime.instances.end() && reusable->specialAmbush == group.ambush.has_value();
+	const bool reusing = compatible && intact(*reusable);
+	if (!reusing && compatible) {
 		// 退場時に子が削除された枝は復元できない。同じリング枠だけを新しい枝で回復する。
 		reusable->appearance = AppearanceState::Retired;
 		reusable->ringSlot = -1;
 	}
-	const auto spawnSettings = *spawner; // Prefab追加でDocumentの配列が再配置される。
-	if (!ActivateInstance(document, group.spawner, spawnSettings, runtime, reusing ? &*reusable : nullptr, slot.position, true, true)) {
+	auto spawnSettings = resolved->settings; // Prefab追加でDocumentの配列が再配置される。
+	if (group.ambush) spawnSettings.prefabPath = group.ambush->prefabPath;
+	const auto position = group.ambush ? AmbushRootPosition(*group.ambush) : slot.position;
+	if (!ActivateInstance(document, group.spawner, spawnSettings, runtime, reusing ? &*reusable : nullptr, position, true, true)) {
 		FailDistributedPreparation(document, "prefab activation", group.slots.size() - group.prepared);
 		return;
 	}
 	auto& instance = reusing ? *reusable : runtime.instances.back();
 	instance.ringSlot = static_cast<int>(index);
-	slot.root = instance.rootEntityId;
+	instance.specialAmbush = group.ambush.has_value();
+	if (group.ambush) {
+		instance.specialPrefabPath = group.ambush->prefabPath;
+		group.preparedAmbushRoot = instance.rootEntityId;
+		document.FindEntity(instance.rootEntityId)->transform.rotate = group.ambush->rotation;
+	} else {
+		slot.root = instance.rootEntityId;
+	}
 	++group.prepared;
 }
 
@@ -795,17 +942,17 @@ void SceneEnemySpawnerSystem::PublishDistributed(SceneDocument& document, const 
 		RefreshStatus(document, site);
 		active += site.finiteWave.activeCount;
 	}
-	const auto* owner = document.FindEntity(group.spawner);
-	const auto* spawner = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
+	const auto resolved = ResolveEnemySpawnPoint(document, group.spawner);
 	const int count = static_cast<int>(group.slots.size());
-	if (!spawner || !ActiveInHierarchy(document, group.spawner) ||
-		count > settings.concurrentLimit - active || count > spawner->enemySpawnerMaxAlive - runtime.finiteWave.activeCount) {
+	if (!resolved || !ActiveInHierarchy(document, group.spawner.spawnerEntityId) ||
+		count > settings.concurrentLimit - active || count > resolved->settings.maxAlive - runtime.finiteWave.activeCount) {
 		CancelDistributedPreparation(document);
 		return;
 	}
 	if (!group.opening && (!distributedView_ || !previousDistributedView_)) return;
 	double distanceSq = 0.0;
-	if (!group.opening && (!world || !CanPrepareGroup(runtime, group.slots, settings, *world, distanceSq))) {
+	if (!group.opening && (!world || !(group.ambush ? CanPrepareAmbush(group, *world) :
+		CanPrepareGroup(runtime, group.slots, settings, *world, distanceSq)))) {
 		CancelDistributedPreparation(document);
 		return;
 	}
@@ -824,6 +971,17 @@ void SceneEnemySpawnerSystem::PublishDistributed(SceneDocument& document, const 
 	if (ready != group.slots.size()) {
 		FailDistributedPreparation(document, "object synchronization", group.slots.size() - ready);
 		return;
+	}
+	for (size_t index : group.slots) runtime.slots[index].published = true;
+	if (group.ambush) {
+		auto& slot = runtime.slots[group.slots.front()];
+		for (auto& instance : runtime.instances) {
+			if (instance.rootEntityId == slot.root && instance.rootEntityId != group.preparedAmbushRoot)
+				instance.ringSlot = -1;
+		}
+		slot.root = group.preparedAmbushRoot;
+		slot.ambush = group.ambush;
+		specialAmbushPublished_ = true;
 	}
 	// 全員同時に描画だけを解放。Growing/FullSizePendingを通過するまで次更新の戦闘参加は保留する。
 	for (auto& instance : runtime.instances) {
@@ -864,7 +1022,7 @@ void SceneEnemySpawnerSystem::TraceDistributedSpawn(const SceneDocument& documen
 	uint64_t remainingKills, int nearCombatants, bool suspended) {
 	int published = 0, pendingSlots = 0, eligible = 0;
 	const int reserved = pendingGroup_ ? static_cast<int>(pendingGroup_->slots.size()) : 0;
-	std::vector<uint64_t> sites;
+	std::vector<SceneSpawnPointKey> sites;
 	for (const auto& [id, runtime] : runtimes_) {
 		if (runtime.run != SceneFiniteSpawnRun::DistributedMilestones || runtime.finiteWave.state != FiniteWaveState::Running) continue;
 		published += runtime.finiteWave.activeCount;
@@ -873,7 +1031,7 @@ void SceneEnemySpawnerSystem::TraceDistributedSpawn(const SceneDocument& documen
 	std::sort(sites.begin(), sites.end());
 	const int freeSlots = (std::max)(0, settings.concurrentLimit - published - reserved);
 	std::string candidates;
-	for (uint64_t id : sites) {
+	for (const auto id : sites) {
 		const auto& runtime = runtimes_.at(id);
 		std::vector<size_t> slots;
 		for (size_t i = 0; i < runtime.slots.size(); ++i) {
@@ -884,8 +1042,7 @@ void SceneEnemySpawnerSystem::TraceDistributedSpawn(const SceneDocument& documen
 		if (isReserved) slots = pendingGroup_->slots;
 		else pendingSlots += static_cast<int>(slots.size());
 		if (slots.empty()) continue;
-		const auto* owner = document.FindEntity(id);
-		const auto* spawner = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "EnemySpawner") : nullptr;
+		const auto resolved = ResolveEnemySpawnPoint(document, id);
 		const char* reason = "eligible";
 		double nearest = (std::numeric_limits<double>::infinity)(), farthest = 0.0;
 		if (world) for (size_t i : slots) {
@@ -896,15 +1053,16 @@ void SceneEnemySpawnerSystem::TraceDistributedSpawn(const SceneDocument& documen
 		}
 		const int count = static_cast<int>(slots.size());
 		if (isReserved) reason = "reserved";
-		else if (!spawner || !ActiveInHierarchy(document, id)) reason = "disabled";
+		else if (!resolved || !ActiveInHierarchy(document, id.spawnerEntityId)) reason = "disabled";
 		else if (count > freeSlots) reason = "global_limit";
-		else if (count > spawner->enemySpawnerMaxAlive - runtime.finiteWave.activeCount) reason = "site_limit";
+		else if (count > resolved->settings.maxAlive - runtime.finiteWave.activeCount) reason = "site_limit";
 		else if (!world || !distributedBounds_.contains(runtime.distributedPrefab)) reason = "world_unavailable";
 		else {
 			double distanceSq = 0.0;
 			if (CanPrepareGroup(runtime, slots, settings, *world, distanceSq, &reason)) ++eligible;
 		}
-		candidates += std::format(" {}:{}:{:.1f}..{:.1f}:{}", id, count, nearest, farthest, reason);
+		if (id.pointId) candidates += std::format(" {}.{}:{}:{:.1f}..{:.1f}:{}", id.spawnerEntityId, id.pointId, count, nearest, farthest, reason);
+		else candidates += std::format(" {}:{}:{:.1f}..{:.1f}:{}", id.spawnerEntityId, count, nearest, farthest, reason);
 	}
 	const char* state = suspended ? "suspended" : pendingGroup_ ? "preparing" :
 		!pendingSlots ? "finite_end" : !eligible ? "no_candidate" : distributedCooldown_ > 0 ? "cooldown" : "eligible";
@@ -952,6 +1110,9 @@ void SceneEnemySpawnerSystem::Clear() {
 	SetDistributedView(std::nullopt);
 	pendingGroup_.reset();
 	distributedBounds_.clear();
+	unusableAmbushPrefabs_.clear();
+	specialAmbush_.reset();
+	specialAmbushPublished_ = false;
 	distributedUpdate_ = 0;
 	distributedCooldown_ = 0.0f;
 #if defined(DEVELOPMENT)

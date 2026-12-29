@@ -11,6 +11,7 @@
 #include <wrl.h>
 #include <dxgi1_6.h>
 #include <string>
+#include <vector>
 class SpriteCommon;
 
 class Sprite{
@@ -33,17 +34,22 @@ private://インナークラス
 		Matrix4x4 World;
 	};
 public://公開メンバ関数
+	Sprite() = default;
+	Sprite(const Sprite&) = delete;
+	Sprite& operator=(const Sprite&) = delete;
+
 	//初期化
 	// main専用。公開済み資源を借用し、Readyまで描画しない。
 	bool BeginPreparedInitialize(SpriteCommon& common, const std::string& publishedTextureKey,
 		std::string& diagnostic);
 	RuntimePrepareStep StepPreparedInitialize(SceneRuntimePrepareBudget& remaining, std::string& diagnostic);
-	void Initialize(SpriteCommon* spriteCommon,std::string textureFilePath);
+	// 未使用の個体と公開済みテクスチャが必要。成功後にUpdateや描画を呼べる。
+	bool Initialize(SpriteCommon* spriteCommon, std::string textureFilePath);
 	//更新処理
 	void Update();
 	//描画処理
-	// View別snapshotをBindし、UI編集描画による通常Sceneの定数上書きを防ぐ。
-	void Draw(bool editorView = false);
+	// View別の書込先を確保し、主DIRECTにDrawを記録できた時だけtrueを返す。
+	bool Draw(bool editorView = false);
 	// [0,1] quad→clipの行列を使用する。反転は枠外へ移動せずUVへ適用する。
 	void UpdateUI(const Matrix4x4& unitQuadToClip, const Vector4& color);
 
@@ -75,35 +81,29 @@ private://非公開メンバ関数
 	struct ViewDrawBuffers {
 		Microsoft::WRL::ComPtr<ID3D12Resource> vertices, material, transform;
 	};
-	// texture所有は共有。Draw時の頂点/定数だけを通常ViewとUI編集Viewで分ける。
-	mutable ViewDrawBuffers viewDrawBuffers_[2];
-	void MakeVertexData();
-
-	void MakeMaterialData();
-
-	void MakeTransformationMatrixData();
-
+	struct ViewDrawPool {
+		std::vector<ViewDrawBuffers> buffers;
+		uint64_t epoch = 0;
+		size_t used = 0;
+	};
+	// 同じ主描画epoch内は、一度記録した頂点・定数の領域を再利用しない。
+	ViewDrawPool viewDrawPools_[2];
 	//テクスチャサイズをイメージに合わせる
 	void AdjustTextureSize();
 
 private://メンバ変数
 
 	SpriteCommon* spriteCommon_ = nullptr;
-	//バッファリソース
-	ID3D12Resource* vertexResource;
-	ID3D12Resource* indexResource;
-	ID3D12Resource* materialResource;
-	ID3D12Resource* transformationMatrixResource;
-	//バッファリソース内のデータを指すポインタ
+	// スロット1のIBはGPUが直接読む。Draw時は主DIRECTにも保持を委ねる。
+	Microsoft::WRL::ComPtr<ID3D12Resource> bufferResources_[4];
 	VertexData* vertexData = nullptr;
 	int preparedStage_ = 0;
-	Microsoft::WRL::ComPtr<ID3D12Resource> preparedResources_[4];
 	uint32_t* indexData = nullptr;
 	Material* materialData = nullptr;
 	TransformationMatrix* transformationMatrixData = nullptr;
 	//バッファリソースの使い道wp補足するバッファビュー
-	D3D12_VERTEX_BUFFER_VIEW vertexBufferView;
-	D3D12_INDEX_BUFFER_VIEW indexBufferView;
+	D3D12_VERTEX_BUFFER_VIEW vertexBufferView{};
+	D3D12_INDEX_BUFFER_VIEW indexBufferView{};
 	//テクスチャのファイルパス
 	std::string textureFilePath_;
 

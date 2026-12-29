@@ -32,6 +32,7 @@
 #include "../../engine/particle/ParticleManager.h"
 #include "../player/Player.h"
 #include <algorithm>
+#include <array>
 #include <utility>
 #include <optional>
 #include <numbers>
@@ -49,6 +50,7 @@
 #endif
 
 namespace {
+	constexpr float kNearbyCombatEnemyDistance = 24.0f;
 	constexpr float kWeaponFlightLift = 0.25f;
 	constexpr char kEnemyDirectionTexture[] = "resources/textures/ui/avenue_enemy_direction.png";
 	void PrepareUpgradeHudAssets(const SceneDocument& document, SceneUIRenderSystem& renderer) {
@@ -357,84 +359,190 @@ namespace {
 		return {total.x * share, 0.0f, total.z * share};
 	}
 
-	float BuildingVisibility(
-		const Vector3& camera, const Vector3& focus,
-		const Matrix4x4& world, const Vector3& minimum, const Vector3& maximum, float minimumCoverage
-	) {
+	using FadeVector = std::array<double, 3>;
+
+	double FadeDot(const FadeVector& a, const FadeVector& b) {
+		return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+	}
+
+	FadeVector FadeCross(const FadeVector& a, const FadeVector& b) {
+		return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+	}
+
+	struct BuildingFadeProbe {
+		static constexpr double halfWidth = 2.0; // カメラ直前の箱の半幅と最大奥行き（ワールド単位）。
+		Vector3 origin;
+		FadeVector right, up, forward;
+		double length, rayHalfWidth;
+	};
+
+	// 主画面のカメラごとに一度作る。直前の箱と視線帯は同じ終点で打ち切る。
+	std::optional<BuildingFadeProbe> MakeBuildingFadeProbe(const Camera& camera, const Vector3& focus, float inset, float rayHalfWidth) {
+		const Vector3 origin = camera.GetTranslate();
+		FadeVector forward{double(focus.x) - origin.x, double(focus.y) - origin.y, double(focus.z) - origin.z};
+		const double distance = std::hypot(forward[0], forward[1], forward[2]);
+		if (!std::isfinite(distance) || distance <= inset) return std::nullopt;
+		for (double& value : forward) value /= distance;
+
+		const auto& world = camera.GetWorldMatrix();
+		const FadeVector cameraUp{world.m[1][0], world.m[1][1], world.m[1][2]};
+		FadeVector right = FadeCross(cameraUp, forward);
+		if (FadeDot(right, right) < 1e-12) {
+			const FadeVector alternateUp = std::abs(forward[1]) < 0.9 ? FadeVector{0, 1, 0} : FadeVector{1, 0, 0};
+			right = FadeCross(alternateUp, forward);
+		}
+		const double rightLength = std::hypot(right[0], right[1], right[2]);
+		if (!std::isfinite(rightLength) || rightLength == 0.0) return std::nullopt;
+		for (double& value : right) value /= rightLength;
+		return BuildingFadeProbe{origin, right, FadeCross(forward, right), forward, distance - inset, rayHalfWidth};
+	}
+
+	float BuildingVisibility(const BuildingFadeProbe& probe, const Matrix4x4& world,
+		const Vector3& minimum, const Vector3& maximum, float minimumCoverage) {
 		for (const auto& row : world.m) {
 			for (const float value : row) {
 				if (!std::isfinite(value)) return 1.0f;
 			}
 		}
 		if (world.m[0][3] != 0.0f || world.m[1][3] != 0.0f ||
-			world.m[2][3] != 0.0f || world.m[3][3] != 1.0f) {
-			return 1.0f;
-		}
+			world.m[2][3] != 0.0f || world.m[3][3] != 1.0f) return 1.0f;
 		const float determinant = Determinant(world);
-		// Inverseはこの閾値未満でゼロ行列を返す。
-		if (!std::isfinite(determinant) || std::abs(determinant) < 1e-6f) {
-			return 1.0f;
-		}
-		const Matrix4x4 inverse = Inverse(world);
-		const auto localCoordinate = [&](const Vector3& point, int axis) {
-			return static_cast<double>(point.x) * inverse.m[0][axis] +
-				static_cast<double>(point.y) * inverse.m[1][axis] +
-				static_cast<double>(point.z) * inverse.m[2][axis] +
-				inverse.m[3][axis];
-		};
-		const float low[] = {minimum.x, minimum.y, minimum.z};
-		const float high[] = {maximum.x, maximum.y, maximum.z};
-		double start[3], delta[3], expansionScale[3];
-		for (int axis = 0; axis < 3; ++axis) {
-			start[axis] = localCoordinate(camera, axis);
-			const double end = localCoordinate(focus, axis);
-			// 逆変換の列長でワールド距離をローカルの各面の幅に換算する。
-			expansionScale[axis] = std::hypot(
-				static_cast<double>(inverse.m[0][axis]),
-				static_cast<double>(inverse.m[1][axis]),
-				static_cast<double>(inverse.m[2][axis]));
-			if (!std::isfinite(start[axis]) || !std::isfinite(end) ||
-				!std::isfinite(expansionScale[axis]) ||
-				!std::isfinite(low[axis]) || !std::isfinite(high[axis]) ||
-				low[axis] > high[axis]) {
-				return 1.0f;
-			}
-			delta[axis] = end - start[axis];
-		}
-		const auto intersects = [&](double expansion) {
-			// 注視点より奥を隠さないよう、無限のRayではなく閉区間を比較する。
-			double enter = 0.0;
-			double exit = 1.0;
-			for (int axis = 0; axis < 3; ++axis) {
-				const double padding = expansion * expansionScale[axis];
-				const double minimum = low[axis] - padding;
-				const double maximum = high[axis] + padding;
-				if (delta[axis] == 0.0) {
-					if (start[axis] < minimum || start[axis] > maximum) return false;
-					continue;
-				}
-				const double a = (minimum - start[axis]) / delta[axis];
-				const double b = (maximum - start[axis]) / delta[axis];
-				enter = (std::max)(enter, (std::min)(a, b));
-				exit = (std::min)(exit, (std::max)(a, b));
-				if (enter > exit) return false;
-			}
-			return true;
-		};
+		if (!std::isfinite(determinant) || std::abs(determinant) < 1e-6f) return 1.0f;
 
-		// 元の箱との交差と外側のフェード帯で同じ下限を使い、境界で表示率をつなぐ。
-		if (intersects(0.0)) return minimumCoverage;
-		constexpr double fadeWidth = 2.0; // ALLEY PREVIEWでは1m相当。
-		if (!intersects(fadeWidth)) return 1.0f;
-		double outside = 0.0;
-		double inside = fadeWidth;
-		for (int i = 0; i < 12; ++i) {
-			const double middle = (outside + inside) * 0.5;
-			if (intersects(middle)) inside = middle;
-			else outside = middle;
+		const FadeVector low{minimum.x, minimum.y, minimum.z}, high{maximum.x, maximum.y, maximum.z};
+		FadeVector center{double(world.m[3][0]) - probe.origin.x, double(world.m[3][1]) - probe.origin.y,
+			double(world.m[3][2]) - probe.origin.z};
+		FadeVector edges[3], halfSize{};
+		for (int i = 0; i < 3; ++i) {
+			if (!std::isfinite(low[i]) || !std::isfinite(high[i]) || low[i] > high[i]) return 1.0f;
+			edges[i] = {world.m[i][0], world.m[i][1], world.m[i][2]};
+			halfSize[i] = (high[i] - low[i]) * 0.5;
+			const double midpoint = (high[i] + low[i]) * 0.5;
+			for (int j = 0; j < 3; ++j) center[j] += midpoint * edges[i][j];
 		}
-		const double t = inside / fadeWidth;
-		const double fade = t * t * (3.0 - 2.0 * t);
+
+		// 旧フェード帯の2単位をカメラのすぐ前だけに使う。箱は背後へ張り出さない。
+		constexpr double halfWidth = BuildingFadeProbe::halfWidth;
+		const double boxDepth = (std::min)(probe.length, halfWidth);
+		bool lineHits = true;
+		double boxFraction = 0.0;
+		double rayFraction = probe.rayHalfWidth > 0.0 ? 0.0 : 1.0;
+		const auto overlaps = [&](const FadeVector& axis, double rayLateral = -1.0) {
+			const double radius = halfSize[0] * std::abs(FadeDot(edges[0], axis)) +
+				halfSize[1] * std::abs(FadeDot(edges[1], axis)) + halfSize[2] * std::abs(FadeDot(edges[2], axis));
+			const double projectedCenter = FadeDot(center, axis);
+			const double intervalMin = projectedCenter - radius, intervalMax = projectedCenter + radius;
+			const double forward = FadeDot(probe.forward, axis);
+			const double lineEnd = forward * probe.length;
+			const double lineGap = (std::max)(intervalMin - (std::max)(0.0, lineEnd),
+				(std::min)(0.0, lineEnd) - intervalMax);
+			if (lineGap > 0.0) {
+				lineHits = false;
+				if (rayFraction < 1.0) {
+					// 中心線の射影を左右の成分だけで広げる。奥行きと高さの分離軸は変えない。
+					const double lateral = rayLateral >= 0.0 ? rayLateral : std::abs(FadeDot(probe.right, axis));
+					const double reach = probe.rayHalfWidth * lateral;
+					rayFraction = lineGap >= reach ? 1.0 : (std::max)(rayFraction, lineGap / reach);
+				}
+			}
+
+			// カメラを原点に箱を相似拡大し、この軸で建物に届く最小倍率を求める。
+			// 全分離軸の最大値が接触倍率。視線帯とは別に直前の箱を評価する。
+			if (intervalMin > 0.0 || intervalMax < 0.0) {
+				const double lateral = halfWidth * (std::abs(FadeDot(probe.right, axis)) + std::abs(FadeDot(probe.up, axis)));
+				const double sign = intervalMin > 0.0 ? 1.0 : -1.0;
+				const double reach = lateral + (std::max)(0.0, sign * forward * boxDepth);
+				const double gap = intervalMin > 0.0 ? intervalMin : -intervalMax;
+				if (gap > reach) boxFraction = 1.0;
+				else boxFraction = (std::max)(boxFraction, gap / reach);
+			}
+			return lineHits || boxFraction < 1.0 || rayFraction < 1.0;
+		};
+		// 両方の箱の面法線と辺同士の外積。親の拡縮で建物がせん断されても面を正しく扱う。
+		const FadeVector cameraAxes[] = {probe.forward, probe.right, probe.up};
+		for (int i = 0; i < 3; ++i) {
+			// 視線帯自身の軸では直交成分を厳密に0とし、極端な幅でも高さや終点を膨らませない。
+			if (!overlaps(cameraAxes[i], i == 1 ? 1.0 : 0.0) ||
+				!overlaps(FadeCross(edges[(i + 1) % 3], edges[(i + 2) % 3]))) return 1.0f;
+			for (const auto& cameraAxis : cameraAxes) {
+				if (!overlaps(FadeCross(edges[i], cameraAxis))) return 1.0f;
+			}
+		}
+		if (lineHits) return minimumCoverage;
+		const double fraction = (std::min)(boxFraction, rayFraction);
+		const double fade = fraction * fraction * (3.0 - 2.0 * fraction);
+		return static_cast<float>(minimumCoverage + (1.0 - minimumCoverage) * fade);
+	}
+
+	// 描画・拾得・敵案内で所有棟を共通にする。Collider専用の子は最寄りの描画物に属する。
+	template<class BuildingMap>
+	auto FindColliderBuilding(const SceneDocument& document, const SceneEntity* node, BuildingMap& buildings) {
+		for (size_t depth = 0; node && depth < document.GetEntities().size(); ++depth) {
+			const auto found = buildings.find(node->id);
+			if (found != buildings.end()) return found;
+			const auto* mesh = SceneEntityQuery::FindEnabledComponent(*node, "MeshRenderer");
+			if ((mesh ? !mesh->modelPath.empty() : !node->modelPath.empty()) || !node->parentId) break;
+			node = document.FindEntity(node->parentId);
+		}
+		return buildings.end();
+	}
+
+	float BuildingColliderVisibility(const BuildingFadeProbe& probe, const Collider& collider, float minimumCoverage) {
+		if (collider.GetType() == Collider::Type::OBB) {
+			// GetOBB() は物理・Debug表示と同じ、オフセット・ローカル回転・ワールド拡縮適用後の形状。
+			const auto box = static_cast<const OBBCollider&>(collider).GetOBB();
+			Matrix4x4 world{};
+			for (int i = 0; i < 3; ++i) {
+				world.m[i][0] = box.axis[i].x;
+				world.m[i][1] = box.axis[i].y;
+				world.m[i][2] = box.axis[i].z;
+			}
+			world.m[3][0] = box.center.x;
+			world.m[3][1] = box.center.y;
+			world.m[3][2] = box.center.z;
+			world.m[3][3] = 1.0f;
+			return BuildingVisibility(probe, world, Math::Multiply(box.halfSize, -1.0f), box.halfSize, minimumCoverage);
+		}
+		const auto& sphere = static_cast<const SphereCollider&>(collider);
+		const Vector3 center = sphere.GetWorldCenter();
+		const double radius = sphere.GetRadius();
+		if (!std::isfinite(radius) || radius < 0.0 || !std::isfinite(center.x) ||
+			!std::isfinite(center.y) || !std::isfinite(center.z)) return 1.0f;
+		const FadeVector offset{double(center.x) - probe.origin.x, double(center.y) - probe.origin.y,
+			double(center.z) - probe.origin.z};
+		const double x = std::abs(FadeDot(offset, probe.right)), y = std::abs(FadeDot(offset, probe.up));
+		const double z = FadeDot(offset, probe.forward);
+		const auto intersects = [&](double width, double depth) {
+			const double dx = (std::max)(0.0, x - width), dy = (std::max)(0.0, y - width);
+			const double dz = z - std::clamp(z, 0.0, depth);
+			return dx * dx + dy * dy + dz * dz <= radius * radius;
+		};
+		if (intersects(0.0, probe.length)) return minimumCoverage;
+		constexpr double width = BuildingFadeProbe::halfWidth;
+		const double depth = (std::min)(probe.length, width);
+		double rayFraction = 1.0;
+		if (probe.rayHalfWidth > 0.0) {
+			const double dz = z - std::clamp(z, 0.0, probe.length);
+			// 高さと有限区間からの距離を引き、球が接するのに必要な左右幅だけを求める。
+			const double lateralRadiusSquared = radius * radius - y * y - dz * dz;
+			if (lateralRadiusSquared >= 0.0) {
+				const double gap = (std::max)(0.0, x - std::sqrt(lateralRadiusSquared));
+				rayFraction = (std::min)(1.0, gap / probe.rayHalfWidth);
+			}
+		}
+		double boxFraction = 1.0;
+		// 球にも箱と同じ縁のフェードを適用する。箱を相似拡大したときの最初の接触を探す。
+		if (intersects(width, depth)) {
+			double outside = 0.0;
+			for (int i = 0; i < 12; ++i) {
+				const double middle = (outside + boxFraction) * 0.5;
+				if (intersects(width * middle, depth * middle)) boxFraction = middle;
+				else outside = middle;
+			}
+		}
+		const double fraction = (std::min)(boxFraction, rayFraction);
+		if (fraction == 1.0) return 1.0f;
+		const double fade = fraction * fraction * (3.0 - 2.0 * fraction);
 		return static_cast<float>(minimumCoverage + (1.0 - minimumCoverage) * fade);
 	}
 
@@ -690,6 +798,14 @@ void RuntimeScene::CaptureReplayBeforeDraw(const SceneReplayCaptureRequest& requ
 		if (!objectSystem_.CaptureReplaySubjects(*document, replayHistory_, frame)) {
 			FailDeathReplay(deathReplayStarted_, "DeathResponse:HistoryPose"); return;
 		}
+		if (gameFlowSystem_.ShowsTerminalMilestoneDrop()) {
+			// 終端だけの金平糖はライブ表示に留め、死亡リプレイのモデル採取には残さない。
+			std::erase_if(frame.subjects, [&](const auto& subject) {
+				return std::any_of(milestonePickupObjects_.begin(), milestonePickupObjects_.end(), [&](const auto& entry) {
+					return InWeaponBranch(*document, subject.entityId, entry.second.root);
+				});
+			});
+		}
 		// 初回・終端もモデルと同じ更新後の状態を採取。死亡前から残る同Sceneの粒子を含む。
 		frame.particles = particles->CaptureReplayParticles(particleOwner);
 		if (replayBeginPending_) {
@@ -766,17 +882,21 @@ std::unordered_map<uint64_t, float> RuntimeScene::FindMainViewBuildingVisibility
 	}
 	Vector3 focus{};
 	float minimumCoverage = 1.0f;
-	if (!cameraSystem_.TryGetPlayerFollowFocus(document, focus, minimumCoverage, viewCamera) || minimumCoverage == 1.0f) {
+	float focusInset = 0.0f;
+	float rayHalfWidth = 0.0f;
+	if (!cameraSystem_.TryGetPlayerFollowFocus(document, focus, minimumCoverage, viewCamera, &focusInset, &rayHalfWidth) ||
+		minimumCoverage == 1.0f) {
 		return visibility;
 	}
+	const auto probe = MakeBuildingFadeProbe(*viewCamera, focus, focusInset, rayHalfWidth);
+	if (!probe) return visibility;
 
-	struct Bounds {
-		Vector3 minimum{};
-		Vector3 maximum{};
-		bool valid = false;
+	struct Building {
+		const std::string* modelPath;
+		bool hasCollider = false;
+		float coverage = 1.0f;
 	};
-	// 建物の複製は同じModelを参照する。頂点走査はビューにつき各Model一回とする。
-	std::unordered_map<const Model*, Bounds> boundsByModel;
+	std::unordered_map<uint64_t, Building> buildings;
 	for (const auto& entity : document.GetEntities()) {
 		const auto* renderer = SceneEntityQuery::FindEnabledComponent(entity, "MeshRenderer");
 		const auto& modelPath = renderer ? renderer->modelPath : entity.modelPath;
@@ -784,21 +904,37 @@ std::unordered_map<uint64_t, float> RuntimeScene::FindMainViewBuildingVisibility
 			!SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) {
 			continue;
 		}
-		const auto* object = objectSystem_.FindObject(entity.id);
-		const auto* model = ModelManager::GetInstance()->FindModel(modelPath);
-		if (!object || !model) continue;
-		auto [found, inserted] = boundsByModel.try_emplace(model);
-		auto& bounds = found->second;
-		if (inserted) {
-			bounds.valid = model->GetLocalBounds(bounds.minimum, bounds.maximum);
+		buildings.emplace(entity.id, Building{&modelPath});
+	}
+	if (buildings.empty()) return visibility;
+
+	const Collider* playerCollider = player_ ? player_->GetCollider() : nullptr;
+	for (const auto& entity : document.GetEntities()) {
+		if (!SceneEntityQuery::FindComponent(entity, "OBBCollider")) continue;
+		auto owner = FindColliderBuilding(document, &entity, buildings);
+		if (owner == buildings.end()) continue;
+		auto& building = owner->second;
+		// 設定の有無と今当たれるかを分ける。無効化やマスク変更で古いモデル箱に戻さない。
+		building.hasCollider = true;
+		if (building.coverage == minimumCoverage || !playerCollider ||
+			!SceneEntityQuery::IsEntityActiveInHierarchy(document, entity)) continue;
+		const auto* runtime = objectSystem_.FindModelRuntime(entity.id);
+		const Collider* collider = runtime && runtime->hasCollider ? runtime->collider : nullptr;
+		if (collider && !collider->IsTrigger() && playerCollider->CanCollideWith(*collider)) {
+			building.coverage = (std::min)(building.coverage,
+				BuildingColliderVisibility(*probe, *collider, minimumCoverage));
 		}
-		if (!bounds.valid) continue;
-		const float coverage = BuildingVisibility(
-			viewCamera->GetTranslate(), focus, object->GetWorldMatrix(),
-			bounds.minimum, bounds.maximum, minimumCoverage);
-		if (coverage < 1.0f) {
-			visibility.emplace(entity.id, coverage);
+	}
+	for (const auto& [id, building] : buildings) {
+		float coverage = building.coverage;
+		if (!building.hasCollider) {
+			const auto* object = objectSystem_.FindObject(id);
+			const auto* model = ModelManager::GetInstance()->FindModel(*building.modelPath);
+			Vector3 minimum{}, maximum{};
+			if (!object || !model || !model->GetLocalBounds(minimum, maximum)) continue;
+			coverage = BuildingVisibility(*probe, object->GetWorldMatrix(), minimum, maximum, minimumCoverage);
 		}
+		if (coverage < 1.0f) visibility.emplace(id, coverage);
 	}
 	return visibility;
 }
@@ -807,15 +943,7 @@ namespace {
 	bool BelongsToFadedBuilding(const SceneDocument& document,
 		const std::unordered_map<uint64_t, float>& fadedBuildings, uint64_t colliderId) {
 		if (fadedBuildings.empty()) return false;
-		const auto* node = document.FindEntity(colliderId);
-		// Collider専用の子を最寄りの描画物へ帰属させ、独立した不透明Meshで止める。
-		for (size_t depth = 0; node && depth < document.GetEntities().size(); ++depth) {
-			if (fadedBuildings.contains(node->id)) return true;
-			const auto* mesh = SceneEntityQuery::FindEnabledComponent(*node, "MeshRenderer");
-			if (mesh ? !mesh->modelPath.empty() : !node->modelPath.empty()) return false;
-			node = document.FindEntity(node->parentId);
-		}
-		return false;
+		return FindColliderBuilding(document, document.FindEntity(colliderId), fadedBuildings) != fadedBuildings.end();
 	}
 }
 
@@ -2305,7 +2433,8 @@ void RuntimeScene::SyncMilestonePickupObjects(SceneDocument& document, bool spaw
 		if (!wasDirty) document.MarkClean();
 	}
 	retiredMilestonePickups_.clear();
-	if (!spawnPending || milestonePickupGeneration_ != generation || !gameFlowSystem_.IsPhaseActive()) return;
+	if (!spawnPending || milestonePickupGeneration_ != generation ||
+		(!gameFlowSystem_.IsPhaseActive() && !gameFlowSystem_.ShowsTerminalMilestoneDrop())) return;
 	for (const auto& right : gameFlowSystem_.MilestonePickupRights()) {
 		if (right.state != SceneMilestonePickupState::Pending) continue;
 		auto found = milestonePickupObjects_.find(right.milestone);
@@ -2334,9 +2463,10 @@ void RuntimeScene::SyncMilestonePickupObjects(SceneDocument& document, bool spaw
 
 bool RuntimeScene::UpdateMilestonePickups(SceneDocument& document, bool allowInput, bool pressed, float presentationDelta) {
 	const auto generation = document.GetContentGeneration();
+	const bool terminalDrop = gameFlowSystem_.ShowsTerminalMilestoneDrop();
 	if (milestonePickupGeneration_ != generation || !gameFlowSystem_.UsesMilestonePickups() ||
-		!gameFlowSystem_.HoldsCombatEffects()) ClearMilestonePickups(&document);
-	if (!gameFlowSystem_.UsesMilestonePickups() || !gameFlowSystem_.HoldsCombatEffects() || !player_) return false;
+		(!gameFlowSystem_.HoldsCombatEffects() && !terminalDrop)) ClearMilestonePickups(&document);
+	if (!gameFlowSystem_.UsesMilestonePickups() || (!gameFlowSystem_.HoldsCombatEffects() && !terminalDrop) || !player_) return false;
 	milestonePickupGeneration_ = generation;
 	const auto playerId = gameFlowSystem_.MilestonePlayerId();
 	const auto* actor = document.FindEntity(playerId);
@@ -2346,6 +2476,12 @@ bool RuntimeScene::UpdateMilestonePickups(SceneDocument& document, bool allowInp
 	const bool hasFoot = physicsSystem_.TryGetBodyFootPosition(body, foot);
 	const float elapsed = std::isfinite(presentationDelta) ? (std::max)(0.0f, presentationDelta) : 0.0f;
 	const auto& rights = gameFlowSystem_.MilestonePickupRights();
+	if (terminalDrop) std::erase_if(milestonePickupObjects_, [&](const auto& entry) {
+		if (std::any_of(rights.begin(), rights.end(), [&](const auto& right) { return right.milestone == entry.first; }))
+			return false;
+		if (entry.second.root) RetireMilestonePickup(document, entry.second.root);
+		return true;
+	});
 	std::vector<uint64_t> refreshed;
 	uint64_t eligible = 0, nearest = 0;
 	float bestEligible = (std::numeric_limits<float>::infinity)(), bestNearest = bestEligible;
@@ -2457,7 +2593,7 @@ bool RuntimeScene::UpdateMilestonePickups(SceneDocument& document, bool allowInp
 		}
 	}
 	// この更新で生成・公開された組には、生成前の押下端を使用しない。
-	if (gameFlowSystem_.IsPhaseActive()) for (const auto& right : rights) {
+	if (gameFlowSystem_.IsPhaseActive() || terminalDrop) for (const auto& right : rights) {
 		if (right.state != SceneMilestonePickupState::Pending) continue;
 		auto& pickup = milestonePickupObjects_[right.milestone];
 		if (pickup.root) {
@@ -2494,6 +2630,12 @@ bool RuntimeScene::UpdateMilestonePickups(SceneDocument& document, bool allowInp
 		for (const auto& [otherMilestone, other] : milestonePickupObjects_)
 			if (otherMilestone != right.milestone && !other.collecting && (other.root || other.spawnQueued)) occupied.push_back(other.floor);
 		if (!physicsSystem_.TryResolveMilestonePickupFloor(document, *actor, body, right.deathPosition, occupied, placement)) {
+			if (terminalDrop && right.guaranteedDrop && std::isfinite(right.deathPosition.x) &&
+				std::isfinite(right.deathPosition.y) && std::isfinite(right.deathPosition.z)) {
+				pickup.floor = right.deathPosition;
+				pickup.spawnQueued = true;
+				continue;
+			}
 			// 床の変化で解決できる場合に備えて、撃破位置と回収権を維持する。
 			pickup.retryRemaining = 1.0f;
 			continue;
@@ -2507,6 +2649,7 @@ bool RuntimeScene::UpdateMilestonePickups(SceneDocument& document, bool allowInp
 		view.canPickup = eligible != 0;
 		if (eligible || nearest) view.nearestWorldPosition = milestonePickupObjects_.at(eligible ? eligible : nearest).floor;
 	}
+	if (terminalDrop) view = {};
 	return selecting;
 }
 
@@ -2926,6 +3069,7 @@ void RuntimeScene::SyncWeaponPickup(SceneDocument& document) {
 	if (view.documentGeneration == document.GetContentGeneration() && view.sceneInstanceId == GetSceneInstanceId() &&
 		view.playerId == (settings ? player->id : 0)) return;
 	view = {};
+	pendingWeaponBreak_.reset();
 	ClearWeaponBreakEffects();
 	runtimeEffectSystem_.ClearGroundWeaponMarkers();
 	equippedGroundWeapon_ = false;
@@ -3106,6 +3250,7 @@ bool RuntimeScene::EquipPickupWeapon(SceneDocument& document, uint64_t weaponId)
 	const auto* item = SceneEntityQuery::FindEnabledComponent(*weapon, "PickupWeapon");
 	if (!document.SetParent(weaponId, mount->id)) return false;
 	weaponPickupFlight_.reset();
+	pendingWeaponBreak_.reset();
 	ClearWeaponBreakEffects();
 
 	weapon->transform.translate = item->pickupWeaponMountTranslation;
@@ -3751,22 +3896,34 @@ bool RuntimeScene::SpawnSceneFracture(const SceneEntity& entity, const Vector3& 
 	return true;
 }
 
-void RuntimeScene::AcceptFractureContacts(const SceneDocument& document, const std::vector<SceneFractureContact>& contacts) {
+void RuntimeScene::AcceptFractureContacts(SceneDocument& document, const std::vector<SceneFractureContact>& contacts) {
 	if (fractureDocument_ != &document || fractureGeneration_ != document.GetContentGeneration()) return;
 	for (const auto& contact : contacts) {
-		const auto* prop = document.FindEntity(contact.entityId);
-		if (!prop) continue;
+		auto* prop = document.FindEntity(contact.entityId);
+		if (!prop || !SceneCombatSystem::IsFractureTarget(*prop)) continue;
+		const auto collider = std::find_if(prop->components.begin(), prop->components.end(),
+			[](const SceneComponent& component) { return component.enabled && component.type == "OBBCollider"; });
+		if (collider == prop->components.end()) continue;
 		const auto [hidden, inserted] = hiddenFractureModels_.insert(contact.entityId);
-		if (inserted && !SpawnSceneFracture(*prop, contact.position, contact.direction))
+		if (!inserted) continue;
+		if (!SpawnSceneFracture(*prop, contact.position, contact.direction)) {
 			hiddenFractureModels_.erase(hidden);
+			continue;
+		}
+		// 同じ更新の照会と次の同期・補足命中の両方に、実行中だけ箱の衝突終了を反映する。
+		collider->colliderActive = false;
+		if (auto* runtime = objectSystem_.FindModelRuntime(prop->id); runtime && runtime->collider)
+			runtime->collider->SetActive(false);
 	}
 }
 
 void RuntimeScene::ObserveWeaponPickupHits(SceneDocument& document, const std::vector<SceneCombatHitEvent>& hits, bool breakPhase,
-	const std::unordered_map<uint64_t, Matrix4x4>& sampledWeaponWorlds) {
+	const std::unordered_map<uint64_t, Matrix4x4>& sampledWeaponWorlds,
+	const std::vector<SceneAttackTimeInterval>& attackIntervals, uint64_t advancedExecution, float advancedDeadline) {
 	auto& view = weaponPickupView_;
 	if (!view.equippedId) return;
 	for (const auto& hit : hits) {
+		if (pendingWeaponBreak_) break;
 		if (hit.contentGeneration != view.documentGeneration || hit.attackerEntityId != view.playerId ||
 			!hit.attackExecutionId || !std::isfinite(hit.actualHpDamage) || hit.actualHpDamage <= 0 ||
 			!InWeaponBranch(document, hit.hitBoxId, view.equippedId) ||
@@ -3779,36 +3936,80 @@ void RuntimeScene::ObserveWeaponPickupHits(SceneDocument& document, const std::v
 		}
 #endif
 		if (--view.remainingDurability > 0) continue;
-		const bool spawnBreakParticle = weaponBreakDamage_.execution == hit.attackExecutionId &&
+		const bool enhanced = weaponBreakDamage_.execution == hit.attackExecutionId &&
 			weaponBreakDamage_.generation == hit.contentGeneration &&
 			weaponBreakDamage_.weapon == view.equippedId && weaponBreakDamage_.player == hit.attackerEntityId;
-		if (spawnBreakParticle) {
+		const bool current = attackRunnerSystem_.GetExecutionId(view.playerId) == hit.attackExecutionId;
+		const float deadline = current
+			? attackRunnerSystem_.GetWeaponBreakDeadline(document, view.playerId, view.equippedId, hit.attackExecutionId)
+			: hit.attackExecutionId == advancedExecution ? advancedDeadline : 0.0f;
+		pendingWeaponBreak_ = PendingWeaponBreak{hit.contentGeneration, view.playerId, view.equippedId,
+			hit.attackExecutionId, deadline, hit.hitPosition, hit.knockbackDirection};
+		if (enhanced) {
 			const float stop = hit.hitStopDuration + weaponBreakSettings_.hitStopAddSeconds;
 			if (std::isfinite(stop)) hitStopSystem_.Request(stop);
-			weaponBreakSlowScale_ = weaponBreakSettings_.slowScale;
-			weaponBreakSlowRemaining_ = weaponBreakSettings_.slowSeconds;
+			pendingWeaponBreak_->particlePath = weaponBreakSettings_.particleEffectPath;
+			pendingWeaponBreak_->slowScale = weaponBreakSettings_.slowScale;
+			pendingWeaponBreak_->slowSeconds = weaponBreakSettings_.slowSeconds;
 		}
-		const auto* weapon = document.FindEntity(view.equippedId);
-		const auto* mesh = weapon ? SceneEntityQuery::FindEnabledComponent(*weapon, "MeshRenderer") : nullptr;
-		if (mesh && preparedFracturePaths_.contains(mesh->fractureAssetPath)) {
+		if (deadline <= 0.0f) {
 			const auto sampled = sampledWeaponWorlds.find(hit.windowSerial);
-			// 短いWindowの発火はPhysics分割時に採った手元を使用する。
-			// 採取不能時は既存破壊だけを実行し、違う時刻の形状は出さない。
-			if (sampled != sampledWeaponWorlds.end() || (hit.windowSerial & (uint64_t{1} << 63)) == 0) {
-				if (sampled == sampledWeaponWorlds.end()) objectSystem_.RefreshTransforms(document, {weapon->id});
-				SpawnSceneFracture(*weapon, hit.hitPosition, hit.knockbackDirection,
-					sampled == sampledWeaponWorlds.end() ? nullptr : &sampled->second);
-			}
+			// 即時方式の補足窓は当該窓の姿勢を用い、採取不能なら旧破壊へフォールバック。
+			CommitPendingWeaponBreak(document, breakPhase, true,
+				sampled == sampledWeaponWorlds.end() ? nullptr : &sampled->second,
+				sampled != sampledWeaponWorlds.end() || (hit.windowSerial & (uint64_t{1} << 63)) == 0);
+			return;
 		}
-		// Combatが同じ更新の命中をすべて評価した後で、装備と次の判定を一度だけ終了する。
-		BreakPickupWeapon(document, breakPhase);
-		// スローの開始可否と世代が確定してから、同じ破壊打のワールド座標で一回だけ発生させる。
-		if (spawnBreakParticle)
-			runtimeEffectSystem_.SpawnWeaponBreakParticle(weaponBreakSettings_.particleEffectPath, hit.hitPosition,
-				{GetSceneInstanceId(), document.GetContentGeneration()},
-				weaponSwapSlowRemaining_ > 0.0f ? weaponSwapSlowSerial_ : 0);
+		// 次段と追加周回を止める。現在周回の判定や攻撃時計はCombatの後まで維持する。
+		view.breaking = true;
+		stateMachineSystem_.SuspendComboInput(true);
+		if (current) attackRunnerSystem_.FinishWithoutLoop(view.playerId);
 		break;
 	}
+	if (!pendingWeaponBreak_) return;
+	if (deathSystem_.IsDefeated() || deathSystem_.IsBlocked(view.playerId)) {
+		CommitPendingWeaponBreak(document, false, false);
+		return;
+	}
+	const auto& pending = *pendingWeaponBreak_;
+	const bool sameExecution = attackRunnerSystem_.GetExecutionId(view.playerId) == pending.execution;
+	// 末尾で周回が巻き戻っていても、Combatが照合した同じ実行の区間終端を使う。
+	const bool passedDeadline = std::any_of(attackIntervals.begin(), attackIntervals.end(), [&](const auto& interval) {
+		return interval.documentGeneration == pending.generation && interval.ownerId == pending.player &&
+			interval.attackSetEntityId == pending.weapon && interval.executionId == pending.execution &&
+			interval.currentTime >= pending.deadline;
+	});
+	if (!sameExecution || passedDeadline || attackRunnerSystem_.GetTime(view.playerId) >= pending.deadline ||
+		attackRunnerSystem_.IsFinished(view.playerId))
+		CommitPendingWeaponBreak(document, breakPhase, true);
+}
+
+void RuntimeScene::CommitPendingWeaponBreak(SceneDocument& document, bool breakPhase, bool showEffects,
+	const Matrix4x4* sampledWorld, bool allowFracture) {
+	auto request = std::exchange(pendingWeaponBreak_, std::nullopt);
+	if (!request) return;
+	auto& view = weaponPickupView_;
+	view.breaking = false;
+	if (request->generation != document.GetContentGeneration() || request->player != view.playerId ||
+		request->weapon != view.equippedId || view.remainingDurability != 0) return;
+	if (showEffects && allowFracture) {
+		const auto* weapon = document.FindEntity(request->weapon);
+		const auto* mesh = weapon ? SceneEntityQuery::FindEnabledComponent(*weapon, "MeshRenderer") : nullptr;
+		if (mesh && preparedFracturePaths_.contains(mesh->fractureAssetPath)) {
+			if (!sampledWorld) objectSystem_.RefreshTransforms(document, {weapon->id});
+			SpawnSceneFracture(*weapon, request->hitPosition, request->impactDirection, sampledWorld);
+		}
+	}
+	if (showEffects) {
+		weaponBreakSlowScale_ = request->slowScale;
+		weaponBreakSlowRemaining_ = request->slowSeconds;
+	}
+	BreakPickupWeapon(document, breakPhase);
+	if (!showEffects) weaponPickupAfterBreak_ = false;
+	if (showEffects && !request->particlePath.empty())
+		runtimeEffectSystem_.SpawnWeaponBreakParticle(request->particlePath, request->hitPosition,
+			{GetSceneInstanceId(), document.GetContentGeneration()},
+			weaponSwapSlowRemaining_ > 0.0f ? weaponSwapSlowSerial_ : 0);
 }
 
 void RuntimeScene::BreakPickupWeapon(SceneDocument& document, bool breakPhase) {
@@ -4025,6 +4226,16 @@ std::optional<SceneDistributedSpawnWorld> RuntimeScene::CaptureDistributedSpawnW
 	const auto snapshot = physicsSystem_.CaptureMovementProbeSnapshot(document, bindings, player_, 0);
 	const auto& world = player_->GetObject()->GetWorldMatrix();
 	SceneDistributedSpawnWorld result{{world.m[3][0], world.m[3][1], world.m[3][2]}, {}};
+	result.ambushStaticShapeClear = [this](const ColliderSweepShape& shape) {
+		float fraction = 1.0f;
+		// 接地面は支持として許し、出現時に壁や天井へ重なる位置は除外する。
+		return !physicsSystem_.SweepStaticShape(shape, {}, fraction);
+	};
+	result.ambushHasSupport = [this](uint64_t floor, const Vector3& foot) {
+		SceneStaticRaycastHit support;
+		return physicsSystem_.RaycastStatic({foot.x, foot.y + 0.05f, foot.z}, {0.0f, -1.0f, 0.0f}, 0.10f, support) &&
+			support.entityId == floor && support.normal.y >= 0.65f;
+	};
 	bool hasPlayerShape = false;
 	for (const auto& entry : snapshot.shapes) {
 		if (!entry.valid) return std::nullopt;
@@ -4034,6 +4245,111 @@ std::optional<SceneDistributedSpawnWorld> RuntimeScene::CaptureDistributedSpawnW
 		blocker.attribute = blocker.mask = 0xffffffffu;
 	}
 	return hasPlayerShape ? std::optional{std::move(result)} : std::nullopt;
+}
+
+std::optional<RuntimeScene::AmbushEntranceSample> RuntimeScene::SampleAmbushEntrance() const {
+	if (!player_) return std::nullopt;
+	SceneStaticRaycastHit support;
+	if (!physicsSystem_.TryGetPlayerStaticSupport(player_->GetPhysicsBody(), support)) return std::nullopt;
+	return AmbushEntranceSample{support.entityId, support.position};
+}
+
+void RuntimeScene::ObserveAmbushEntrance(const SceneDocument& document, const std::vector<SceneAmbushSite>& sites,
+	const std::optional<AmbushEntranceSample>& before, const Vector3& voluntaryDelta) {
+	if (ambushSiteGeneration_ != document.GetContentGeneration()) {
+		ambushSiteGeneration_ = document.GetContentGeneration();
+		ambushVisit_.reset();
+	}
+	if (enemySpawnerSystem_.HasPublishedSpecialAmbush()) return;
+	if (sites.empty()) {
+		ambushVisit_.reset();
+		enemySpawnerSystem_.SetSpecialAmbush(std::nullopt);
+		return;
+	}
+	const auto after = SampleAmbushEntrance();
+	std::optional<SceneEnemySpawnerSystem::SpecialAmbush> request;
+	float firstCrossing = (std::numeric_limits<float>::infinity)();
+	constexpr float degreesToRadians = std::numbers::pi_v<float> / 180.0f;
+	for (const auto& site : sites) {
+		const auto floor = site.supportFloorEntityId;
+		const auto depthLimit = site.entryDepth;
+		if (!after || after->floor != floor || !std::isfinite(depthLimit) || depthLimit <= 0.0f ||
+			site.enemyPrefabPath.empty()) continue;
+		const auto* coordinates = site.coordinates ? &*site.coordinates : nullptr;
+		SceneAmbushSiteKey key{SceneAmbushSiteKind::LegacyEntrance, site.entranceEntityId, 0};
+		const SceneEntity* marker = nullptr;
+		Vector3 scale, origin;
+		Vector3 inward;
+		if (coordinates) {
+			if (!coordinates->pointId || !std::isfinite(coordinates->entranceYawDegrees) ||
+				!std::isfinite(coordinates->spawnYawDegrees) ||
+				!(coordinates->entranceWidth > 0.0f) || !(coordinates->entranceHeight > 0.0f)) continue;
+			key = {SceneAmbushSiteKind::Coordinates, gameFlowSystem_.DirectorEntityId(), coordinates->pointId};
+			origin = coordinates->entrancePosition;
+			scale = {coordinates->entranceWidth, coordinates->entranceHeight, 1.0f};
+			const auto yaw = coordinates->entranceYawDegrees * degreesToRadians;
+			inward = {std::sin(yaw), 0.0f, std::cos(yaw)};
+		} else {
+			const auto* entrance = document.FindEntity(site.entranceEntityId);
+			marker = document.FindEntity(site.spawnMarkerEntityId);
+			if (!entrance || !marker ||
+				!SceneEntityQuery::IsEntityActiveInHierarchy(document, *entrance) ||
+				!SceneEntityQuery::IsEntityActiveInHierarchy(document, *marker)) continue;
+			Quaternion rotation;
+			const auto door = SceneTransformResolver::ResolveSceneWorldMatrix(document, *entrance);
+			if (!DecomposeAffineMatrix(door, scale, rotation, origin)) continue;
+			const auto basis = MakeRotateMatrix(rotation);
+			inward = {basis.m[2][0], 0.0f, basis.m[2][2]};
+		}
+		const float horizontal = Math::Length(inward);
+		if (!(horizontal > 1e-5f) || !std::isfinite(horizontal)) continue;
+		inward = Math::Multiply(inward, 1.0f / horizontal);
+		const Vector3 right{inward.z, 0.0f, -inward.x};
+		const float halfWidth = std::abs(scale.x) * 0.5f;
+		const float halfHeight = std::abs(scale.y) * 0.5f;
+		if (!std::isfinite(halfWidth) || !std::isfinite(halfHeight)) continue;
+		const auto current = Math::Subtract(after->foot, origin);
+		const auto depth = Math::Dot(current, inward);
+		if (!(halfWidth > 0.0f && halfHeight > 0.0f && depth >= 0.0f && depth <= depthLimit &&
+			std::abs(Math::Dot(current, right)) <= halfWidth && std::abs(current.y) <= halfHeight)) continue;
+		float crossing = -1.0f;
+		if (!ambushVisit_ || key != *ambushVisit_) {
+			if (!before || before->floor != floor) continue;
+			const auto previous = Math::Subtract(before->foot, origin);
+			const float previousDepth = Math::Dot(previous, inward);
+			if (!(previousDepth < 0.0f) || !(Math::Dot(voluntaryDelta, inward) >= -previousDepth)) continue;
+			crossing = -previousDepth / (depth - previousDepth);
+			const auto point = Math::Add(previous, Math::Multiply(Math::Subtract(current, previous), crossing));
+			if (std::abs(Math::Dot(point, right)) > halfWidth || std::abs(point.y) > halfHeight) continue;
+		}
+		if (request && std::tie(firstCrossing, request->site) <= std::tie(crossing, key)) continue;
+		Vector3 point;
+		float yaw = 0.0f;
+		if (coordinates) {
+			point = coordinates->spawnPosition;
+			yaw = coordinates->spawnYawDegrees * degreesToRadians;
+		} else {
+			const auto start = SceneTransformResolver::ResolveSceneWorldMatrix(document, *marker);
+			Vector3 spawnScale;
+			Quaternion spawnRotation;
+			if (!DecomposeAffineMatrix(start, spawnScale, spawnRotation, point)) continue;
+			const auto spawnBasis = MakeRotateMatrix(spawnRotation);
+			const Vector3 forward{spawnBasis.m[2][0], 0.0f, spawnBasis.m[2][2]};
+			if (!(Math::Length(forward) > 1e-5f)) continue;
+			yaw = std::atan2(forward.x, forward.z);
+		}
+		if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) continue;
+		// 入口と出現点の両方を制作側の下層床に拘束する。
+		SceneStaticRaycastHit spawnFloor;
+		const Vector3 probe{point.x, point.y + 0.05f, point.z};
+		if (!physicsSystem_.RaycastStatic(probe, {0.0f, -1.0f, 0.0f}, 0.10f, spawnFloor) ||
+			spawnFloor.entityId != floor || spawnFloor.normal.y < 0.65f) continue;
+		firstCrossing = crossing;
+		request = SceneEnemySpawnerSystem::SpecialAmbush{key, floor, site.enemyPrefabPath, spawnFloor.position,
+			MakeQuaternionFromEuler({0.0f, yaw, 0.0f})};
+	}
+	ambushVisit_ = request ? std::optional{request->site} : std::nullopt;
+	enemySpawnerSystem_.SetSpecialAmbush(std::move(request));
 }
 
 bool RuntimeScene::IsLiveCombatEnemy(const SceneDocument& document, const SceneEntity& entity, const SceneSpawnFrame& frame) const {
@@ -4089,8 +4405,8 @@ void RuntimeScene::UpdateCombatFocus(const SceneDocument& document, float deltaT
 	combatPresentationCamera_ = cameraSystem_.GetCombatFocusPresentationCamera();
 }
 
-void RuntimeScene::CollectNearbyCombatEnemies(
-	const SceneDocument& document, const SceneSpawnFrame& frame, const Vector3& playerPosition) {
+void RuntimeScene::CollectEnemyDirectionCandidates(
+	const SceneDocument& document, const SceneSpawnFrame& frame, const Vector3& playerPosition, bool collectGuide) {
 	const auto* player = document.FindEntity(gameFlowSystem_.MilestonePlayerId());
 	for (const auto& enemy : document.GetEntities()) {
 		if (!IsLiveCombatEnemy(document, enemy, frame) ||
@@ -4100,7 +4416,9 @@ void RuntimeScene::CollectNearbyCombatEnemies(
 		const auto pos = SceneTransformResolver::ResolveScene3DTransform(document, enemy).translate;
 		if (!IsFiniteWeaponPoint(pos) || std::abs(pos.y - playerPosition.y) > 3.0f) continue;
 		const float distance = std::hypot(pos.x - playerPosition.x, pos.z - playerPosition.z);
-		if (distance <= 24.0f) nearbyCombatEnemies_.push_back({enemy.id, model->replayIncarnation, pos, distance});
+		if (!std::isfinite(distance)) continue;
+		if (distance <= kNearbyCombatEnemyDistance) ++nearbyCombatEnemyCount_;
+		if (collectGuide) enemyDirectionCandidates_.push_back({enemy.id, model->replayIncarnation, pos, distance});
 	}
 }
 
@@ -4131,14 +4449,14 @@ void RuntimeScene::UpdateEnemyDirectionGuide(const SceneDocument& document, cons
 		const auto now = std::chrono::steady_clock::now();
 		if (now < nextEnemyDirectionTrace_) return;
 		nextEnemyDirectionTrace_ = now + std::chrono::seconds(1);
-		Logger::Log(std::format("[EnemyDirection] scene={} generation={} nearby={} result={} entity={} noBounds={} outsideProbes={} blockedProbes={}\n",
-			GetSceneInstanceId(), document.GetContentGeneration(), nearbyCombatEnemies_.size(), reason, target,
+		Logger::Log(std::format("[EnemyDirection] scene={} generation={} nearby={} candidates={} result={} entity={} noBounds={} outsideProbes={} blockedProbes={}\n",
+			GetSceneInstanceId(), document.GetContentGeneration(), nearbyCombatEnemyCount_, enemyDirectionCandidates_.size(), reason, target,
 			unavailableBounds, outsideView, occluded));
 	};
 #endif
-	if (nearbyCombatEnemies_.empty()) {
+	if (enemyDirectionCandidates_.empty()) {
 #if defined(DEVELOPMENT)
-		trace("no-nearby-enemy", 0);
+		trace("no-eligible-enemy", 0);
 #endif
 		return;
 	}
@@ -4146,9 +4464,21 @@ void RuntimeScene::UpdateEnemyDirectionGuide(const SceneDocument& document, cons
 	const Vector3 origin{playerWorld.m[3][0], playerWorld.m[3][1], playerWorld.m[3][2]};
 	const auto eye = camera.GetTranslate();
 	const auto ignoreFades = [&](uint64_t id) { return BelongsToFadedBuilding(document, outlinedBuildings, id); };
-	const NearbyCombatEnemy* nearest = nullptr;
-	const NearbyCombatEnemy* retained = nullptr;
-	for (const auto& enemy : nearbyCombatEnemies_) {
+	const bool hasNearbyEnemies = nearbyCombatEnemyCount_ > 0;
+	const EnemyDirectionCandidate* nearest = nullptr;
+	const EnemyDirectionCandidate* retained = nullptr;
+	for (const auto& enemy : enemyDirectionCandidates_) {
+		if (hasNearbyEnemies && enemy.distance > kNearbyCombatEnemyDistance) continue;
+		if (!nearest || std::tie(enemy.distance, enemy.id) < std::tie(nearest->distance, nearest->id)) nearest = &enemy;
+		if (previous.documentGeneration == document.GetContentGeneration() && previous.sceneInstanceId == GetSceneInstanceId() &&
+			previous.targetId == enemy.id && previous.targetIncarnation == enemy.incarnation) retained = &enemy;
+	}
+	if (!nearest) return;
+	if (retained && retained->distance <= nearest->distance + 0.75f) nearest = retained;
+
+	// 近傍の可視抑止は従来どおり。遠方だけのときは案内候補一体の表示だけを照会する。
+	for (const auto& enemy : enemyDirectionCandidates_) {
+		if (hasNearbyEnemies ? enemy.distance > kNearbyCombatEnemyDistance : &enemy != nearest) continue;
 #if defined(DEVELOPMENT)
 		bool hasBounds = false;
 #endif
@@ -4203,11 +4533,7 @@ void RuntimeScene::UpdateEnemyDirectionGuide(const SceneDocument& document, cons
 #if defined(DEVELOPMENT)
 		if (!hasBounds) ++unavailableBounds;
 #endif
-		if (!nearest || std::tie(enemy.distance, enemy.id) < std::tie(nearest->distance, nearest->id)) nearest = &enemy;
-		if (previous.documentGeneration == document.GetContentGeneration() && previous.sceneInstanceId == GetSceneInstanceId() &&
-			previous.targetId == enemy.id && previous.targetIncarnation == enemy.incarnation) retained = &enemy;
 	}
-	if (retained && retained->distance <= nearest->distance + 0.75f) nearest = retained;
 	enemyDirectionGuide_ = {GetSceneInstanceId(), document.GetContentGeneration(), nearest->id, nearest->incarnation,
 		origin, nearest->position, true};
 #if defined(DEVELOPMENT)
@@ -4334,11 +4660,13 @@ void RuntimeScene::Update(float deltaTime)
 	if ((!playing && !(executionContext && executionContext->IsPaused())) || !activeDocument) {
 		ClearMilestonePickups(activeDocument);
 		weaponPickupView_ = {};
+		pendingWeaponBreak_.reset();
 		groundWeaponSpawns_.clear();
 		ClearLocomotion();
 		CancelWeaponPickup();
 	}
-	if (activeDocument && playing) SyncMilestonePickupObjects(*activeDocument, !deathSystem_.IsDefeated());
+	if (activeDocument && playing)
+		SyncMilestonePickupObjects(*activeDocument, !replayGameFrameReady_);
 	// 既存発生経路をそのまま通し、CPU粒子に発生したSceneの所属を付ける。
 	const SceneReplayParticleOwner particleOwner = playing && activeDocument && GetSceneInstanceId() != kInvalidSceneInstanceId
 		? SceneReplayParticleOwner{GetSceneInstanceId(), activeDocument->GetContentGeneration()}
@@ -4454,6 +4782,8 @@ void RuntimeScene::Update(float deltaTime)
 	std::vector<LocomotionFrame> locomotionFrame;
 	std::vector<SceneSkippedAttackWindow> skippedAttackWindows;
 	std::vector<SceneAttackTimeInterval> attackIntervals;
+	uint64_t advancedBreakExecution = 0;
+	float advancedBreakDeadline = 0.0f;
 	std::vector<SceneAttackEffectRequest> swordLandingEffects;
 	bool swordLaunchAtFrameEnd = false;
 	std::unique_ptr<SceneDocument> attackSampleDocument;
@@ -4461,7 +4791,12 @@ void RuntimeScene::Update(float deltaTime)
 	std::vector<AttackSampleAttachments> attackSampleBones;
 	std::vector<SceneSampledAttackContact> sampledAttackContacts;
 	std::unordered_map<uint64_t, Matrix4x4> sampledFractureWeaponWorlds;
-	struct MilestoneKill { uint64_t enemy, activation; float time; Vector3 foot; };
+	struct MilestoneKill {
+		uint64_t enemy, activation;
+		float time;
+		Vector3 foot;
+		bool guaranteedDrop = false;
+	};
 	std::vector<MilestoneKill> milestoneKills;
 	std::unordered_map<uint64_t, Vector3> spearPulls;
 	std::vector<std::pair<PhysicsBody*, Vector3>> spearPullRestore;
@@ -4477,6 +4812,8 @@ void RuntimeScene::Update(float deltaTime)
 			transitionSystem_.Update(*activeDocument, !uiGameplayInputBlocked_);
 		if (!targetSceneId.empty()) {
 			CancelWeaponPickup();
+			pendingWeaponBreak_.reset();
+			weaponPickupView_.breaking = false;
 			ClearWeaponBreakEffects();
 			runtimeEffectSystem_.ClearGroundWeaponMarkers();
 			runtimeEffectSystem_.BeginComponentGpuStep(activeDocument, GetSceneInstanceId(), 0.0f);
@@ -4507,7 +4844,7 @@ void RuntimeScene::Update(float deltaTime)
 		}
 		for (const SceneGameFlowWaveRequest& request : gameFlowResult.waveRequests) {
 			enemySpawnerSystem_.BeginFiniteWave(
-				request.spawnerEntityId,
+				request.point,
 				request.generation,
 				request.count,
 				request.holdUntilGameplay, request.openingCount, request.run
@@ -4521,13 +4858,23 @@ void RuntimeScene::Update(float deltaTime)
 		gameFlowSystem_.Clear();
 		runUpgradeSystem_.Clear();
 	} else { gameFlowResult = heldDeathFlow_; gameFlowResult.gameplayAllowed = false; }
+	std::vector<SceneAmbushSite> ambushSites;
+	if (activeDocument && gameFlowResult.distributedSpawn && gameFlowSystem_.UsesMilestonePickups() &&
+		!enemySpawnerSystem_.HasPublishedSpecialAmbush()) {
+		const auto* owner = activeDocument->FindEntity(gameFlowSystem_.DirectorEntityId());
+		const auto* director = owner ? SceneEntityQuery::FindEnabledComponent(*owner, "GameFlowDirector") : nullptr;
+		if (director) ambushSites = director->gameFlowAmbushSites;
+	}
+	std::optional<AmbushEntranceSample> ambushSupportBeforeStep;
 	if (!liveParticles || gameFlowSystem_.IsAwaitingUpgrade() || deathSystem_.IsDefeated() ||
 		!activeDocument || attackShake_.generation != activeDocument->GetContentGeneration()) attackShake_ = {};
 	else attackShake_.elapsed += std::isfinite(deltaTime) ? (std::max)(0.0f, deltaTime) : 0.0f;
 	const bool breakPhase = playing && activeDocument && !deathSystem_.IsDefeated() &&
 		(!gameFlowResult.hasDirector || gameFlowSystem_.HoldsCombatEffects());
-	if (!breakPhase || weaponPickupView_.documentGeneration != activeDocument->GetContentGeneration())
+	if (!breakPhase || weaponPickupView_.documentGeneration != activeDocument->GetContentGeneration()) {
+		if (playing && activeDocument) CommitPendingWeaponBreak(*activeDocument, false, false);
 		ClearWeaponBreakEffects();
+	}
 	// 持替の入りと期限は、HitStop中もclamp済みの戦闘deltaと別に進む。
 	const bool tickWeaponEffects = liveParticles &&
 		(!gameFlowSystem_.UsesKillMilestones() || gameFlowResult.gameplayAllowed);
@@ -4631,7 +4978,7 @@ void RuntimeScene::Update(float deltaTime)
 		// Statのinactive除去後にPoolを復元し、同じFrameの全consumerへ参加制限を渡す。
 		if (!deathSystem_.IsDefeated()) {
 			SceneSpawnUpdateContext spawnUpdate{
-				gameplayDeltaTime, deltaTime, gameFlowResult.gameplayAllowed, gameFlowResult.preparationSpawnerIds, deathSystem_.Blocked()
+				gameplayDeltaTime, deltaTime, gameFlowResult.gameplayAllowed, gameFlowResult.preparationSpawnPoints, deathSystem_.Blocked()
 			};
 			if (gameFlowResult.distributedSpawn) {
 				spawnUpdate.distributedSettings = gameFlowResult.distributedSpawn;
@@ -4720,7 +5067,7 @@ void RuntimeScene::Update(float deltaTime)
 					ParticleMovementOrigin(*activeDocument, objectSystem_, *owner),
 					OwnsUpperLocomotionPose(*activeDocument, owner->id, entity.id)});
 			}
-			if (!movementStarts.empty() || !locomotionFrame.empty()) movement = &movementObservation;
+			if (!movementStarts.empty() || !locomotionFrame.empty() || !ambushSites.empty()) movement = &movementObservation;
 			std::erase_if(locomotionRuntimes_, [&](const auto& row) {
 				const auto used = std::any_of(locomotionFrame.begin(), locomotionFrame.end(),
 					[&](const auto& entry) { return entry.visualId == row.first && entry.ownerId == row.second.ownerId; });
@@ -4753,6 +5100,13 @@ void RuntimeScene::Update(float deltaTime)
 			enemySpawnerSystem_.BuildPresentationFrame(*activeDocument, gameFlowResult.gameplayAllowed).blockedEntityIds,
 			deathSystem_.Blocked(), deathTransformEntities_);
 		if (gameFlowResult.gameplayAllowed) {
+			// 終端でStateが実行を片づけた後に補足命中が届く場合も、進めた実行自身の設定を使う。
+			if (weaponPickupView_.remainingDurability == 1 && !pendingWeaponBreak_) {
+				advancedBreakExecution = attackRunnerSystem_.GetExecutionId(weaponPickupView_.playerId);
+				if (advancedBreakExecution)
+					advancedBreakDeadline = attackRunnerSystem_.GetWeaponBreakDeadline(*activeDocument,
+						weaponPickupView_.playerId, weaponPickupView_.equippedId, advancedBreakExecution);
+			}
 			hitReactionSystem_.AdvanceRecoveries(statSystem_, gameplayDeltaTime);
 			attackIntervals = attackRunnerSystem_.Advance(
 				*activeDocument,
@@ -5019,6 +5373,13 @@ void RuntimeScene::Update(float deltaTime)
 
 	const auto* playerEntityForDeath = activeDocument ? activeDocument->FindEntityByName("Player") : nullptr;
 	const bool playerDead = deathSystem_.IsDefeated() || (playerEntityForDeath && deathSystem_.IsBlocked(playerEntityForDeath->id));
+	if (!playing || playerDead || !playerEntityForDeath ||
+		(gameFlowResult.hasDirector && !gameFlowSystem_.HoldsCombatEffects()) ||
+		playerHitStun_.owner != playerEntityForDeath->id ||
+		playerHitStun_.generation != activeDocument->GetContentGeneration()) playerHitStun_ = {};
+	const bool playerHitStunned = playerHitStun_.remaining > 0.0f;
+	if (playerHitStunned && gameFlowResult.gameplayAllowed && gameplayDeltaTime > 0.0f)
+		playerHitStun_.remaining = (std::max)(0.0f, playerHitStun_.remaining - gameplayDeltaTime);
 	const auto* guardBehavior = playerEntityForDeath && playing && player_ && player_->GetObject() &&
 		objectSystem_.FindObject(playerEntityForDeath->id) == player_->GetObject() &&
 		SceneEntityQuery::IsEntityActiveInHierarchy(*activeDocument, *playerEntityForDeath)
@@ -5035,10 +5396,10 @@ void RuntimeScene::Update(float deltaTime)
 	}
 	cameraSystem_.SetGuardInputOwner(guardOwner);
 	if (activeDocument && playing) UpdateWeaponPickup(*activeDocument,
-		!playerDead && gameFlowResult.gameplayAllowed && !uiGameplayInputBlocked_,
+		!playerHitStunned && !playerDead && gameFlowResult.gameplayAllowed && !uiGameplayInputBlocked_,
 		weaponPickupAfterBreak_ ? deltaTime : unstretchedGameplayDelta);
 	// Eの予約が同時ならFは読まず、後段で飛来が取り消されても押下を復活させない。
-	const bool sampleMilestonePickup = liveParticles && !blockMilestonePickupAtStart && !weaponPickupFlight_ &&
+	const bool sampleMilestonePickup = !playerHitStunned && liveParticles && !blockMilestonePickupAtStart && !weaponPickupFlight_ &&
 		!weaponPickupView_.reservedId && !playerDead && gameFlowResult.gameplayAllowed && !uiGameplayInputBlocked_ &&
 		gameFlowSystem_.UsesMilestonePickups();
 	bool milestonePickupPressed = false;
@@ -5047,7 +5408,7 @@ void RuntimeScene::Update(float deltaTime)
 	if (guardSettings) {
 		const auto& settings = *guardSettings;
 		const auto* machine = SceneEntityQuery::FindEnabledComponent(*playerEntityForDeath, "StateMachine");
-		const bool inputAllowed = !playerDead && gameFlowResult.gameplayAllowed && !uiGameplayInputBlocked_ &&
+		const bool inputAllowed = !playerHitStunned && !playerDead && gameFlowResult.gameplayAllowed && !uiGameplayInputBlocked_ &&
 			!spawnFrame_.blockedEntityIds.contains(guardOwner);
 		auto* input = Input::GetInstance();
 		const bool down = input && input->PushMouse(Input::MouseButton::Right);
@@ -5116,18 +5477,21 @@ void RuntimeScene::Update(float deltaTime)
 	std::unordered_set<uint64_t> playerDamageReceivers;
 	std::vector<SceneAppliedKnockback> appliedKnockbacks;
 	Vector3 playerAttackInputDirection{};
+	std::optional<Vector3> playerWalkVelocity;
 	if (player_ && playing && !playerDead) {
 		const bool spearAction = activeDocument && attackRunnerSystem_.IsSpearAction(
 			weaponPickupView_.playerId, activeDocument->GetContentGeneration());
 		const bool swordAirAction = activeDocument && attackRunnerSystem_.IsSwordAirAction(
 			weaponPickupView_.playerId, activeDocument->GetContentGeneration());
-		const bool inputAllowed = gameFlowResult.gameplayAllowed && !uiGameplayInputBlocked_ && !guard_.held &&
+		const bool inputAllowed = !playerHitStunned && gameFlowResult.gameplayAllowed && !uiGameplayInputBlocked_ && !guard_.held &&
 			!spearAction && !swordAirAction;
 #if defined(DEVELOPMENT)
 		if (inputAllowed && sceneManager_) sceneManager_->NotifyGameplayControlsAvailable(GetSceneInstanceId());
 #endif
 		player_->Update(camera_, inputAllowed, bodyTurnStep);
 		const Vector3& playerVelocity = player_->GetPhysicsBody().velocity;
+		if (inputAllowed && !player_->IsInWater() && (playerVelocity.x != 0.0f || playerVelocity.z != 0.0f))
+			playerWalkVelocity = playerVelocity;
 		if (movement) movement->voluntaryVelocity[&player_->GetPhysicsBody()] = playerVelocity;
 		playerAttackInputDirection = { playerVelocity.x, 0.0f, playerVelocity.z };
 		if (Math::Length(playerAttackInputDirection) > 0.0001f) {
@@ -5145,7 +5509,8 @@ void RuntimeScene::Update(float deltaTime)
 			prefabAnimationSystem_,
 			gameplayDeltaTime,
 			spawnFrame_.blockedEntityIds,
-			!uiGameplayInputBlocked_, runUpgradeSystem_.GetModifiers(), movement
+			!uiGameplayInputBlocked_, runUpgradeSystem_.GetModifiers(), movement,
+			playerHitStunned ? playerHitStun_.owner : 0
 		);
 		const auto execution = attackRunnerSystem_.GetExecutionId(weaponPickupView_.playerId);
 		if (execution && execution != previousExecution) {
@@ -5316,10 +5681,18 @@ void RuntimeScene::Update(float deltaTime)
 		swordLaunchAtFrameEnd = swordLaunch && *swordLaunch >= 1.0f;
 		if (swordBody) attackRunnerSystem_.PrepareSwordDive(*activeDocument, physicsSystem_, *swordBody,
 			weaponPickupView_.playerId, gameplayDeltaTime);
+		// 物理へ渡すのは通常入力のまま残った速度だけ。攻撃と吹き飛びは従来の積分を使う。
+		const bool walkingPlayer = playerWalkVelocity && particlePlayerEntityId && !swordLaunch &&
+			!attackRunnerSystem_.IsRunning(particlePlayerEntityId) &&
+			!stateMachineSystem_.HasPendingTransition(particlePlayerEntityId) &&
+			!hitReactionSystem_.IsKnockbackActive(particlePlayerEntityId) &&
+			player_->GetPhysicsBody().velocity.x == playerWalkVelocity->x &&
+			player_->GetPhysicsBody().velocity.z == playerWalkVelocity->z;
+		if (walkingPlayer && !ambushSites.empty()) ambushSupportBeforeStep = SampleAmbushEntrance();
 		const auto stepPhysics = [&](float seconds, const std::vector<SceneControlledMotion>& motion,
 			std::vector<SceneControlledMotionResult>& results) {
 			physicsSystem_.Step(playerDead ? nullptr : player_, gameplayObjectBindings_, seconds,
-				playing, activeDocument, motion, &results, attackSampleDocument ? &movementObservation : movement);
+				playing, activeDocument, motion, &results, attackSampleDocument ? &movementObservation : movement, walkingPlayer);
 		};
 		if (((attackSampleDocument && attackSampleAnimations) || swordLaunch) && !deathWorldMoving &&
 			playing && gameFlowResult.gameplayAllowed && std::isfinite(gameplayDeltaTime) && gameplayDeltaTime > 0.0f) {
@@ -5470,8 +5843,8 @@ void RuntimeScene::Update(float deltaTime)
 				owner, weaponPickupView_.equippedId, continuous);
 			if (!swordLaunchAtFrameEnd && !guard_.held && !stateMachineSystem_.HasPendingTransition(owner) &&
 				attackRunnerSystem_.FinishSwordAirPhysics(*activeDocument, physicsSystem_, player_->GetPhysicsBody(), owner, continuous)) {
-				attackRunnerSystem_.SampleSwordDiveWeapon(*activeDocument, owner);
-				objectSystem_.SyncModels(activeDocument, physicsSystem_, 0.0f, true, false, &attackRunnerSystem_);
+				const auto weapon = attackRunnerSystem_.SampleSwordDiveWeapon(*activeDocument, owner);
+				objectSystem_.RefreshSwordLandingPose(*activeDocument, owner, weapon, attackRunnerSystem_);
 				swordLandingEffects = attackRunnerSystem_.ConsumeEffectRequests();
 			}
 		}
@@ -5627,13 +6000,15 @@ void RuntimeScene::Update(float deltaTime)
 			if (liveParticles && sound && sound->documentGeneration == activeDocument->GetContentGeneration())
 				audioSystem_.PlayAttackSfx(sound->clipPath);
 		}
-		ObserveWeaponPickupHits(*activeDocument, hitEvents, breakPhase, sampledFractureWeaponWorlds);
+		ObserveWeaponPickupHits(*activeDocument, hitEvents, breakPhase, sampledFractureWeaponWorlds,
+			attackIntervals, advancedBreakExecution, advancedBreakDeadline);
 		const auto* milestonePlayer = activeDocument->FindEntity(gameFlowSystem_.MilestonePlayerId());
 		for (const SceneCombatHitEvent& hitEvent : hitEvents) {
 			if (milestonePlayer && hitEvent.attackerEntityId == milestonePlayer->id && hitEvent.lethalHealthTransition &&
 				hitEvent.targetActivationSerial && hitEvent.contentGeneration == activeDocument->GetContentGeneration()) {
 				const auto* enemy = FindMilestoneEnemyRoot(*activeDocument, hitEvent.healthReceiverEntityId);
-				if (enemy && SceneCombatSystem::IsGuardOpponent(*activeDocument, *milestonePlayer, *enemy)) {
+				const auto* behavior = enemy ? SceneEntityQuery::FindEnabledComponent(*enemy, "EnemyBehavior") : nullptr;
+				if (behavior && SceneCombatSystem::IsGuardOpponent(*activeDocument, *milestonePlayer, *enemy)) {
 					// 死亡反応やプール返却で姿勢が変わる前に、この確定撃破の足元を値で持つ。
 					Vector3 foot{};
 					if (gameFlowSystem_.UsesMilestonePickups()) {
@@ -5642,8 +6017,19 @@ void RuntimeScene::Update(float deltaTime)
 							foot = SceneTransformResolver::ResolveScene3DTransform(*activeDocument, *enemy).translate;
 					}
 					milestoneKills.push_back({enemy->id, *hitEvent.targetActivationSerial,
-						std::isfinite(hitEvent.candidateTime) ? hitEvent.candidateTime : 1.0f, foot});
+						std::isfinite(hitEvent.candidateTime) ? hitEvent.candidateTime : 1.0f, foot,
+						behavior->enemyKillRewardMode == "GuaranteedUpgradeDrop"});
 				}
+			}
+			if (!deathSystem_.IsDefeated() && !hitEvent.lethalHealthTransition &&
+				particlePlayerEntityId && hitEvent.healthReceiverEntityId == particlePlayerEntityId &&
+				hitEvent.attackerEntityId != particlePlayerEntityId &&
+				hitEvent.contentGeneration == activeDocument->GetContentGeneration() &&
+				std::isfinite(hitEvent.actualHpDamage) && hitEvent.actualHpDamage > 0.0f &&
+				std::isfinite(hitEvent.playerHitStunSeconds) && hitEvent.playerHitStunSeconds > 0.0f) {
+				playerHitStun_ = {hitEvent.contentGeneration, particlePlayerEntityId,
+					(std::max)(playerHitStun_.remaining, hitEvent.playerHitStunSeconds)};
+				stateMachineSystem_.DiscardComboReservation(particlePlayerEntityId);
 			}
 			if (weaponPickupFlight_ && hitEvent.actualHpDamage > 0.0f &&
 				(hitEvent.targetEntityId == weaponPickupView_.playerId || hitEvent.healthReceiverEntityId == weaponPickupView_.playerId))
@@ -5667,6 +6053,12 @@ void RuntimeScene::Update(float deltaTime)
 			hitEvents,
 			gameplayDeltaTime, reactionDecisions
 		);
+		// 強制反応が次の攻撃更新を中断する場合は、消費済みの武器だけを先に退場させる。
+		if (pendingWeaponBreak_ && (deathSystem_.IsDefeated() || deathSystem_.IsBlocked(weaponPickupView_.playerId))) {
+			CommitPendingWeaponBreak(*activeDocument, false, false);
+		} else if (pendingWeaponBreak_ && stateMachineSystem_.HasPendingTransition(weaponPickupView_.playerId)) {
+			CommitPendingWeaponBreak(*activeDocument, breakPhase, true);
+		}
 		// 同時に他の攻撃が通常反応を予約しても、成功時の押し戻しは対象ごとに一回残す。
 		if (!deathSystem_.IsDefeated()) for (const auto& push : parryPushes) {
 			if (!deathSystem_.IsBlocked(push.owner)) hitReactionSystem_.QueueParryPush(push.owner, push.velocity, push.duration);
@@ -5729,6 +6121,7 @@ void RuntimeScene::Update(float deltaTime)
 	}
 	if (activeDocument && playing && !weaponPickupView_.equippedId)
 		UpdateWeaponPickup(*activeDocument, gameFlowResult.gameplayAllowed &&
+			!playerHitStunned && playerHitStun_.remaining <= 0.0f &&
 			!uiGameplayInputBlocked_ && !deathSystem_.IsDefeated(), 0.0f);
 	RefreshMovementBoundary(editing);
 	// Transform確定後に環境設定とDebug形状を登録し、描画時の状態を揃える。
@@ -5823,7 +6216,8 @@ void RuntimeScene::Update(float deltaTime)
 			eventSignals,
 			spawnFrame_.blockedEntityIds,
 			!uiGameplayInputBlocked_,
-			evaluateGameplay
+			evaluateGameplay,
+			playerHitStunned || playerHitStun_.remaining > 0.0f ? playerHitStun_.owner : 0
 		);
 		// 遷移などで早期returnする前に、このUpdateの実被弾と初回有効化を処理する。
 		runtimeEffectSystem_.SpawnComponentParticles(*activeDocument, healthSystem_, playerDamageReceivers, particlePlayerEntityId, appliedKnockbacks);
@@ -5912,13 +6306,16 @@ void RuntimeScene::Update(float deltaTime)
 	}
 	if (activeDocument && playing) {
 		deathSystem_.Observe(*activeDocument, statSystem_);
+		gameFlowSystem_.BeginMilestoneKillBatch();
 		if (gameFlowSystem_.UsesMilestonePickups()) std::stable_sort(milestoneKills.begin(), milestoneKills.end(),
 			[](const MilestoneKill& a, const MilestoneKill& b) {
 				return std::tie(a.time, a.enemy, a.activation) < std::tie(b.time, b.enemy, b.activation);
 			});
 		for (const auto& kill : milestoneKills) {
+			const bool ownsSlot = enemySpawnerSystem_.OwnsMilestoneSlot(kill.enemy, kill.activation);
 			if (enemySpawnerSystem_.GetActivationSerial(*activeDocument, kill.enemy) == kill.activation &&
-				gameFlowSystem_.RecordKill(kill.enemy, kill.activation, kill.foot))
+				gameFlowSystem_.RecordKill(kill.enemy, kill.activation, kill.foot,
+					kill.guaranteedDrop, ownsSlot) && ownsSlot)
 				enemySpawnerSystem_.ConfirmMilestoneKill(kill.enemy, kill.activation);
 		}
 		if (deathSystem_.IsDefeated() && gameFlowSystem_.UsesKillMilestones()) {
@@ -5942,16 +6339,20 @@ void RuntimeScene::Update(float deltaTime)
 			ReportPreparationDiagnostic(gameFlowResult.diagnostic, flowDiagnosticSerial_);
 			for (const auto& r : gameFlowResult.entityRequests) if (auto* e = activeDocument->FindEntity(r.entityId)) e->active = r.active;
 			for (const auto& r : gameFlowResult.waveRequests)
-				enemySpawnerSystem_.BeginFiniteWave(r.spawnerEntityId, r.generation, r.count, r.holdUntilGameplay, r.openingCount, r.run);
+				enemySpawnerSystem_.BeginFiniteWave(r.point, r.generation, r.count, r.holdUntilGameplay, r.openingCount, r.run);
 			for (const auto& r : gameFlowResult.motionRequests) {
 				if (r.type == SceneGameFlowMotionRequestType::Reset) textMotionSystem_.Reset(r.entityId);
 				else textMotionSystem_.Play(*activeDocument, r.entityId, r.clipId);
 			}
 		}
-		if (deathSystem_.IsDefeated()) ClearMilestonePickups(activeDocument);
+		if (deathSystem_.IsDefeated()) {
+			if (gameFlowSystem_.ShowsTerminalMilestoneDrop() && !replayGameFrameReady_)
+				UpdateMilestonePickups(*activeDocument, false, false, liveParticles ? deltaTime : 0.0f);
+			else ClearMilestonePickups(activeDocument);
+		}
 		else {
 			const bool canCollectMilestone = sampleMilestonePickup && gameFlowResult.gameplayAllowed &&
-				!uiGameplayInputBlocked_ && !weaponPickupFlight_ && !weaponPickupView_.reservedId;
+				playerHitStun_.remaining <= 0.0f && !uiGameplayInputBlocked_ && !weaponPickupFlight_ && !weaponPickupView_.reservedId;
 			if (UpdateMilestonePickups(*activeDocument, canCollectMilestone, milestonePickupPressed,
 				liveParticles ? deltaTime : 0.0f)) gameFlowResult.gameplayAllowed = false;
 			UpdateMilestoneUpgradeFlight(*activeDocument, liveParticles ? deltaTime : 0.0f);
@@ -5963,6 +6364,7 @@ void RuntimeScene::Update(float deltaTime)
 			stateMachineSystem_.SuspendComboInput(true);
 		}
 		if (deathSystem_.IsDefeated() || (gameFlowResult.hasDirector && !gameFlowSystem_.HoldsCombatEffects())) {
+			CommitPendingWeaponBreak(*activeDocument, false, false);
 			if (fractureEffectsActive_) {
 				objectSystem_.ClearModelFractures();
 				fractureEffectsActive_ = false;
@@ -6096,11 +6498,18 @@ void RuntimeScene::Update(float deltaTime)
 	// Eventによる消失/階層変更をIDで再確認。Simulation中のsnapshotは変えない。
 	if (activeDocument && playing) {
 		if (gameFlowResult.distributedSpawn) {
-			const bool preparingOpening = !gameFlowResult.preparationSpawnerIds.empty();
+			const bool preparingOpening = !gameFlowResult.preparationSpawnPoints.empty();
 			const bool suspended = !liveParticles || gamePauseSystem_.IsPaused() ||
 				deathSystem_.IsDefeated() || gameFlowSystem_.IsAwaitingUpgrade() ||
 				(sceneManager_ && sceneManager_->IsTransitionHeld()) || uiControl_.blockGameplayInput ||
 				(gameFlowResult.gameplayAllowed && !(gameplayDeltaTime > 0.0f));
+			if (!suspended && gameFlowResult.gameplayAllowed) {
+				const auto delta = movementObservation.voluntaryLocalDelta.find(particlePlayerEntityId);
+				const bool continuous = !movementObservation.discontinuous.contains(particlePlayerEntityId);
+				if (!continuous) ambushVisit_.reset();
+				ObserveAmbushEntrance(*activeDocument, ambushSites, continuous ? ambushSupportBeforeStep : std::nullopt,
+					delta != movementObservation.voluntaryLocalDelta.end() && continuous ? delta->second : Vector3{});
+			}
 			enemySpawnerSystem_.SetDistributedView(!suspended && gameFlowResult.gameplayAllowed
 				? CaptureDistributedSpawnView(*activeDocument) : std::nullopt);
 			if (!suspended && (preparingOpening || gameFlowResult.gameplayAllowed) &&
@@ -6115,7 +6524,8 @@ void RuntimeScene::Update(float deltaTime)
 	const bool updateAfterimages = activeDocument && liveParticles && gameFlowResult.gameplayAllowed &&
 		!gameFlowSystem_.IsAwaitingUpgrade() && weaponSwapSlowRemaining_ > 0.0f;
 	SceneSpawnFrame finalPresentation;
-	nearbyCombatEnemies_.clear();
+	enemyDirectionCandidates_.clear();
+	nearbyCombatEnemyCount_ = 0;
 #if defined(DEVELOPMENT)
 	const auto battleSeconds = gameFlowSystem_.GetBattleElapsedSeconds();
 	const bool traceSpawn = activeDocument && liveParticles && gameFlowResult.distributedSpawn &&
@@ -6127,11 +6537,12 @@ void RuntimeScene::Update(float deltaTime)
 	if (activeDocument) objectSystem_.ObserveReplaySubjects(*activeDocument);
 	if (activeDocument && playing) {
 		finalPresentation = enemySpawnerSystem_.BuildPresentationFrame(*activeDocument, gameFlowResult.gameplayAllowed);
-		if (gameFlowResult.distributedSpawn && (traceSpawn || CanShowEnemyDirectionGuide(*activeDocument)) &&
+		const bool collectGuide = gameFlowResult.distributedSpawn && CanShowEnemyDirectionGuide(*activeDocument);
+		if ((traceSpawn || collectGuide) &&
 			player_ && player_->GetObject()) {
 			const auto& world = player_->GetObject()->GetWorldMatrix();
-			CollectNearbyCombatEnemies(*activeDocument, finalPresentation,
-				{world.m[3][0], world.m[3][1], world.m[3][2]});
+			CollectEnemyDirectionCandidates(*activeDocument, finalPresentation,
+				{world.m[3][0], world.m[3][1], world.m[3][2]}, collectGuide);
 		}
 		if (updateAfterimages) objectSystem_.SetSpawnPresentationFrame(finalPresentation);
 		else objectSystem_.SetSpawnPresentationFrame(std::move(finalPresentation));
@@ -6140,7 +6551,7 @@ void RuntimeScene::Update(float deltaTime)
 	if (traceSpawn) {
 		enemySpawnerSystem_.TraceDistributedSpawn(*activeDocument, *gameFlowResult.distributedSpawn,
 			CaptureDistributedSpawnWorld(*activeDocument), GetSceneInstanceId(), battleSeconds,
-			gameFlowSystem_.GetRemainingMilestoneKills(), static_cast<int>(nearbyCombatEnemies_.size()),
+			gameFlowSystem_.GetRemainingMilestoneKills(), static_cast<int>(nearbyCombatEnemyCount_),
 			!gameFlowResult.gameplayAllowed || !(gameplayDeltaTime > 0.0f));
 	}
 #endif
@@ -6709,7 +7120,8 @@ void RuntimeScene::Finalize()
 	if (auto* document = GetSceneDocument()) SyncMilestonePickupObjects(*document, false);
 	ParticleManager::GetInstance()->ClearWeaponBreakBursts({GetSceneInstanceId(), 0});
 	ClearCombatFocus();
-	nearbyCombatEnemies_.clear();
+	enemyDirectionCandidates_.clear();
+	nearbyCombatEnemyCount_ = 0;
 	enemyDirectionGuide_ = {};
 	ClearLiveWeaponFx();
 	weaponTrailEffects_.clear();
@@ -6717,6 +7129,7 @@ void RuntimeScene::Finalize()
 	ClearWeaponBreakEffects();
 	groundWeaponSpawns_.clear();
 	weaponPickupView_ = {};
+	pendingWeaponBreak_.reset();
 	CancelWeaponPickup();
 	ReleaseGuard();
 	guard_ = {};
@@ -6923,6 +7336,9 @@ void RuntimeScene::ApplyDeathActions(SceneDocument& document, bool transformOnly
 }
 
 void RuntimeScene::ClearDeathWorldContinuation() {
+    playerHitStun_ = {};
+    ambushSiteGeneration_ = 0;
+    ambushVisit_.reset();
     replayCompletion_={}; replayMenuSource_={}; replayMenuDrawToken_={};
     replayMenuPresented_=false; replayPresentationAllowed_=false;
     replayGameFrameReady_ = false; replayGameFrame_ = {}; replayViews_.clear();

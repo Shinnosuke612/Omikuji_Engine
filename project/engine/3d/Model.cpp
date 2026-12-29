@@ -9,10 +9,14 @@
 #include "../utility/Logger.h"
 #include "../utility/EditableResourcePath.h"
 #include "../utility/StringUtility.h"
+#include <Windows.h>
+#include <bcrypt.h>
 #include <DirectXTex.h>
 #include <assimp/Importer.hpp>
 #include <assimp/scene.h>
 #include <assimp/postprocess.h>
+#include <assimp/version.h>
+#include "../../externals/nlohmann/json.hpp"
 #include <filesystem>
 #include <exception>
 #include <cstdlib>
@@ -24,11 +28,122 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <string_view>
 #include <utility>
+#if defined(DEVELOPMENT)
+#include <format>
+#endif
+#pragma comment(lib, "bcrypt.lib")
 
 namespace {
 
 constexpr const char* kDefaultModelTexture = "resources/human/white.png";
+constexpr char kOfficeSource[] = "resources/alley/modern_office/modern_office_building.glb";
+constexpr char kOfficeTexture[] = "embedded0#base-color-rgb";
+constexpr char kOfficeRecipe[] = "assimp-glb-wic-gray-rgba8-srgb-full-mips-v1";
+constexpr size_t kOfficeFileLimit = 128 * 1024 * 1024;
+
+bool IsOfficeCookModel(const std::filesystem::path& modelPath) {
+	const auto modelFolder = modelPath.parent_path();
+	const auto alley = modelFolder.parent_path();
+	return modelPath.filename() == L"modern_office_building.glb" && modelFolder.filename() == L"modern_office" &&
+		alley.filename() == L"alley" && alley.parent_path().filename() == L"resources";
+}
+
+// 読込専用view。元GLBはAssimpの読込前から開き、ハッシュ照合まで差替えと書込を抑止する。
+class OfficeCookFile {
+public:
+	OfficeCookFile() = default;
+	OfficeCookFile(const OfficeCookFile&) = delete;
+	OfficeCookFile& operator=(const OfficeCookFile&) = delete;
+	~OfficeCookFile() {
+		if (data) UnmapViewOfFile(data);
+		if (mapping_ != nullptr) CloseHandle(mapping_);
+		if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+	}
+	bool Open(const std::filesystem::path& path, size_t limit) {
+		file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		LARGE_INTEGER length{};
+		if (file_ == INVALID_HANDLE_VALUE || !GetFileSizeEx(file_, &length) || length.QuadPart <= 0 ||
+			static_cast<uint64_t>(length.QuadPart) > limit) return false;
+		size = static_cast<size_t>(length.QuadPart);
+		mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+		if (!mapping_) return false;
+		data = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, size));
+		return data != nullptr;
+	}
+	const uint8_t* data = nullptr;
+	size_t size = 0;
+private:
+	HANDLE file_ = INVALID_HANDLE_VALUE;
+	HANDLE mapping_ = nullptr;
+};
+
+bool MatchesOfficeSha256(const OfficeCookFile& file, std::string_view expected) {
+	if (!file.data || expected.size() != 64) return false;
+	uint8_t hash[32]{};
+	BCRYPT_ALG_HANDLE algorithm = nullptr;
+	if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+	// BCryptHashの入力型は可変ポインタだが、ハッシュ入力を書き換えない。
+	const auto status = BCryptHash(algorithm, nullptr, 0, const_cast<PUCHAR>(file.data),
+		static_cast<ULONG>(file.size), hash, static_cast<ULONG>(sizeof(hash)));
+	BCryptCloseAlgorithmProvider(algorithm, 0);
+	if (status < 0) return false;
+	constexpr char hex[] = "0123456789abcdef";
+	for (size_t i = 0; i < sizeof(hash); ++i) {
+		if (expected[i * 2] != hex[hash[i] >> 4] || expected[i * 2 + 1] != hex[hash[i] & 15]) return false;
+	}
+	return true;
+}
+
+bool IsDirectOfficeCookPath(const std::filesystem::path& path) {
+	std::error_code error;
+	return std::filesystem::canonical(path, error) == path && !error;
+}
+
+const char* TryRegisterOfficeCook(TextureManager& textures, const std::string& key, const OfficeCookFile& glb,
+	const std::filesystem::path& manifestPath) {
+	constexpr size_t side = 4096;
+	constexpr size_t levels = 13;
+	constexpr size_t ddsSize = 89'478'632;
+	using nlohmann::json;
+	try {
+		OfficeCookFile manifest;
+		if (!manifest.Open(manifestPath, 64 * 1024)) return "manifest-unreadable";
+		const auto document = json::parse(manifest.data, manifest.data + manifest.size);
+		if (document.at("schemaVersion") != 1 || document.at("recipeVersion") != kOfficeRecipe ||
+			document.at("sourceModel") != kOfficeSource || document.at("directXTexVersion") != DIRECTX_TEX_VERSION ||
+			document.at("assimpVersion") != json::array({aiGetVersionMajor(), aiGetVersionMinor(), aiGetVersionPatch()}))
+			return "recipe-mismatch";
+		const auto& entries = document.at("textures");
+		if (!entries.is_array() || entries.size() != 1) return "entry-count";
+		const auto& entry = entries.at(0);
+		if (entry.at("key") != kOfficeTexture || entry.at("usage") != "base-color-rgb" ||
+			entry.at("format") != "DXGI_FORMAT_R8G8B8A8_UNORM_SRGB" ||
+			entry.at("width") != side || entry.at("height") != side || entry.at("mipLevels") != levels ||
+			entry.at("byteSize") != ddsSize) return "entry-mismatch";
+
+		const auto relative = entry.at("file").get<std::string>();
+		constexpr std::string_view prefix = "generations/";
+		constexpr std::string_view suffix = "/embedded0-base-color-rgb.dds";
+		if (!relative.starts_with(prefix) || !relative.ends_with(suffix) ||
+			relative.size() != prefix.size() + 36 + suffix.size() ||
+			relative.substr(prefix.size(), 36).find_first_not_of("0123456789abcdefABCDEF-") != std::string::npos)
+			return "dds-path";
+		const auto ddsPath = (manifestPath.parent_path() / relative).lexically_normal();
+		if (!IsDirectOfficeCookPath(ddsPath)) return "dds-missing-or-redirected";
+		OfficeCookFile dds;
+		if (!dds.Open(ddsPath, ddsSize) || dds.size != ddsSize) return "dds-size";
+		if (!MatchesOfficeSha256(glb, document.at("sourceSha256").get<std::string>())) return "source-hash";
+		if (!MatchesOfficeSha256(dds, entry.at("sha256").get<std::string>())) return "dds-hash";
+		return textures.TryRegisterPrecomputedSrgbDds(key, dds.data, dds.size, side, side, levels)
+			? nullptr : "dds-decode-or-register";
+	} catch (const json::exception&) {
+		return "manifest-json";
+	} catch (const std::exception&) {
+		return "prepared-read-error";
+	}
+}
 
 bool IsGrayscalePng(const uint8_t* data, size_t size) {
 	// PNGシグネチャに続くIHDRのカラータイプ0だけを対象にする。
@@ -153,14 +268,46 @@ bool Model::Initialize(
 	ModelCommon* modelCommon,
 	const std::filesystem::path& modelFilePath
 ) {
+	if (!modelCommon || !modelCommon->GetDxCommon() || !bufferResources_.empty()) return false;
 	this->modelCommon = modelCommon;
 	PreparedModelData prepared;
 	std::vector<std::string> diagnostics;
+	auto* textureManager = TextureManager::GetInstance();
+	const auto normalModelPath = modelFilePath.lexically_normal();
+	std::string officeKey;
+	std::filesystem::path officeManifest;
+	std::optional<OfficeCookFile> officeSource;
+	const char* officeFallback = "manifest-missing-or-redirected";
+#if defined(DEVELOPMENT)
+	TitleAssetTrace::Clock::duration officeSetup{};
+#endif
+	if (IsOfficeCookModel(normalModelPath)) {
+		officeKey = StringUtility::ToUtf8(normalModelPath) + "#" + kOfficeTexture;
+		if (!textureManager->HasTexture(officeKey)) {
+#if defined(DEVELOPMENT)
+			const auto setupStart = TitleAssetTrace::Clock::now();
+#endif
+			try {
+				// 同期ローダーが選択したGLBを起点にし、別の素材ルートへ解決し直さない。
+				officeManifest = (std::filesystem::canonical(normalModelPath).parent_path() / "prepared/manifest.json").lexically_normal();
+				if (IsDirectOfficeCookPath(officeManifest) && !officeSource.emplace().Open(normalModelPath, kOfficeFileLimit)) {
+					officeSource.reset();
+					officeFallback = "source-unreadable";
+				}
+			} catch (const std::exception&) {
+				officeSource.reset();
+				officeFallback = "prepared-path-error";
+			}
+#if defined(DEVELOPMENT)
+			officeSetup = TitleAssetTrace::Clock::now() - setupStart;
+#endif
+		}
+	}
 #if defined(DEVELOPMENT)
 	const auto parseStart = TitleAssetTrace::Start();
 #endif
 	const bool parsed = TryPrepareModelData(
-		modelFilePath, IsAlleyResource(modelFilePath.lexically_normal()), prepared, diagnostics);
+		modelFilePath, IsAlleyResource(normalModelPath), prepared, diagnostics);
 #if defined(DEVELOPMENT)
 	if (parseStart != TitleAssetTrace::Clock::time_point{}) {
 		try { TitleAssetTrace::Finish(parseStart, "model_parse", StringUtility::ToUtf8(modelFilePath)); }
@@ -170,17 +317,44 @@ bool Model::Initialize(
 	for (const auto& diagnostic : diagnostics) Logger::Log(diagnostic);
 	if (!parsed) return false;
 
-	auto* textureManager = TextureManager::GetInstance();
+	bool officeAttempted = false;
 	// 材質順で登録し、成功した画像だけを最終材質に反映する。
 	for (const auto& binding : prepared.embeddedBindings) {
 		const auto& source = prepared.embeddedTextures[binding.sourceIndex];
-		if (RegisterEmbeddedTexture(*textureManager, source)) {
+		bool registered = false;
+		if (!officeAttempted && !officeKey.empty() && source.key == officeKey && source.expandGrayscaleBaseColor) {
+			officeAttempted = true;
+#if defined(DEVELOPMENT)
+			const auto start = TitleAssetTrace::Clock::now();
+#endif
+			const bool cached = textureManager->HasTexture(source.key);
+			if (!cached && officeSource) officeFallback = TryRegisterOfficeCook(*textureManager, source.key, *officeSource, officeManifest);
+			officeSource.reset();
+#if defined(DEVELOPMENT)
+			const auto fallbackStart = TitleAssetTrace::Clock::now();
+#endif
+			registered = cached || !officeFallback || RegisterEmbeddedTexture(*textureManager, source);
+#if defined(DEVELOPMENT)
+			const auto finished = TitleAssetTrace::Clock::now();
+			try {
+				using namespace std::chrono;
+				Logger::Log(std::format("[OfficeMipRead] route={} reason={} ok={} prepared_us={} legacy_us={} key=\"{}\"\n",
+					cached ? "cache" : !officeFallback ? "prepared" : "legacy", cached || !officeFallback ? "-" : officeFallback,
+					registered, duration_cast<microseconds>(officeSetup + (fallbackStart - start)).count(),
+					duration_cast<microseconds>(finished - fallbackStart).count(), source.key));
+			} catch (...) { Logger::NoteUploadTraceDrop(); }
+#endif
+		} else {
+			registered = RegisterEmbeddedTexture(*textureManager, source);
+		}
+		if (registered) {
 			prepared.model.materials[binding.materialIndex].textureFilePath = source.key;
 		} else {
 			prepared.model.materialLoadFailure = true;
 			if (source.expandGrayscaleBaseColor) Logger::Log("Failed to expand grayscale model base color: " + source.key + "\n");
 		}
 	}
+	officeSource.reset();
 	// 再初期化では旧メッシュのウェイトを新しい頂点へ持ち越さない。
 	{
 		const std::lock_guard lock(skinInfluencesMutex_);
@@ -191,15 +365,17 @@ bool Model::Initialize(
 #if defined(DEVELOPMENT)
 	const auto buildStart = TitleAssetTrace::Start();
 #endif
-	CreateVertexResource();
-	CreateIndexResource();
-	CreateMaterialResource();
+	const bool buffersReady = TryCreateRenderBuffers();
 #if defined(DEVELOPMENT)
 	if (buildStart != TitleAssetTrace::Clock::time_point{}) {
 		try { TitleAssetTrace::Finish(buildStart, "model_buffers", StringUtility::ToUtf8(modelFilePath)); }
 		catch (...) { Logger::NoteUploadTraceDrop(); }
 	}
 #endif
+	if (!buffersReady) {
+		Logger::Log("Failed to create or map model buffers.\n");
+		return false;
+	}
 
 	for (MaterialSlot& material : modelData.materials) {
 		if (
@@ -920,38 +1096,69 @@ bool Model::TryParseModelFile(const std::filesystem::path& requestedModelFilePat
 	return true;
 }
 
-void Model::CreateVertexResource() {
-	vertexResource = *&modelCommon->GetDxCommon()->CreateBufferResource(sizeof(VertexData) * modelData.vertices.size());
+bool Model::TryCreateRenderBuffers() {
+	constexpr auto maxViewBytes = (std::numeric_limits<UINT>::max)();
+	const size_t vertexCount = modelData.vertices.size();
+	const size_t indexCount = modelData.indices.size();
+	const size_t materialCount = modelData.materials.size();
+	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> resources;
+	std::vector<ID3D12Resource*> materials;
+	std::vector<Material*> mappedMaterials;
+	if (!vertexCount || vertexCount > maxViewBytes / sizeof(VertexData) ||
+		!indexCount || indexCount > maxViewBytes / sizeof(uint32_t) ||
+		!materialCount || materialCount > maxViewBytes ||
+		materialCount > (std::numeric_limits<size_t>::max)() - 2 ||
+		materialCount + 2 > resources.max_size() || materialCount > materials.max_size() ||
+		materialCount > mappedMaterials.max_size()) return false;
 
-	vertexBufferView.BufferLocation = vertexResource->GetGPUVirtualAddress();
-	vertexBufferView.SizeInBytes = UINT(sizeof(VertexData) * modelData.vertices.size());
-	vertexBufferView.StrideInBytes = sizeof(VertexData);
+	try {
+		resources.resize(materialCount + 2);
+		materials.resize(materialCount);
+		mappedMaterials.resize(materialCount);
+	} catch (const std::exception&) {
+		return false;
+	}
 
-	vertexResource->Map(0, nullptr, reinterpret_cast<void**>(&vertexData));
-	std::memcpy(vertexData, modelData.vertices.data(), sizeof(VertexData) * modelData.vertices.size());
-}
+	auto& dx = *modelCommon->GetDxCommon();
+	const auto createAndMap = [&dx](size_t bytes, auto& resource, void*& mapped) {
+		D3D12_RANGE readRange{0, 0};
+		return dx.TryCreateBufferResource(bytes, resource) && resource &&
+			SUCCEEDED(resource->Map(0, &readRange, &mapped)) && mapped;
+	};
 
-void Model::CreateIndexResource() {
-	indexResource = *&modelCommon->GetDxCommon()->CreateBufferResource(
-		sizeof(uint32_t) * modelData.indices.size()
-	);
-	indexBufferView.BufferLocation =
-		indexResource->GetGPUVirtualAddress();
-	indexBufferView.SizeInBytes = static_cast<UINT>(
-		sizeof(uint32_t) * modelData.indices.size()
-	);
-	indexBufferView.Format = DXGI_FORMAT_R32_UINT;
+	const size_t vertexBytes = vertexCount * sizeof(VertexData);
+	const size_t indexBytes = indexCount * sizeof(uint32_t);
+	void* mappedVertices = nullptr;
+	void* mappedIndices = nullptr;
+	if (!createAndMap(vertexBytes, resources[0], mappedVertices)) return false;
+	std::memcpy(mappedVertices, modelData.vertices.data(), vertexBytes);
+	if (!createAndMap(indexBytes, resources[1], mappedIndices)) return false;
+	std::memcpy(mappedIndices, modelData.indices.data(), indexBytes);
 
-	indexResource->Map(
-		0,
-		nullptr,
-		reinterpret_cast<void**>(&indexData)
-	);
-	std::memcpy(
-		indexData,
-		modelData.indices.data(),
-		sizeof(uint32_t) * modelData.indices.size()
-	);
+	for (size_t i = 0; i < materialCount; ++i) {
+		auto& resource = resources[i + 2];
+		void* mapped = nullptr;
+		if (!createAndMap(sizeof(Material), resource, mapped)) return false;
+		materials[i] = resource.Get();
+		mappedMaterials[i] = static_cast<Material*>(mapped);
+		*mappedMaterials[i] = MakeMaterial(modelData.materials[i]);
+	}
+
+	const D3D12_VERTEX_BUFFER_VIEW vertices{resources[0]->GetGPUVirtualAddress(),
+		static_cast<UINT>(vertexBytes), sizeof(VertexData)};
+	const D3D12_INDEX_BUFFER_VIEW indices{resources[1]->GetGPUVirtualAddress(),
+		static_cast<UINT>(indexBytes), DXGI_FORMAT_R32_UINT};
+	// 全件成功後にだけ公開する。失敗時はローカルの所有配列が未公開バッファを回収する。
+	bufferResources_.swap(resources);
+	vertexResource = bufferResources_[0].Get();
+	vertexData = static_cast<VertexData*>(mappedVertices);
+	vertexBufferView = vertices;
+	indexResource = bufferResources_[1].Get();
+	indexData = static_cast<uint32_t*>(mappedIndices);
+	indexBufferView = indices;
+	materialResources.swap(materials);
+	materialDataList.swap(mappedMaterials);
+	return true;
 }
 
 Model::Material Model::MakeMaterial(const MaterialSlot& slot) {
@@ -964,19 +1171,6 @@ Model::Material Model::MakeMaterial(const MaterialSlot& slot) {
 	material.dissolveEdgeWidth = 0.08f;
 	material.dissolveNoiseScale = 6.0f;
 	return material;
-}
-
-void Model::CreateMaterialResource() {
-	materialResources.resize(modelData.materials.size());
-	materialDataList.resize(modelData.materials.size());
-	for (size_t materialIndex = 0; materialIndex < modelData.materials.size(); ++materialIndex) {
-		materialResources[materialIndex] = *&modelCommon->GetDxCommon()
-			->CreateBufferResource(sizeof(Material));
-		materialResources[materialIndex]->Map(
-			0, nullptr, reinterpret_cast<void**>(&materialDataList[materialIndex])
-		);
-		*materialDataList[materialIndex] = MakeMaterial(modelData.materials[materialIndex]);
-	}
 }
 
 struct ModelBuild::Impl {
@@ -1024,7 +1218,7 @@ bool Model::TryBeginPrepared(ModelCommon* common, PreparedModelData& input,
 		model->modelCommon = common;
 		model->materialResources.resize(source.materials.size());
 		model->materialDataList.resize(source.materials.size());
-		model->preparedResources_.resize(source.materials.size() + 2);
+		model->bufferResources_.resize(source.materials.size() + 2);
 		// 可失敗の確保後にだけ入力を消費し、skin/animationを含む所有を引き継ぐ。
 		static_assert(noexcept(model->modelData = std::move(input.model)));
 		static_assert(noexcept(model->animations_ = std::move(input.animations)));
@@ -1062,7 +1256,7 @@ PreparedBuildStep Model::StepPrepared(ModelBuild& build, const ModelBuildBudget&
 		return Step::Failed;
 	};
 	const auto allocate = [&](size_t slot, size_t size, void*& mapped) {
-		auto& resource = model.preparedResources_[slot];
+		auto& resource = model.bufferResources_[slot];
 		D3D12_RANGE readRange{0, 0};
 		return dx.TryCreateBufferResource(size, resource) && resource &&
 			SUCCEEDED(resource->Map(0, &readRange, &mapped)) && mapped;
@@ -1086,7 +1280,7 @@ PreparedBuildStep Model::StepPrepared(ModelBuild& build, const ModelBuildBudget&
 			if (!resources) return Step::Pending;
 			if (!allocate(0, vertexBytes, mapped)) return fail();
 			--resources;
-			model.vertexResource = model.preparedResources_[0].Get();
+			model.vertexResource = model.bufferResources_[0].Get();
 			model.vertexData = static_cast<VertexData*>(mapped);
 			model.vertexBufferView = {model.vertexResource->GetGPUVirtualAddress(),
 				static_cast<UINT>(vertexBytes), sizeof(VertexData)};
@@ -1096,7 +1290,7 @@ PreparedBuildStep Model::StepPrepared(ModelBuild& build, const ModelBuildBudget&
 			if (!resources) return Step::Pending;
 			if (!allocate(1, indexBytes, mapped)) return fail();
 			--resources;
-			model.indexResource = model.preparedResources_[1].Get();
+			model.indexResource = model.bufferResources_[1].Get();
 			model.indexData = static_cast<uint32_t*>(mapped);
 			model.indexBufferView = {model.indexResource->GetGPUVirtualAddress(),
 				static_cast<UINT>(indexBytes), DXGI_FORMAT_R32_UINT};
@@ -1122,7 +1316,7 @@ PreparedBuildStep Model::StepPrepared(ModelBuild& build, const ModelBuildBudget&
 				if (!resources) return Step::Pending;
 				if (!allocate(i + 2, sizeof(Material), mapped)) return fail();
 				--resources;
-				model.materialResources[i] = model.preparedResources_[i + 2].Get();
+				model.materialResources[i] = model.bufferResources_[i + 2].Get();
 				model.materialDataList[i] = static_cast<Material*>(mapped);
 				state.materialValue = MakeMaterial(model.modelData.materials[i]);
 			}
