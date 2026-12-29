@@ -8,14 +8,10 @@
 #include "../../engine/math/Transform.h"
 
 class Object3d;
-class Object3dCommon;
 class Camera;
-struct Matrix4x4;
 
 class Player {
 public:
-	// 表示オブジェクトを新規作成し、Finalize まで所有する。
-	void Initialize(Object3dCommon* object3dCommon, const char* modelName);
 	// 既存の表示オブジェクトを借りる。物理ボディはその Transform を参照するため、利用中はオブジェクトを有効に保つ。
 	void Initialize(Object3d* object);
 	// 物理の前に呼び、このフレームの入力による速度と体の向きを決める。
@@ -28,9 +24,7 @@ public:
 	);
 	// 物理の後に呼び、補正済みの位置を Player と描画に反映する。
 	void PostPhysicsUpdate();
-	void Draw();
-	void DrawShadow(const Matrix4x4& lightViewProjection);
-	// 呼び出し側でこの Player の物理利用を終えてから呼ぶ。自分で生成した表示オブジェクトを解放する。
+	// 呼び出し側でこの Player の物理利用を終えてから呼ぶ。表示オブジェクトの借用を解除する。
 	void Finalize();
 
 	const Vector3& GetPosition() const { return position_; }
@@ -78,7 +72,6 @@ private:
 
 private:
 	Object3d* object_ = nullptr;
-	bool ownsObject_ = false;
 	Collider* collider_ = nullptr;
 	PhysicsBody physicsBody_;
 	Vector3 position_ = { 0.0f, 1.0f, -4.0f };

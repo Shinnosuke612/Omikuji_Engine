@@ -2,7 +2,6 @@
 #include "Player.h"
 
 #include "../../engine/3d/Object3d.h"
-#include "../../engine/3d/Object3dCommon.h"
 #include "../../engine/3d/Camera.h"
 #include "../../engine/io/Input.h"
 #include "../../engine/math/Math.h"
@@ -35,29 +34,9 @@ namespace {
 	}
 }
 
-void Player::Initialize(Object3dCommon* object3dCommon, const char* modelName) {
-	ClearAttackBodyFacingLock();
-	object_ = new Object3d();
-	ownsObject_ = true;
-	object_->Initialize(object3dCommon);
-	object_->SetModel(modelName);
-	object_->SetScale({ 1.0f, 1.0f, 1.0f });
-	ApplyPosition();
-	object_->Update();
-
-	physicsBody_.type = PhysicsBodyType::Dynamic;
-	physicsBody_.transform = &object_->GetTransform();
-	physicsBody_.collider = collider_;
-	physicsBody_.useGravity = true;
-	physicsBody_.gravityScale = 8.0f;
-	physicsBody_.maxFallSpeed = 60.0f;
-	physicsBody_.friction = 0.0f;
-}
-
 void Player::Initialize(Object3d* object) {
 	ClearAttackBodyFacingLock();
 	object_ = object;
-	ownsObject_ = false;
 	if (!object_) {
 		return;
 	}
@@ -252,25 +231,9 @@ void Player::PostPhysicsUpdate() {
 	object_->Update();
 }
 
-void Player::Draw() {
-	if (object_) {
-		object_->Draw();
-	}
-}
-
-void Player::DrawShadow(const Matrix4x4& lightViewProjection) {
-	if (object_) {
-		object_->DrawShadow(lightViewProjection);
-	}
-}
-
 void Player::Finalize() {
 	ClearAttackBodyFacingLock();
-	if (ownsObject_) {
-		delete object_;
-	}
 	object_ = nullptr;
-	ownsObject_ = false;
 }
 
 void Player::SetTransform(const Transform& transform) {
