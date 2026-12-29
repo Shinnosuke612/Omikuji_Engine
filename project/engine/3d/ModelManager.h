@@ -15,14 +15,15 @@ class ModelManager{
 private:
 	static ModelManager* instance;
 
-	ModelManager() = default;
-	~ModelManager() = default;
+	ModelManager();
+	// ModelCommonの完全型が見えるcpp側で、unique_ptrの破棄を定義する。
+	~ModelManager();
 	ModelManager(ModelManager&) = delete;
 	ModelManager& operator=(ModelManager&) = delete;
 
 public:
 
-	//初期化
+	// 初回の非null参照だけを受け付ける。同じDXでの再呼出しは無操作、null/別DXは診断して状態を保持する。
 	void Initialize(DirectXCommon* dxCommon);
 
 	//シングルトンインスタンスの取得
@@ -53,10 +54,10 @@ private:
 	friend class SceneManager;
 	// 段階ロードの依存重複排除にも、実行時キャッシュと同じキーを使う。
 	static std::string NormalizeModelKey(const std::string& filePath);
+	// キャッシュ内のModelより後に破棄するため、所有する共通部を先に宣言する。
+	std::unique_ptr<ModelCommon> modelCommon;
 	//モデルデータ
 	std::map < std::string, std::unique_ptr<Model> > models;
 	// 未対応形式や破損ファイルの毎フレーム再読み込みを防ぐ
 	std::unordered_set<std::string> failedModels;
-	//モデル共通部
-	ModelCommon* modelCommon = nullptr;
 };

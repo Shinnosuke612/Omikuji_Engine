@@ -28,9 +28,24 @@ std::string ModelManager::NormalizeModelKey(const std::string& filePath) {
 
 ModelManager* ModelManager::instance = nullptr;
 
+ModelManager::ModelManager() = default;
+
+ModelManager::~ModelManager() = default;
+
 void ModelManager::Initialize(DirectXCommon* dxCommon){
-	modelCommon = new ModelCommon;
-	modelCommon->Initialize(dxCommon);
+	if (modelCommon) {
+		if (dxCommon && modelCommon->GetDxCommon() == dxCommon) return;
+		Logger::Log("ModelManager::Initialize rejected a null or different DirectXCommon; current models remain unchanged.");
+		return;
+	}
+	if (!dxCommon) {
+		Logger::Log("ModelManager::Initialize requires a DirectXCommon.");
+		return;
+	}
+
+	auto common = std::make_unique<ModelCommon>();
+	common->Initialize(dxCommon);
+	modelCommon = std::move(common);
 }
 
 ModelManager* ModelManager::GetInstance(){
@@ -63,7 +78,7 @@ void ModelManager::LoadModel(const std::string& filePath){
 		EditableResourcePath::ResolveResource(StringUtility::ToPath(modelKey));
 	std::unique_ptr<Model> model = std::make_unique<Model>();
 	if (!model->Initialize(
-		modelCommon,
+		modelCommon.get(),
 		modelFilePath
 	)) {
 		failedModels.insert(modelKey);
@@ -87,14 +102,14 @@ void ModelManager::ClearFailedModelCache() {
 
 bool ModelManager::TryBeginPrepared(Model::PreparedModelData& input,
 	std::unique_ptr<ModelBuild>& out, std::string& diagnostic) {
-	return Model::TryBeginPrepared(modelCommon, input, out, diagnostic);
+	return Model::TryBeginPrepared(modelCommon.get(), input, out, diagnostic);
 }
 
 PreparedPublishStatus ModelManager::TryPublishPreparedModel(const std::string& modelKey,
 	std::unique_ptr<Model>& input, std::string& diagnostic) {
 	using Status = PreparedPublishStatus;
 	diagnostic.clear();
-	if (!input || !input->preparedReady_ || !modelCommon || input->modelCommon != modelCommon ||
+	if (!input || !input->preparedReady_ || !modelCommon || input->modelCommon != modelCommon.get() ||
 		modelKey.empty()) {
 		diagnostic = "Prepared model or cache host is invalid.";
 		return Status::Failed;
