@@ -80,9 +80,6 @@ bool SkinCluster::TryInitializeReplay(DirectXCommon* dx, SrvManager* srv, const 
 bool SkinCluster::InitializeInternal(DirectXCommon* dxCommon, SrvManager* srvManager,
     const Skeleton& skeleton, const Model& model, bool recoverable) {
 	if (!dxCommon || !srvManager || !skeleton.IsValid()) return false;
-	assert(dxCommon);
-	assert(srvManager);
-	assert(skeleton.IsValid());
 	assert(!srvManager_);
 	if (srvManager_) {
 		return false;
@@ -90,8 +87,9 @@ bool SkinCluster::InitializeInternal(DirectXCommon* dxCommon, SrvManager* srvMan
 	srvManager_ = srvManager;
     auto buffer = [&](size_t bytes) {
         Microsoft::WRL::ComPtr<ID3D12Resource> result;
-        if (recoverable) dxCommon->TryCreateBufferResource(bytes, result);
-        else result = dxCommon->CreateBufferResource(bytes);
+        const bool created = dxCommon->TryCreateBufferResource(bytes, result);
+        if (!recoverable) assert(created);
+        if (!created) return Microsoft::WRL::ComPtr<ID3D12Resource>{};
         return result;
     };
 
@@ -214,7 +212,7 @@ bool SkinCluster::InitializeInternal(DirectXCommon* dxCommon, SrvManager* srvMan
 	allocation.Stop();
 #endif
 	sharedInfluences_ = model.GetSkinInfluences(skeleton);
-	// D3D12の参照と解放単位は従来どおり。個体バッファへ構築済みの重みを転送する。
+	// ModelのCPU重みは共有できるが、GPUバッファは各SkinClusterが所有する。
 	std::memcpy(mappedInfluences, sharedInfluences_->vertices.data(), sizeof(VertexInfluence) * vertexCount);
 
 	Update(skeleton);

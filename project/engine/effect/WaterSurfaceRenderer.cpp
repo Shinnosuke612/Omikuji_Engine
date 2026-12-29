@@ -286,9 +286,9 @@ bool WaterSurfaceRenderer::CreateResources(uint32_t gridResolution, bool recover
 	}
 
 	vertexCount_ = static_cast<uint32_t>(vertices.size());
-    if (recoverable) {
-        if (!dxCommon_->TryCreateBufferResource(sizeof(Vertex) * vertices.size(), vertexResource_)) return false;
-    } else vertexResource_ = dxCommon_->CreateBufferResource(sizeof(Vertex) * vertices.size());
+    const bool vertexCreated = dxCommon_->TryCreateBufferResource(sizeof(Vertex) * vertices.size(), vertexResource_);
+    if (!recoverable) assert(vertexCreated);
+    if (!vertexCreated) return false;
     Vertex* mappedVertices = nullptr;
     if (!vertexResource_ || FAILED(vertexResource_->Map(0, nullptr,
         reinterpret_cast<void**>(&mappedVertices))) || !mappedVertices) return false;
@@ -306,9 +306,9 @@ bool WaterSurfaceRenderer::CreateResources(uint32_t gridResolution, bool recover
 		static_cast<UINT>(sizeof(Vertex) * vertices.size());
 	vertexBufferView_.StrideInBytes = sizeof(Vertex);
 
-    if (recoverable) {
-        if (!dxCommon_->TryCreateBufferResource(sizeof(SurfaceData), surfaceResource_)) return false;
-    } else surfaceResource_ = dxCommon_->CreateBufferResource(sizeof(SurfaceData));
+    const bool surfaceCreated = dxCommon_->TryCreateBufferResource(sizeof(SurfaceData), surfaceResource_);
+    if (!recoverable) assert(surfaceCreated);
+    if (!surfaceCreated) return false;
     if (!surfaceResource_ || FAILED(surfaceResource_->Map(0, nullptr,
         reinterpret_cast<void**>(&surfaceData_))) || !surfaceData_) return false;
     surfaceData_->viewProjection = MakeIdentity4x4();

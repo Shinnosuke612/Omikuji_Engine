@@ -26,13 +26,14 @@ bool BloomRenderer::Initialize(
 	CreatePipelineStates();
 
 	for (uint32_t index = 0; index < kMaxDrawsPerFrame; ++index) {
-		parameterResources_[index] =
-			dxCommon_->CreateBufferResource(sizeof(Parameters));
-		parameterResources_[index]->Map(
-			0,
-			nullptr,
-			reinterpret_cast<void**>(&parameterData_[index])
-		);
+		if (!dxCommon_->TryCreateBufferResource(sizeof(Parameters), parameterResources_[index])) {
+			return false;
+		}
+		void* mapped = nullptr;
+		if (FAILED(parameterResources_[index]->Map(0, nullptr, &mapped)) || !mapped) {
+			return false;
+		}
+		parameterData_[index] = static_cast<Parameters*>(mapped);
 		*parameterData_[index] = {};
 	}
 
