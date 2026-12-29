@@ -5,6 +5,9 @@
 #include "../../engine/scene/SceneCatalog.h"
 #include "../../engine/scene/SceneManager.h"
 
+RuntimeBootstrap::RuntimeBootstrap() = default;
+RuntimeBootstrap::~RuntimeBootstrap() = default;
+
 bool RuntimeBootstrap::Initialize(
 	SceneCatalog* sceneCatalog,
 	AbstractSceneFactory* sceneFactory,
@@ -16,7 +19,7 @@ bool RuntimeBootstrap::Initialize(
 		return false;
 	}
 
-	runtimeSession_ = new RuntimeSession();
+	runtimeSession_ = std::make_unique<RuntimeSession>();
 	if (!runtimeSession_->Initialize(startScene.id, startScene.filePath, sceneCatalog)) {
 		errorMessage = runtimeSession_->GetLastLoadError();
 		if (errorMessage.empty()) {
@@ -26,19 +29,12 @@ bool RuntimeBootstrap::Initialize(
 		return false;
 	}
 
-	sceneManager_ = new SceneManager();
-	sceneManager_->SetExecutionContext(runtimeSession_);
+	sceneManager_ = std::make_unique<SceneManager>();
+	sceneManager_->SetExecutionContext(runtimeSession_.get());
 	sceneManager_->SetSceneCatalog(sceneCatalog);
 	sceneManager_->SetSceneFactory(sceneFactory);
 	sceneManager_->ChangeScene(startScene.id);
 
 	errorMessage.clear();
 	return true;
-}
-
-RuntimeBootstrap::~RuntimeBootstrap() {
-	delete sceneManager_;
-	sceneManager_ = nullptr;
-	delete runtimeSession_;
-	runtimeSession_ = nullptr;
 }

@@ -11,6 +11,10 @@
 #include <filesystem>
 #include <system_error>
 
+// メンバーの破棄と構築失敗時の後始末に完全型が必要なため、定義はここに置く。
+EditorBootstrap::EditorBootstrap() = default;
+EditorBootstrap::~EditorBootstrap() = default;
+
 bool EditorBootstrap::Initialize(
 	SceneCatalog* sceneCatalog,
 	AbstractSceneFactory* sceneFactory,
@@ -22,7 +26,7 @@ bool EditorBootstrap::Initialize(
 		return false;
 	}
 
-	editorSession_ = new EditorSession();
+	editorSession_ = std::make_unique<EditorSession>();
 	if (!editorSession_->Initialize(
 		startScene.id,
 		startScene.displayName,
@@ -52,28 +56,17 @@ bool EditorBootstrap::Initialize(
 		}
 	}
 
-	sceneTemplateRegistry_ = new SceneTemplateRegistry();
-	sceneAssetService_ = new SceneAssetService(
+	sceneTemplateRegistry_ = std::make_unique<SceneTemplateRegistry>();
+	sceneAssetService_ = std::make_unique<SceneAssetService>(
 		sceneCatalog,
-		sceneTemplateRegistry_
+		sceneTemplateRegistry_.get()
 	);
-	sceneManager_ = new SceneManager();
-	sceneManager_->SetExecutionContext(editorSession_);
+	sceneManager_ = std::make_unique<SceneManager>();
+	sceneManager_->SetExecutionContext(editorSession_.get());
 	sceneManager_->SetSceneCatalog(sceneCatalog);
 	sceneManager_->SetSceneFactory(sceneFactory);
 	sceneManager_->ChangeScene(startScene.id);
 
 	errorMessage.clear();
 	return true;
-}
-
-EditorBootstrap::~EditorBootstrap() {
-	delete sceneManager_;
-	sceneManager_ = nullptr;
-	delete sceneAssetService_;
-	sceneAssetService_ = nullptr;
-	delete sceneTemplateRegistry_;
-	sceneTemplateRegistry_ = nullptr;
-	delete editorSession_;
-	editorSession_ = nullptr;
 }
