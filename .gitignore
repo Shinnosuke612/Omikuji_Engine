@@ -336,3 +336,34 @@ FodyWeavers.xsd
 # Local runtime logs and temporary work files
 /project/Logs/
 /tmp/
+
+# Local backups of particle and prefab data
+/project/resources/particles/*.json.bak
+/project/resources/prefabs/*.prefab.json.bak
+
+# Local model imports and source archives
+/project/resources/Brawler.glb
+/project/resources/UrbanMage.glb
+/project/resources/alley/modern_building/modern-building.zip
+/project/resources/font/Fira_Mono,Kiwi_Maru,Noto_Sans_JP,Zen_Old_Mincho.zip
+
+# Generated Modern Office texture data
+/project/resources/alley/modern_office/prepared/manifest.json
+/project/resources/alley/modern_office/prepared/generations/*/embedded0-base-color-rgb.dds
+
+# Local character studies and Blender sources
+/project/resources/characters/street_brawler/README.txt
+/project/resources/characters/street_brawler/StreetBrawler.bin
+/project/resources/characters/street_brawler/StreetBrawler.gltf
+/project/resources/characters/street_brawler/StreetBrawler_Palette.png
+/project/resources/characters/street_brawler/StreetBrawler_v1r2.blend
+/project/resources/characters/urban_mage/UrbanMage_v1r2.blend
+/project/resources/characters/urban_mage_eyes_v4/README.txt
+/project/resources/characters/urban_mage_eyes_v4/UrbanMage_EyesOpen.blend
+/project/resources/characters/urban_mage_eyes_v4/textures/Mage_Eyes_BaseColor.png
+/project/resources/characters/urban_mage_master/README.txt
+/project/resources/characters/urban_mage_master/UrbanMage_Master.blend
+/project/resources/characters/urban_mage_master/textures/Mage_Eyes_BaseColor.png
+/project/resources/characters/urban_mage_portrait_v3/README.txt
+/project/resources/characters/urban_mage_portrait_v3/UrbanMage_Portrait_02.blend
+/project/resources/characters/urban_mage_portrait_v3/textures/Mage_Eyes_BaseColor.png
